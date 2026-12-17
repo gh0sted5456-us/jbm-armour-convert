@@ -1,6 +1,6 @@
 # JBM Armour Converter
 
-A Windows reader and offline geometry proof for the **original female RBBB 3 Steel Armour chest**. The proof runs in .NET without starting Blender, Unreal Editor, the game or a server. It produces a private mesh interchange file and static diagnostic views. It cannot write or install a Dragonwilds package yet.
+A Windows reader and offline geometry proof for the **original female RBBB 3 Steel Armour chest**. The proof runs in .NET without starting Blender, Unreal Editor, the game or a server. It produces a private mesh interchange file and static diagnostic views. The separate Steel packer writes a private RuneSchema test item without launching Unreal Editor.
 
 ## Run locally
 
@@ -32,6 +32,20 @@ Each run prints its own directory in `.work/Steam` or `.work/GamePass`. The inpu
 - The Steel-specific glove mask covers the hands beyond the guards. Geometry checks omit fully covered hand faces on both reference meshes and retain boundary faces. UV coverage is sampled separately. This approximates masking and does not reproduce shader filtering. The raw hand crossings are expected to be hidden only when the item actually supplies the mask.
 - Each storefront regression checks both neutral surfaces, 59 independent target weights of 1 and two combinations. Non-coplanar triangle crossings and near-surface signed distances are checked independently. Negative signs are checked with three ray votes on the full skin. Review the NeckSize sign discrepancies, plate shape under combined morphs and hand mask edges in game. No animated poses, self-intersection guarantee, full slider range or runtime JBM recognition are implied.
 
-## Next milestone
+## Private Steel mod
 
-Implement and independently read back a UE 5.6 skeletal mesh writer, including tangent data, skinning, compressed morph streams, shaders and IO Store references. Keep new owned packages under `/Game/JBM/`. Register an isolated test wearable and verify dependency closure with JBM absent, then verify actual morph activation, glove coverage, movement and LOD behaviour with JBM enabled. The current prototype neither mounts nor replaces any item. Keep all runtime notices, including the project-owned licence at each owned mod root. No third-party inputs or decoder binaries may be redistributed as part of this source checkout.
+See [Test-Steel.md](Test-Steel.md) for the private test procedure. Build the reader first. Pass the verified Steam or Game Pass proof from the inventory run to the packer.
+
+```powershell
+./Pack-Steel.ps1 -Proof 'F:\path\to\Steel.jbmproof' -WithInstalledMods
+```
+
+The packer needs the adjacent passing proof.json, the 72 private files listed in Writer/templates.json under private/Steel56, and the project-local retoc Windows executable at Tools/retoc/retoc.exe (SHA-256 A145F3557EC60B163ED1B78B2F380232D2753FA30350C8013C98E171DB3AE7E7). Preserve its separate licence. The template inputs are a one-time, verified subset of the authorised project-owned M404 Steel cook. No build reads the old project. The packer uses the pinned female UE 5.6 package envelope, skeletons, existing male reference fit, material shaders, textures and native item templates. Those private inputs and the game decoder are intentionally absent from Git.
+
+The writer replaces the female render data, compresses position and tangent-Z morph deltas in groups of 64, rebuilds section skin palettes and morph metadata, and writes the hand mask as a BC1 mip chain. It keeps the package's four inline LOD records at full resolution for the test. The earlier template's two unused tuck exports are outside the 59 active target list. No source body is shipped. A fixed-width JACS name substitution in legacy package headers precedes a fresh UE5_6 Zen conversion. This layout is specific to the fingerprinted Steel template. Do not reuse these offsets against an unknown asset.
+
+Each job under .work/Steel gets its own tree, stage/JACSteel, ownership and client reports, manifest and ZIP. Both stock storefronts are tested. The optional -WithInstalledMods check additionally loads the local JBM and JBMRBBB IoStore files in the reader only. It expects both installed on both platforms. Stock-only tests use neither. Do not set JBM_GAME_TOC when packing both clients. This workstation's default game paths are in Reader/Program.cs.
+
+The audit resolves imported packages and public exports, checks both mesh data records, compares all female positions, indices, UV0, skin weights by bone, tangent frames and decoded morph displacements, and checks the top mask mip. The registry creates one separately identified item without a recipe or item overrides. A passed audit cannot establish in-game shader behaviour, actual slider binding, motion, mask filtering or multiplayer safety.
+
+Tiko's Fighter Torso is an inventory-only control. Its nested armour paths are supported. Both fits use the stock Iron Armour skeleton references. No Tiko assets, metadata or identifiers are packaged.

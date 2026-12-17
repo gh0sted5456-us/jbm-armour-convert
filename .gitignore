@@ -12,3 +12,10 @@
 !/profiles/*.json
 !/Steel Proof.cmd
 !/.gitattributes
+!/Test-Steel.md
+!/Writer/
+!/Writer/templates.json
+!/Tools/
+!/Tools/Test-ManagedPackageOwnership.ps1
+!/Tools/retoc/
+!/Tools/retoc/LICENSE

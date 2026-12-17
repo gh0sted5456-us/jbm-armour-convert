@@ -38,7 +38,7 @@ internal static class Program
         static string Stem(string f) => Path.ChangeExtension(f,null)!;
     }
 
-    static DefaultFileProvider Open(string toc, string map, string? mod=null) {
+    static DefaultFileProvider Open(string toc, string map, string? mod=null,bool jbm=false) {
         var provider = new DefaultFileProvider(Path.GetDirectoryName(toc)!,SearchOption.TopDirectoryOnly,
             new VersionContainer(EGame.GAME_UE5_6), StringComparer.OrdinalIgnoreCase);
         provider.MappingsContainer = new FileUsmapTypeMappingsProvider(map);
@@ -49,6 +49,13 @@ internal static class Program
             provider.RegisterVfs(mod+".pak");
             provider.RegisterVfs(mod+".utoc");
         }
+        if(jbm) {
+            var binaries=toc.Contains("WinGDK")?"WinGDK":"Win64";
+            string mods=Path.GetFullPath(Path.Combine(Path.GetDirectoryName(toc)!,"../../Binaries",binaries,"ue4ss/Mods"));
+            foreach(string folder in new[]{"JBM/paks","RuneSchema/mods/JBMRBBB/paks"})
+                foreach(string companion in Directory.GetFiles(Path.Combine(mods,folder),"*.utoc",SearchOption.AllDirectories))
+                    provider.RegisterVfs(companion);
+        }
         provider.Mount();
         if(mod!=null) Require(provider.MountedVfs.Any(x=>Path.GetFileName(x.Name).Equals(Path.GetFileName(mod)+".utoc",StringComparison.OrdinalIgnoreCase)),
             "Could not mount selected IoStore. Check encryption, compression and companion files.");
@@ -58,8 +65,15 @@ internal static class Program
     static int Main(string[] args) {
         try {
             if(args.Length==0) throw new ArgumentException("Usage: JbmArmour <trio member or folder> [--steel] [--gamepass]");
+            if(args.Length==3 && args[0]=="--write-steel"){
+                var project=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
+                Require(project.StartsWith("F:",StringComparison.OrdinalIgnoreCase)&&Guid.TryParseExact(args[2],"N",out _),"Expected F: and fresh job ID");
+                SteelPackage.Build(project,args[1],Path.Combine(project,".work","Steel",args[2]));
+                return 0;
+            }
             var stems=Discover(args[0]);
-            Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            bool audit=args.Length>=3 && args[1]=="--audit-steel";
+            if(!audit)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
@@ -82,6 +96,12 @@ internal static class Program
             var body=stock.LoadPackageObject<USkeletalMesh>("RSDragonwilds/Content/Art/Skeleton/Player/Body/F_MED_Body_A_01/SK_F_MED_Body_A_01");
             Require(body.ReferenceSkeleton.FinalRefBoneInfo.Length==69 && body.LODModels![0].NumVertices==25636
                 && body.Skeleton!=null && body.SkeletalMaterials.Length>0,"Stock skeletal mesh schema probe failed.");
+            if(audit){
+                bool jbm=args.Contains("--with-jbm");
+                using var candidate=Open(toc,map,stems.Single(),jbm);
+                SteelAudit.Verify(candidate,stems.Single(),args[2],(gdk?"GamePass":"Steam")+(jbm?"-JBM":""));
+                return 0;
+            }
             var outDir=Path.Combine(root,".work",gdk?"GamePass":"Steam",Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(outDir);
             Console.WriteLine(outDir);
@@ -92,7 +112,7 @@ internal static class Program
             foreach (var stem in stems) {
                 using var p=Open(toc,map,stem);
                 var vfs=p.MountedVfs.Single(v=>Path.GetFileName(v.Name).Equals(Path.GetFileName(stem)+".utoc",StringComparison.OrdinalIgnoreCase));
-                var keys=vfs.Files.Keys.Where(k=>Regex.IsMatch(k, @"/Armou?r/[^/]+/.*/SK_[^/]+\.uasset$", RegexOptions.IgnoreCase)).Order();
+                var keys=vfs.Files.Keys.Where(k=>Regex.IsMatch(k, @"/Armou?r/(?:[^/]+/)+SK_[^/]+\.uasset$", RegexOptions.IgnoreCase)).Order();
                 foreach(var key in keys) {
                     var name=Path.GetFileNameWithoutExtension(key);
                     if(!Regex.IsMatch(name,@"_(BODY|LEGS|PANTS|TOP|LOWERHALF|UPPERHALF)(_|$)",RegexOptions.IgnoreCase) ||
@@ -127,6 +147,6 @@ internal static class Program
             Require(rows.Count>0,"No supported skeletal armour candidates in this container.");
             Require(!proof||matches==1,"Original female RBBB Steel Armour chest not found.");
             return 0;
-        } catch(Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+        } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
     }
 }
