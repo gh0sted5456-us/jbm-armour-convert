@@ -65,6 +65,10 @@ internal static class Program
 
     static int Main(string[] args) {
         try {
+            if(args.Length>0 && args[0]=="--notices"){
+                try { Notices.Run(args); return 0; }
+                catch(Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+            }
             if(args.Length==0) throw new ArgumentException("Usage: JbmArmour <trio member or folder> [--steel] [--gamepass]");
             if(args.Length==3 && args[0]=="--write-steel"){
                 var project=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
@@ -182,6 +186,7 @@ internal static class Program
                             Require(++matches==1,"Multiple Steel chest candidates. Select one trio.");
                             Console.WriteLine($"Steel {key} {sections[0].triangles} triangles");
                             Proof.Run(mesh,body,input,outDir,stem);
+                            File.WriteAllText(Path.Combine(outDir,"notice-source.txt"),Path.GetFullPath(args[0]));
                         }
                     } catch(Exception e) { errors.Add(key+" — "+e.Message); }
                 }

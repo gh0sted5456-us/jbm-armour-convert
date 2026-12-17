@@ -19,6 +19,8 @@ pub struct Input {
     path: PathBuf,
     pub piece: Piece,
     pub full: bool,
+    license: Option<PathBuf>,
+    review: Value,
 }
 
 impl Input {
@@ -27,7 +29,31 @@ impl Input {
             Piece::Fighter => ("Fighter Torso", "Vanilla"),
             Piece::Steel => ("Steel Armour chest", "RBBB"),
         };
-        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full})
+        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full,"files":self.review["files"]})
+    }
+    pub fn set_license(&mut self, root: &Path, license: Option<PathBuf>) -> Result<(), String> {
+        let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
+            .creation_flags(HIDE)
+            .arg("--notices")
+            .arg(&self.path)
+            .arg(license.as_deref().unwrap_or(Path::new("-")))
+            .output()
+            .map_err(|_| "Cannot start the notice scanner.")?;
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect());
+        }
+        let review: Value =
+            serde_json::from_slice(&result.stdout).map_err(|_| "Notice check failed.")?;
+        if !review["files"].is_array() || !review["fingerprint"].is_string() {
+            return Err("Notice list missing.".into());
+        }
+        self.review = review;
+        self.license = license;
+        Ok(())
     }
     pub fn check(&self, body: &str, mode: &str) -> Result<(), String> {
         match (self.piece, body, mode) {
@@ -85,6 +111,8 @@ fn detect(mut path: PathBuf) -> Result<Input, String> {
             path,
             piece: Piece::Fighter,
             full: true,
+            license: None,
+            review: Value::Null,
         });
     }
     if path.is_dir() {
@@ -126,7 +154,13 @@ fn detect(mut path: PathBuf) -> Result<Input, String> {
                 && root.join("assets/10-items.jsonc").is_file()
                 && root.join("recipes/20-recipes.jsonc").is_file()
         });
-    Ok(Input { path, piece, full })
+    Ok(Input {
+        path,
+        piece,
+        full,
+        license: None,
+        review: Value::Null,
+    })
 }
 
 pub fn convert(root: &Path, input: &Input, body: &str, mode: &str) -> Result<PathBuf, String> {
@@ -150,6 +184,16 @@ pub fn convert(root: &Path, input: &Input, body: &str, mode: &str) -> Result<Pat
         .env("JAC_INPUT", &input.path)
         .env("JAC_BODY", body)
         .env("JAC_MODE", mode)
+        .env(
+            "JAC_NOTICE_HASH",
+            input.review["fingerprint"]
+                .as_str()
+                .ok_or("Check notices before conversion.")?,
+        )
+        .env(
+            "JAC_LICENSE",
+            input.license.as_deref().unwrap_or(Path::new("")),
+        )
         .env_remove("JBM_GAME_TOC")
         .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
         .output()
@@ -186,6 +230,8 @@ mod tests {
             path: "a".into(),
             piece: Piece::Fighter,
             full: false,
+            license: None,
+            review: Value::Null,
         };
         assert!(file.check("Vanilla", "AddOn").is_ok());
         assert!(file.check("Vanilla", "Standalone").is_err());
@@ -233,7 +279,7 @@ pub fn import(root: &Path, file: &Path) -> Result<(), String> {
         .map_err(|_| "Cannot save the RBBB profile.".into())
 }
 pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
-    let item = detect(path)?;
+    let mut item = detect(path)?;
     if item.piece == Piece::Steel {
         if !enabled(root) {
             return Err(
@@ -262,6 +308,7 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
             );
         }
     }
+    item.set_license(root, None)?;
     Ok(item)
 }
 

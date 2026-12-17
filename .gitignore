@@ -30,3 +30,6 @@
 !/Desktop/src/*.rs
 !/Desktop/Optional/
 !/Desktop/Optional/*.jbm-source.json
+!/Desktop/Build-Icon.ps1
+!/Desktop/crest.svg
+!/Desktop/build.rs

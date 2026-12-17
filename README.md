@@ -4,11 +4,21 @@ A Windows reader and standalone writer for two private proofs, the original fema
 
 ## Windows desktop preview
 
-Run **JBM Armour Converter.exe** from the project root. Drop one mod or browse. **Source body** means the body the author built the armour for. Vanilla is the only default. The original TikoMods 1.0.0 ZIP and Fighter Torso folder select Vanilla. The reader verifies the original package and both Iron Armour skeleton and animation blueprint references before recommending the JBM rig. That recommendation is automatic for this pinned module. Drop the mod, check the source, choose Add-on or Standalone, click Convert and use Open output folder. The app never installs or removes mods.
+Run **JBM Armour Converter.exe** from the project root. If the previous app was open during the build, use **JBM Armour Converter Preview.exe** for the updated window. Drop one mod or browse. **Source body** means the body the author built the armour for. Vanilla is the only default. The original TikoMods 1.0.0 ZIP and Fighter Torso folder select Vanilla. The reader verifies the original package and both Iron Armour skeleton and animation blueprint references before recommending the JBM rig. That recommendation is automatic for this pinned module. Drop the mod, check the source, choose Add-on or Standalone, click Convert and use Open output folder. The app never installs or removes mods.
 
 **Optional RBBB source** — Drop `Desktop/Optional/RBBB.jbm-source.json` on the converter to enable RBBB. It installs only an allowlisted JSON profile in the local Sources folder. Remove that profile and restart to return to Vanilla only. A release could supply this small file separately on GitHub. It contains no source mesh or runnable plug-in code. The only RBBB recipe at present is a separate Steel chest item, with the original female container as input. No whole-set conversion or arbitrary plug-in is supported.
 
 Build with `./Build-Desktop.ps1 -Offline` when both caches are populated. Use Windows x64, Rust stable MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Keep Cargo home on F: or D:. The launcher is a Rust interface over the local .NET reader and PowerShell packers. Keep it with this checkout, its tools and private author data. The zipped preview is a runtime mod, independent of the desktop tools. The desktop build runs Rust tests and a hidden WebView2 smoke test. Use a pre-provisioned toolchain and the local caches for reproducible offline builds.
+
+### Licenses and notices
+
+After dropping a supported mod, choose **Licenses → Review / add**. Check the list of original documents. Use **Add license .txt** or drop a local text file on the window. Replace or remove that attachment before converting. A new mod clears the attachment. No files are uploaded.
+
+The converter scans the selected module, shared Tiko documents and common archive notice locations. It recognizes common names such as LICENSE, COPYING, NOTICE, credits, permissions, README and legal folders, plus common rights statements in text and Markdown. For loose containers, keep the mod in its own folder. In shared download locations only matching names are considered. Use the original ZIP for the best coverage. Check the author's page and other terms yourself. Scanning cannot reliably find terms inside cooked assets, images, nested archives or external links.
+
+Every runtime root gets the unchanged approved `license-jonesing4space.txt` and a `JBM-CONVERSION.txt` attribution and document index. Original documents keep their exact bytes under `Notices/Original/`, with numbered safe filenames. The optional UTF-8 or BOM-marked text license goes in `Notices/Modder/license.txt`. A change to the reviewed files before packaging stops the export. Each packer checks the output ZIP hashes. Limits are 64 documents, 2 MiB per file and 16 MiB of inspected text and documents combined.
+
+Both packers accept `-LicenseTxt 'F:\Mods\My terms.txt'`. New Steel proofs remember the local source location outside the runtime. For older proofs supply `-NoticeSource` pointing to the original mod. Run `./tests/Notices.ps1` after building to check the notice pipeline.
 
 ## Run locally
 

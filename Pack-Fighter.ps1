@@ -1,6 +1,7 @@
-param([Parameter(Mandatory)][string]$TrioMember,[switch]$WithInstalledMods,
+param([Parameter(Mandatory)][string]$TrioMember,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods,
       [ValidateSet('AddOn','Standalone')][string]$Mode='AddOn')
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/Notices.ps1"
 Set-Location $PSScriptRoot
 if((Get-Item .).PSDrive.Name -ne 'F'){throw 'Run under F:'}
 if($env:JBM_GAME_TOC){throw 'Clear JBM_GAME_TOC for both storefront checks'}
@@ -19,6 +20,7 @@ $job="$PWD/.work/Fighter/$id"
 $mod="$job/stage/$moduleId"
 $toc="$mod/paks/$moduleId/${moduleId}_P.utoc"
 $TrioMember=(Resolve-Path -LiteralPath $TrioMember).Path
+$NoticeSource=$TrioMember
 $original='TikoOSRS_FighterTorso'
 if([IO.Path]::GetExtension($TrioMember) -eq '.zip'){
     $src="$PWD/.work/FighterInput/$id/$original"
@@ -143,10 +145,11 @@ if($standalone){
     $packageCount=7
 }
 if((Get-Content "$job/ownership.json" -Raw|ConvertFrom-Json).packages.Count -ne $packageCount){throw 'Wrong cooked package count'}
+$review=Get-ConversionNotices -SourcePath $NoticeSource -LicenseTxt $LicenseTxt -Stage $mod -Edition $Mode -Expected $NoticeFingerprint
 $rows=@(foreach($file in Get-ChildItem -LiteralPath $mod -File -Recurse |Sort-Object FullName){
     [ordered]@{Path=[IO.Path]::GetRelativePath($mod,$file.FullName).Replace('\','/');Bytes=$file.Length;SHA256=(Get-FileHash -LiteralPath $file.FullName).Hash}
 })
-if($rows.Count -ne $fileCount){throw 'Unexpected runtime files'}
+if($rows.Count -ne ($fileCount + 1 + $review.files.Count)){throw 'Unexpected runtime files'}
 $zipPath="$job/$moduleId-$version.zip"
 $zip=[IO.Compression.ZipFile]::Open($zipPath,'Create')
 try{
@@ -168,7 +171,7 @@ try{
 $unit=[ordered]@{
     Mode=$Mode;Id=$settings.id;Version=$settings.version;Preview=$true
     Paths=[ordered]@{Steam="Steam/Binaries/Win64/ue4ss/Mods/RuneSchema/mods/$moduleId";GamePass="Game Pass/Binaries/WinGDK/ue4ss/Mods/RuneSchema/mods/$moduleId"}
-    Files=$rows;Verification="Offline only. $packageCount packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance."
+    Files=$rows;NoticeFingerprint=$review.fingerprint;Verification="Offline only. $packageCount packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance."
 }
 [ordered]@{SchemaVersion=1;RuntimeUnits=@($unit);ZipSHA256=(Get-FileHash -LiteralPath $zipPath).Hash;SourceMemberSHA256=(Get-FileHash -LiteralPath $TrioMember).Hash} | ConvertTo-Json -Depth 10 | Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 if($standalone){Write-Output 'Remove TikoOSRS_FighterTorso and JACFighter before placing JACFighterStandalone in RuneSchema/mods.'}

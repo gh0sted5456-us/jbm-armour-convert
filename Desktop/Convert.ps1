@@ -20,15 +20,17 @@ function Find-OutputJob($Lines,[string]$Category){
     }
     throw 'The converter returned no output directory.'
 }
+$notices=@{LicenseTxt=$env:JAC_LICENSE;NoticeFingerprint=$env:JAC_NOTICE_HASH}
+if($env:JAC_NOTICE_HASH -and $env:JAC_NOTICE_HASH -cnotmatch '^[A-F0-9]{64}$'){throw 'Review the mod notices before conversion.'}
 try {
     if($body -ceq 'Vanilla'){
-        $lines=& ./Pack-Fighter.ps1 -TrioMember $inputFile -Mode $mode -WarningAction Continue
+        $lines=& ./Pack-Fighter.ps1 -TrioMember $inputFile -Mode $mode @notices -WarningAction Continue
         $job=Find-OutputJob $lines Fighter
     }elseif($body -ceq 'RBBB' -and $mode -ceq 'Standalone'){
         $proofLines=& $exe $inputFile --steel
         if($LASTEXITCODE){throw 'Steel mesh checks failed. Use the original RBBB 3 container.'}
         $proofJob=Find-OutputJob $proofLines Steam
-        $lines=& ./Pack-Steel.ps1 -Proof "$proofJob/Steel.jbmproof"
+        $lines=& ./Pack-Steel.ps1 -Proof "$proofJob/Steel.jbmproof" -NoticeSource $inputFile @notices
         $job=Find-OutputJob $lines Steel
     }else{throw 'RBBB Steel currently supports Standalone only.'}
     $manifest=Get-Content -LiteralPath "$job/manifest.json" -Raw|ConvertFrom-Json

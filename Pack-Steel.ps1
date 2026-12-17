@@ -1,5 +1,6 @@
-param([Parameter(Mandatory)][string]$Proof,[switch]$WithInstalledMods)
+param([Parameter(Mandatory)][string]$Proof,[string]$LicenseTxt,[string]$NoticeFingerprint,[string]$NoticeSource,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/Notices.ps1"
 Set-Location $PSScriptRoot
 if((Get-Item .).PSDrive.Name -ne 'F'){throw 'Run under F:'}
 $env:TEMP=$env:TMP=$env:TMPDIR="$PWD/.work/tmp"
@@ -9,6 +10,9 @@ $exe="$PWD/Reader/bin/Release/net10.0/JbmArmour.exe"
 $rt="$PWD/Tools/retoc/retoc.exe"
 if((Get-FileHash -LiteralPath $rt).Hash -ne 'A145F3557EC60B163ED1B78B2F380232D2753FA30350C8013C98E171DB3AE7E7'){throw 'Unexpected retoc version'}
 $Proof=(Resolve-Path -LiteralPath $Proof).Path
+$savedSource=Join-Path (Split-Path $Proof) 'notice-source.txt'
+if(!$NoticeSource -and (Test-Path -LiteralPath $savedSource)){$NoticeSource=Get-Content -LiteralPath $savedSource -Raw}
+if(!$NoticeSource){Write-Warning 'Legacy proof has no source path. Use -NoticeSource with the original mod to include its notices.'}
 $id=[guid]::NewGuid().ToString('N')
 $job="$PWD/.work/Steel/$id"
 $mod="$job/stage/JACSteel"
@@ -42,10 +46,11 @@ if($settings.id -ne 'JACSteel' -or $settings.requires.Count -ne 0 -or $registry.
 $shader=Get-ChildItem "$job/tree" -Recurse -Filter M_JBM_JACS.uexp
 $bytes=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($shader.FullName))
 foreach($symbol in 'PCD3D_SM5','PCD3D_SM6','DXIL','DXBC'){if(!$bytes.Contains($symbol)){throw "Missing $symbol"}}
+$review=Get-ConversionNotices -SourcePath $NoticeSource -LicenseTxt $LicenseTxt -Stage $mod -Edition 'Standalone' -Expected $NoticeFingerprint
 $rows=@(foreach($file in Get-ChildItem -LiteralPath $mod -File -Recurse |Sort-Object FullName){
     [ordered]@{Path=[IO.Path]::GetRelativePath($mod,$file.FullName).Replace('\','/');Bytes=$file.Length;SHA256=(Get-FileHash -LiteralPath $file.FullName).Hash}
 })
-if($rows.Count -ne 7){throw 'Unexpected runtime files'}
+if($rows.Count -ne (7 + 1 + $review.files.Count)){throw 'Unexpected runtime files'}
 $zipPath="$job/JACSteel-0.1.0-private.zip"
 $zip=[IO.Compression.ZipFile]::Open($zipPath,'Create')
 try{
@@ -67,7 +72,7 @@ try{
 $unit=[ordered]@{
     Id=$settings.id;Version=$settings.version;Preview=$true
     Paths=[ordered]@{Steam='Steam/Binaries/Win64/ue4ss/Mods/RuneSchema/mods/JACSteel';GamePass='Game Pass/Binaries/WinGDK/ue4ss/Mods/RuneSchema/mods/JACSteel'}
-    Files=$rows;Verification='Offline only. 29 packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance.'
+    Files=$rows;NoticeFingerprint=$review.fingerprint;Verification='Offline only. 29 packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance.'
 }
 [ordered]@{SchemaVersion=1;RuntimeUnits=@($unit);ZipSHA256=(Get-FileHash -LiteralPath $zipPath).Hash;ProofSHA256=(Get-FileHash -LiteralPath $Proof).Hash} | ConvertTo-Json -Depth 10 | Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Get-FileHash -LiteralPath $zipPath |Format-List

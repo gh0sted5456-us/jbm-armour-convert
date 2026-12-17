@@ -16,6 +16,11 @@ function Confirm-FighterSource([string]$Source,[string]$TikoZip){
         try{
             $prefix="RuneSchema/mods/$id/"
             $entries=@($zip.Entries|Where-Object {$_.FullName.StartsWith($prefix) -and $_.Name})
+            if($entries.Count -ne $expected.Count){
+                . "$PSScriptRoot/Notices.ps1"
+                $review=Get-ConversionNotices -SourcePath $TikoZip
+                $entries=@($entries | Where-Object {$_.FullName -cnotin $review.files.name})
+            }
             if($entries.Count -ne $expected.Count){throw 'Unexpected original Fighter Torso file list'}
             foreach($rel in $expected.Keys){
                 $entry=$zip.GetEntry($prefix+$rel)

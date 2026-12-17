@@ -7,7 +7,8 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::{Theme, WindowBuilder},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    window::{Icon, Theme, WindowBuilder},
 };
 use wry::{DragDropEvent, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
@@ -54,6 +55,14 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("JBM Armour Converter")
+        .with_window_icon(Some(Icon::from_resource(
+            101,
+            Some(tao::dpi::PhysicalSize::new(32, 32)),
+        )?))
+        .with_taskbar_icon(Some(Icon::from_resource(
+            101,
+            Some(tao::dpi::PhysicalSize::new(64, 64)),
+        )?))
         .with_visible(!smoke())
         .with_inner_size(LogicalSize::new(560., 665.))
         .with_min_inner_size(LogicalSize::new(450., 520.))
@@ -68,7 +77,9 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         .with_default_context_menus(false)
         .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:text/html"))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_html(include_str!("../index.html"))
+        .with_html(
+            include_str!("../index.html").replace("<!--crest-->", include_str!("../crest.svg")),
+        )
         .with_drag_drop_handler(move |e| {
             let msg = match e {
                 DragDropEvent::Enter { .. } => Message::Highlight(true),
@@ -117,6 +128,14 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(Message::Highlight(on)) if !busy=>send(json!({"state":"over","on":on})),
             Event::UserEvent(Message::Drop(mut paths)) if !busy=>{
+                if paths.len()==1 && paths[0].extension().is_some_and(|e|e.eq_ignore_ascii_case("txt")){
+                    let Some(item)=input.as_mut() else{error("Drop an armour mod before adding a license.");return};
+                    match item.set_license(&root,Some(paths.remove(0))){
+                        Ok(())=>{output=None;send(item.selection());},
+                        Err(msg)=>error(&msg)
+                    }
+                    return
+                }
                 input=None; output=None;
                 send(json!({"state":"clear"}));
                 if paths.len()!=1 {error("Drop one armour mod at a time.");return}
@@ -140,8 +159,11 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                     "ready" if smoke()=>{
                         let _=web.evaluate_script(r#"(()=>{
                             let ok=el('rbbb').hidden&&selected('body')==='Vanilla'&&el('go').disabled;
-                            let report=[ok,document.body.scrollHeight,innerHeight];update({state:'picked',body:'Vanilla',full:true,name:'Fighter Torso',file:'TikoMods.zip'});
+                            let report=[ok,document.body.scrollHeight,innerHeight];update({state:'picked',body:'Vanilla',full:true,name:'Fighter Torso',file:'TikoMods.zip',files:[{name:'LICENSE.md',custom:false},{name:'Author.txt',custom:true}]});
                             ok=ok&&!el('go').disabled&&!el('rig').hidden;
+                            el("review").click();
+                            ok=ok&&el("sheet").open&&el("docs").children.length===2&&!el("remove-license").hidden;
+                            el("sheet").close();
                             report.push(ok);radio('Standalone').click();
                             ok=ok&&selected('mode')==='Standalone'&&document.body.scrollHeight<=innerHeight+1;
                             report.push(ok,document.body.scrollHeight,innerHeight);update({state:'clear'});update({state:'sources',enabled:true});
@@ -154,6 +176,18 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                         send(json!({"state":"sources","enabled":conversion::enabled(&root)}));
                         if !queued.is_empty(){let _=proxy.send_event(Message::Drop(std::mem::take(&mut queued)));}
                     },
+                    "license"|"remove-license"=>{
+                        let Some(item)=input.as_mut() else{return};
+                        let file=if msg=="license"{
+                            let chosen=rfd::FileDialog::new().set_parent(&window).add_filter("Modder license",&["txt"]).pick_file();
+                            if chosen.is_none(){return}
+                            chosen
+                        }else{None};
+                        match item.set_license(&root,file){
+                            Ok(())=>{output=None;send(item.selection());},
+                            Err(msg)=>error(&msg)
+                        }
+                    }
                     "pick"|"folder"=>{
                         let picker=rfd::FileDialog::new().set_parent(&window);
                         let selected=if msg=="pick" {picker.add_filter("Armour mods",&["zip","pak","utoc","ucas","json"]).pick_file()}else{picker.pick_folder()};
