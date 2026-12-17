@@ -1,0 +1,132 @@
+using CUE4Parse.Compression;
+using CUE4Parse.FileProvider;
+using CUE4Parse.MappingsProvider.Usmap;
+using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
+using CUE4Parse.UE4.Versions;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Numerics;
+using System.Text.RegularExpressions;
+
+internal static class Program
+{
+    public static string Hash(string file) {
+        using var stream = File.OpenRead(file);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
+    public static void Require(bool ok, string message) {
+        if (!ok) throw new InvalidDataException(message);
+    }
+
+    static string[] Discover(string input) {
+        var path = Path.GetFullPath(input);
+        var stems = Directory.Exists(path)
+            ? Directory.GetFiles(path).Where(IsContainer).Select(Stem).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(x => !Path.GetFileName(x).Equals("global",StringComparison.OrdinalIgnoreCase)).Order().ToArray()
+            : IsContainer(path) && File.Exists(path) ? new[]{Stem(path)} : [];
+        Require(stems.Length>0, "Drop a .pak, .utoc, .ucas or folder containing a mod.");
+        foreach (var stem in stems) {
+            foreach (var ext in new[]{".pak",".utoc",".ucas"}) {
+                var file = stem+ext;
+                Require(File.Exists(file), $"Missing {Path.GetFileName(file)}. Select the complete IoStore trio. Legacy PAK-only input is unsupported.");
+                Require(new FileInfo(file).Length>0, $"Empty companion {file}");
+            }
+            Require(!File.Exists(stem+"_s1.ucas"),"Partitioned IoStore input is unsupported in this proof.");
+        }
+        return stems;
+        static bool IsContainer(string f) => Path.GetExtension(f).ToLowerInvariant() is ".pak" or ".utoc" or ".ucas";
+        static string Stem(string f) => Path.ChangeExtension(f,null)!;
+    }
+
+    static DefaultFileProvider Open(string toc, string map, string? mod=null) {
+        var provider = new DefaultFileProvider(Path.GetDirectoryName(toc)!,SearchOption.TopDirectoryOnly,
+            new VersionContainer(EGame.GAME_UE5_6), StringComparer.OrdinalIgnoreCase);
+        provider.MappingsContainer = new FileUsmapTypeMappingsProvider(map);
+        // Only register explicit inputs. Never mount a user's entire installed mod directory.
+        provider.RegisterVfs(Path.Combine(Path.GetDirectoryName(toc)!,"global.utoc"));
+        provider.RegisterVfs(toc);
+        if(mod!=null) {
+            provider.RegisterVfs(mod+".pak");
+            provider.RegisterVfs(mod+".utoc");
+        }
+        provider.Mount();
+        if(mod!=null) Require(provider.MountedVfs.Any(x=>Path.GetFileName(x.Name).Equals(Path.GetFileName(mod)+".utoc",StringComparison.OrdinalIgnoreCase)),
+            "Could not mount selected IoStore. Check encryption, compression and companion files.");
+        return provider;
+    }
+
+    static int Main(string[] args) {
+        try {
+            if(args.Length==0) throw new ArgumentException("Usage: JbmArmour <trio member or folder> [--steel] [--gamepass]");
+            var stems=Discover(args[0]);
+            Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
+            var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
+            Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
+            var tmp=Directory.CreateDirectory(Path.Combine(root,".work","tmp")).FullName;
+            foreach(var key in new[]{"TEMP","TMP","TMPDIR"})Environment.SetEnvironmentVariable(key,tmp);
+            var input=Path.Combine(root,"private");
+            var toc=Environment.GetEnvironmentVariable("JBM_GAME_TOC")??(gdk?
+                @"D:\XboxGames\RuneScape- Dragonwilds\Content\RSDragonwilds\Content\Paks\RSDragonwilds-WinGDK.utoc":
+                @"D:\Program Files (x86)\Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc");
+            var map=Path.Combine(input,"Luminance.usmap");
+            Require(File.Exists(toc)&&Hash(toc)==(gdk?"E83A5C4C0E37E7E0D8214513C8A6D247EFB8733B564AD01D946345EA3B67032F":"B72F11255E9B79244450AEBE1273EA17F992B42A14E56211BBAD7DCF168107F1"),
+                "Missing or unsupported game build. Check JBM_GAME_TOC and the selected storefront.");
+            Require(File.Exists(map)&&Hash(map)=="847629738B7B35D713E2FAABF3B6A6042D631BF3F23F1E840FF537D1E843A408",
+                "Missing or mismatched build mapping. Supply the verified private/Luminance.usmap.");
+            var oodle=Environment.GetEnvironmentVariable("JBM_OODLE")??@"D:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll";
+            Require(File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
+            Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
+            OodleHelper.Initialize(oodle);
+            using var stock=Open(toc,map);
+            var body=stock.LoadPackageObject<USkeletalMesh>("RSDragonwilds/Content/Art/Skeleton/Player/Body/F_MED_Body_A_01/SK_F_MED_Body_A_01");
+            Require(body.ReferenceSkeleton.FinalRefBoneInfo.Length==69 && body.LODModels![0].NumVertices==25636
+                && body.Skeleton!=null && body.SkeletalMaterials.Length>0,"Stock skeletal mesh schema probe failed.");
+            var outDir=Path.Combine(root,".work",gdk?"GamePass":"Steam",Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(outDir);
+            Console.WriteLine(outDir);
+            Console.WriteLine(proof?"Checking the original female RBBB Steel chest...":"Scanning armour candidates...");
+            var matches=0;
+            var rows=new List<object>();
+            var errors=new List<string>();
+            foreach (var stem in stems) {
+                using var p=Open(toc,map,stem);
+                var vfs=p.MountedVfs.Single(v=>Path.GetFileName(v.Name).Equals(Path.GetFileName(stem)+".utoc",StringComparison.OrdinalIgnoreCase));
+                var keys=vfs.Files.Keys.Where(k=>Regex.IsMatch(k, @"/Armou?r/[^/]+/.*/SK_[^/]+\.uasset$", RegexOptions.IgnoreCase)).Order();
+                foreach(var key in keys) {
+                    var name=Path.GetFileNameWithoutExtension(key);
+                    if(!Regex.IsMatch(name,@"_(BODY|LEGS|PANTS|TOP|LOWERHALF|UPPERHALF)(_|$)",RegexOptions.IgnoreCase) ||
+                        Regex.IsMatch(name,@"(nude|naked|bare|head|face|hair|feet|skin|bodybase)",RegexOptions.IgnoreCase)) continue;
+                    try {
+                        Require(p.Files[key]==vfs.Files[key],"Package shadowed by another container.");
+                        var mesh=p.LoadPackage(key[..^7]).GetExports().OfType<USkeletalMesh>().SingleOrDefault();
+                        if(mesh==null) continue;
+                        Require(mesh.LODModels is {Length:>0},"Missing cooked LODs.");
+                        var slots=mesh.SkeletalMaterials.Select(m=>new { name=m.MaterialSlotName.Text, path=m.MaterialInterface?.ResolvedObject?.GetPathName() }).ToArray();
+                        bool cloth=mesh.LODModels!.Any(l=>l.Sections.Any(s=>s.CorrespondClothAssetIndex>=0));
+                        bool mixed=slots.Any(s=>Regex.IsMatch(s.name,@"skin|nude|bare|foot|feet|body|head",RegexOptions.IgnoreCase));
+                        bool steel=key.EndsWith("/Armour/F_RB3/SteelArmour_01/SK_F_MED_BODY_SteelArmour_01.uasset",StringComparison.OrdinalIgnoreCase);
+                        var sections=mesh.LODModels!.Select(l=>new {l.NumVertices,triangles=l.Indices!.Length/3,
+                            sections=l.Sections.Select(s=>new {s.MaterialIndex,s.NumTriangles,s.NumVertices,s.MaxBoneInfluences}).ToArray()}).ToArray();
+                        rows.Add(new {container=Path.GetFileName(stem),key,slots,sections,cloth,mixed,
+                            bones=mesh.ReferenceSkeleton.FinalRefBoneInfo.Length, skeleton=mesh.Skeleton?.ResolvedObject?.GetPathName(),
+                            status=cloth?"unsupported cloth":mixed?"review embedded skin":steel?"Steel candidate":"inventory only"});
+                        if(steel && proof) {
+                            Require(!mixed && !cloth && slots.Length==7 && slots.All(s=>!string.IsNullOrWhiteSpace(s.path)) &&
+                                sections.Length==1 && sections[0].NumVertices==83215,"Unexpected Steel chest revision or missing materials.");
+                            Require(++matches==1,"Multiple Steel chest candidates. Select one trio.");
+                            Console.WriteLine($"Steel {key} {sections[0].triangles} triangles");
+                            Proof.Run(mesh,body,input,outDir,stem);
+                        }
+                    } catch(Exception e) { errors.Add(key+" — "+e.Message); }
+                }
+            }
+            File.WriteAllText(Path.Combine(outDir,"inventory.json"),JsonSerializer.Serialize(new {toc,gameSha256=Hash(toc),mappingSha256=Hash(map),rows,errors},new JsonSerializerOptions{WriteIndented=true}));
+            Console.WriteLine($"{rows.Count} armour candidates, {errors.Count} rejected packages");
+            Require(errors.Count==0,string.Join("\n",errors.Take(3)));
+            Require(rows.Count>0,"No supported skeletal armour candidates in this container.");
+            Require(!proof||matches==1,"Original female RBBB Steel Armour chest not found.");
+            return 0;
+        } catch(Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+    }
+}

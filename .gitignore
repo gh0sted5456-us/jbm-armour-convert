@@ -1,0 +1,14 @@
+*
+!/.gitignore
+!/README.md
+!/license-jonesing4space.txt
+!/Reader/
+!/Reader/*.cs
+!/Reader/*.csproj
+!/tests/
+!/tests/*.ps1
+!/*.ps1
+!/profiles/
+!/profiles/*.json
+!/Steel Proof.cmd
+!/.gitattributes

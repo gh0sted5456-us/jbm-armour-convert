@@ -1,0 +1,4 @@
+license-jonesing4space.txt -text
+*.cmd text eol=crlf
+*.cs text eol=lf
+*.csproj text eol=lf
