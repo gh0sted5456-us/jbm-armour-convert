@@ -256,9 +256,7 @@ static class Fighter {
                 maxErrorCm=worst,morphs=deltas.ToDictionary(x=>x.Key,x=>x.Value.Max(v=>v.Length()))});
         }
         if(check){
-            var material=provider.LoadPackage("RSDragonwilds/Content/Mods/TikoOSRS/Materials/M_TikoArmour").GetExports().First(o=>o.Name=="M_TikoArmour");
-            bool morphUsageField=material.Properties.Any(t=>t.Name.Text=="bUsedWithMorphTargets");
-            if(!morphUsageField)Console.WriteLine("Warning: M_TikoArmour has no explicit morph usage. Test for material fallback in game.");
+            bool morphUsageField=FighterMaterials.Check(provider);
             File.WriteAllText(Path.Combine(job,label+".json"),JsonConvert.SerializeObject(new {label,reports,morphUsageField,inGameTested=false},Formatting.Indented));
         }
     }

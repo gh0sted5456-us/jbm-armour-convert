@@ -75,7 +75,8 @@ internal static class Program
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
-            if(!audit&&!fighter)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            bool materials=args.Length>=3 && args[1]=="--check-fighter-materials";
+            if(!audit&&!fighter&&!materials)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
@@ -94,6 +95,14 @@ internal static class Program
             Require(File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
             Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
             OodleHelper.Initialize(oodle);
+            if(materials){
+                Require(args.Skip(3).All(a=>a is "--gamepass" or "--with-jbm"),"Unknown material check option.");
+                var original=Discover(args[2]).Single();
+                Fighter.Pin(original);
+                using var pair=Open(toc,map,original,args.Contains("--with-jbm"),stems.Single(),true);
+                FighterMaterials.Check(pair);
+                return 0;
+            }
             using var stock=Open(toc,map);
             var body=stock.LoadPackageObject<USkeletalMesh>("RSDragonwilds/Content/Art/Skeleton/Player/Body/F_MED_Body_A_01/SK_F_MED_Body_A_01");
             Require(body.ReferenceSkeleton.FinalRefBoneInfo.Length==69 && body.LODModels![0].NumVertices==25636

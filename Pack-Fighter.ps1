@@ -101,4 +101,5 @@ $unit=[ordered]@{
     Files=$rows;Verification='Offline only. 4 packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance.'
 }
 [ordered]@{SchemaVersion=1;RuntimeUnits=@($unit);ZipSHA256=(Get-FileHash -LiteralPath $zipPath).Hash;SourceMemberSHA256=(Get-FileHash -LiteralPath $TrioMember).Hash} | ConvertTo-Json -Depth 10 | Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+Write-Warning 'JACFighter requires the original TikoOSRS_FighterTorso folder alongside it. Installing the ZIP alone leaves the torso and gloves without their materials. See Test-Fighter.md.'
 Get-FileHash -LiteralPath $zipPath |Format-List
