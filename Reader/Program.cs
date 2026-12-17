@@ -75,7 +75,8 @@ internal static class Program
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
-            bool materials=args.Length>=3 && args[1]=="--check-fighter-materials";
+            bool standalone=args.Contains("--standalone");
+            bool materials=args.Length>=2 && args[1]=="--check-fighter-materials";
             if(!audit&&!fighter&&!materials)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
@@ -96,7 +97,13 @@ internal static class Program
             Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
             OodleHelper.Initialize(oodle);
             if(materials){
-                Require(args.Skip(3).All(a=>a is "--gamepass" or "--with-jbm"),"Unknown material check option.");
+                if(standalone){
+                    Require(args.Skip(2).All(a=>a is "--standalone" or "--gamepass" or "--with-jbm"),"Standalone checks take no original mod.");
+                    using var standaloneMod=Open(toc,map,stems.Single(),args.Contains("--with-jbm"),null,true);
+                    FighterMaterials.Check(standaloneMod,true);
+                    return 0;
+                }
+                Require(args.Length>=3 && args.Skip(3).All(a=>a is "--gamepass" or "--with-jbm"),"Expected the original Fighter Torso trio.");
                 var original=Discover(args[2]).Single();
                 Fighter.Pin(original);
                 using var pair=Open(toc,map,original,args.Contains("--with-jbm"),stems.Single(),true);
@@ -114,10 +121,15 @@ internal static class Program
                 bool jbm=args.Contains("--with-jbm");
                 var stem=stems.Single();
                 Fighter.Pin(stem);
-                var candidate=Path.Combine(job,"stage","JACFighter","paks","JACFighter","JACFighter_P");
+                Require(args.Skip(3).All(a=>a is "--standalone" or "--gamepass" or "--with-jbm"),"Unknown Fighter option");
+                var module=standalone?"JACFighterStandalone":"JACFighter";
+                var candidate=Path.Combine(job,"stage",module,"paks",module,module+"_P");
                 if(check)Discover(candidate+".utoc");
-                using var p=Open(toc,map,stem,jbm,check?candidate:null,true);
-                Fighter.Run(body,p,input,job,check,(gdk?"GamePass":"Steam")+(jbm?"-JBM":""));
+                // Isolate comparison data from the runtime mount. An original dependency cannot
+                // silently rescue a broken standalone material or mask during validation.
+                using var source=Open(toc,map,stem);
+                using var runtime=check?Open(toc,map,candidate,jbm,standalone?null:stem,true):null;
+                Fighter.Run(body,source,runtime,input,job,standalone,(gdk?"GamePass":"Steam")+(jbm?"-JBM":""));
                 return 0;
             }
             if(audit){

@@ -18,3 +18,7 @@ dotnet restore Reader --source $feed
 if ($LASTEXITCODE) { throw 'Restore failed' }
 dotnet build Reader -c Release --no-restore --disable-build-servers
 if ($LASTEXITCODE) { throw 'Build failed' }
+# Record the build host for drag-and-drop launches when cmd cannot read a long PATH.
+if($PSVersionTable.PSVersion.Major -ge 7){
+    Set-Content -LiteralPath .work/pwsh.txt -Value (Join-Path $PSHOME 'pwsh.exe') -Encoding utf8NoBOM
+}

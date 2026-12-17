@@ -10,11 +10,11 @@ static class FighterFit {
     // Sample the original BC1 skin mask at each intersecting edge. Counts are diagnostics,
     // not a guarantee about bilinear filtering, motion or the game's hiding rules.
     public static object Measure(DefaultFileProvider provider,char sex,V[] p,Triangle[] faces,
-        Dictionary<string,V[]> decoded,bool jbm){
+        Dictionary<string,V[]> decoded,bool jbm,bool standalone){
         var body=provider.LoadPackageObject<USkeletalMesh>(
             $"RSDragonwilds/Content/Art/Skeleton/Player/Body/{sex}_MED_Body_A_01/SK_{sex}_MED_Body_A_01");
         var mask=provider.LoadPackageObject<UTexture2D>(
-            $"RSDragonwilds/Content/Mods/TikoOSRS/Armour/FighterTorso/{sex}_MED/T_{sex}_BODY_FighterTorso_BM");
+            $"RSDragonwilds/Content/{Fighter.Assets(standalone)}Armour/FighterTorso/{sex}_MED/T_{sex}_BODY_FighterTorso_BM");
         var mip=mask.GetFirstMip()!;
         int size=mip.SizeX;
         var bc=mip.BulkData!.Data!;

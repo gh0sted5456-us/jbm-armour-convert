@@ -50,15 +50,25 @@ The audit resolves imported packages and public exports, checks both mesh data r
 
 ## Vanilla source proof with Tiko's Fighter Torso 1.0.0
 
-Use the exact permitted original Fighter Torso trio. The packer accepts a member of that trio. Supply the same reader dependencies, local retoc, Female.npz and FemaleUV.bin described above, plus the pinned private Male.npz. This path has no Steel template dependency. Build the reader first.
+Drop a permitted TikoMods 1.0.0 ZIP or its complete `TikoOSRS_FighterTorso` folder on **Fighter Converter.cmd** and choose a mode. The launcher needs PowerShell 7 on PATH and the built reader. It prints the ZIP path and leaves the install alone. Both modes need the local retoc and reader prerequisites, Female.npz, FemaleUV.bin and Male.npz. The Steel templates are unnecessary for this proof.
+
+| Choice | Keep installed | Result |
+| --- | --- | --- |
+| 1 • Add-on (default) | Original module and JACFighter | A second test item referring to the original material slots, masks and icon |
+| 2 • Standalone | JACFighterStandalone only | Replacement with the original Fighter Torso identity and recipe, two converted meshes, two wearable records and thirteen local material and texture packages |
+
+Use the same choices from PowerShell. A single trio member also works for AddOn. Standalone needs the item and recipe in the original module layout, so supply the full folder or ZIP.
 
 ```powershell
-./Pack-Fighter.ps1 -TrioMember ./private/TikoFighter/TikoOSRS_FighterTorso.utoc -WithInstalledMods
+./Pack-Fighter.ps1 -TrioMember 'F:\Mods\TikoMods.zip' -Mode Standalone -WithInstalledMods
+./Pack-Fighter.ps1 -TrioMember 'F:\Mods\TikoOSRS_FighterTorso' -Mode AddOn -WithInstalledMods
 ./tests/Fighter.ps1 -Job '<printed F: job directory>'
 ```
 
-The packer always reads both stock storefronts. The switch also mounts the JBM paks on both clients for the full regression. Each job under .work/Fighter contains the four-package cook, staged module, ownership check, ZIP, manifest and per-client reports. See [Test-Fighter.md](Test-Fighter.md) for dependencies, risks and manual tests. Keep these outputs local.
+Each fresh job in .work/Fighter contains a stage, ownership check, ZIP, manifest and client reports. Both stock storefronts are checked. Use -WithInstalledMods to run the additional two JBM checks required by the regression script. See [Test-Fighter.md](Test-Fighter.md) for the different install layouts. Keep both outputs private.
 
-The UE 5.6 writer generates new package tables and preserves each single-LOD neutral render buffer, slot order, rig and wearable fields. It references Tiko's original material instances and masks. A separate RuneSchema clone points to two new wearable records and meshes under /Game/JBM/. The female fit uses body UV correspondence to generate a fixed target, then transfers sliders at the fitted positions. The male fit transfers sliders directly. Readback checks the original buffers, resolved references, decoded deltas, mask intersections and a three-slider combination. No body or head is included.
+The standalone packer uses the pinned Steam global metadata and retoc to recover only the thirteen required non-mesh packages. It changes their package references to /Game/JBM/JACFit/v1/ and rebuilds the Zen tables. Validation compares all cooked export payloads and eight bulk streams byte for byte. The original is open in a separate comparison provider and cannot satisfy runtime dependencies. The two editions share the converted mesh paths. Install one edition at a time.
+
+The UE 5.6 writer preserves each single-LOD neutral render buffer, slot order, rig and wearable settings. The female fit uses body UV correspondence to generate a fixed target, then transfers sliders at the fitted positions. The male fit transfers sliders directly. Readback checks the original buffers, resolved references, decoded deltas, mask intersections and a three-slider combination. No body or head is included.
 
 Only the two pinned meshes are supported. The writer rejects changed inputs before using fixed offsets. Do not apply this layout to other mods, streamed LODs, Chaos Cloth, different exports or a different game build.

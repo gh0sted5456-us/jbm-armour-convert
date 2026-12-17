@@ -14,14 +14,42 @@ if(!$LASTEXITCODE -or "$problem" -notmatch 'Unsupported Fighter Torso trio' -or 
     throw 'Unverified source reached writer'
 }
 $manifest=Get-Content "$Job/manifest.json" -Raw|ConvertFrom-Json
-if($manifest.ZipSHA256 -ne (Get-FileHash -LiteralPath "$Job/JACFighter-0.1.0-private.zip").Hash){throw 'ZIP changed'}
+$unit=$manifest.RuntimeUnits[0]
+$module=$unit.Id
+$standalone=$module -ceq 'JACFighterStandalone'
+if(!$standalone -and $module -cne 'JACFighter'){throw 'Unknown Fighter edition'}
+$zipPath="$Job/$module-$($unit.Version).zip"
+if($manifest.ZipSHA256 -ne (Get-FileHash -LiteralPath $zipPath).Hash){throw 'ZIP changed'}
+$stage="$Job/stage/$module"
+$metadata=Get-Content -LiteralPath "$stage/mod.json" -Raw|ConvertFrom-Json
+$items=Get-Content -LiteralPath "$stage/assets/10-items.jsonc" -Raw|ConvertFrom-Json -AsHashtable
+$item=$items.Values|Select-Object -First 1
+if($items.Count -ne 1 -or $metadata.id -cne $module){throw 'Unexpected registration'}
+if($standalone){
+    $recipe=Get-Content -LiteralPath "$stage/recipes/20-recipes.jsonc" -Raw|ConvertFrom-Json
+    if($metadata.requires.Count -or $item.InternalName -cne 'tikoosrs_fighter_torso' -or
+       $item.PersistenceID -cne 'n945ZJooRnGm8f-xmoazeQ' -or !$item.Icon.StartsWith('/Game/JBM/') -or
+       $recipe.RECIPE_TikoOSRS_FighterTorso.Properties.ItemsCreated[0].ItemData -cnotin $items.Keys){throw 'Replacement item or recipe changed'}
+    $prefix="$module/"
+    & $exe "$stage/paks/$module/${module}_P.utoc" --check-fighter-materials --standalone
+    if($LASTEXITCODE){throw 'Standalone must resolve without the source mod'}
+}else{
+    if($metadata.requires.Count -ne 1 -or $metadata.requires[0] -cne 'TikoOSRS_FighterTorso' -or
+       $item.InternalName -cne 'jac_fighter_torso' -or (Test-Path "$stage/recipes")){throw 'Add-on must require the original and add a distinct item'}
+    $prefix="RuneSchema/mods/$module/"
+}
+$archive=[IO.Compression.ZipFile]::OpenRead($zipPath)
+try{
+    if($archive.Entries.Count -ne $unit.Files.Count){throw 'Unexpected ZIP layout'}
+    foreach($file in $unit.Files){if(!$archive.GetEntry($prefix+$file.Path)){throw "Missing runtime file $($file.Path)"}}
+}finally{$archive.Dispose()}
 foreach($file in $manifest.RuntimeUnits[0].Files){
-    if($file.SHA256 -ne (Get-FileHash -LiteralPath "$Job/stage/JACFighter/$($file.Path)").Hash){throw 'Runtime changed'}
+    if($file.SHA256 -ne (Get-FileHash -LiteralPath "$stage/$($file.Path)").Hash){throw 'Runtime changed'}
 }
 foreach($platform in 'Steam','GamePass'){
     foreach($suffix in '','-JBM'){
         $report=Get-Content "$Job/$platform$suffix.json" -Raw|ConvertFrom-Json -AsHashtable
-        if($report.reports.Count -ne 2 -or $report.inGameTested -or $report.label -ne "$platform$suffix"){throw 'Incorrect report'}
+        if([bool]$report.standalone -ne $standalone -or $report.reports.Count -ne 2 -or $report.inGameTested -or $report.label -ne "$platform$suffix"){throw 'Incorrect report'}
         foreach($sex in 'Female','Male'){
             $mesh=@($report.reports|Where-Object body -eq $sex)
             if($mesh.Count -ne 1){throw 'Missing body'}
