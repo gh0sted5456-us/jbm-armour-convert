@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "id": "RBBB",
+  "displayName": "RBBB",
+  "sourceBody": "RBBB",
+  "adapter": "rbbb3-steel-chest",
+  "utocSHA256": "2B0B9686F3F9E027F66FE7939C50646433A04ABC28A0CA110B8FBA847CD87639",
+  "outputs": ["Standalone"]
+}

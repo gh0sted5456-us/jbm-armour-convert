@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>JBM Armour Converter</title>
+<style>
+:root{color-scheme:dark;--gold:#efc580;--low:#a1adb5;--line:#37434a;--bright:#eef1f1}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -15%,#23343a 0%,transparent 58%),#11171b;color:var(--bright);font:14px/1.4 "Segoe UI",sans-serif;min-height:100vh;user-select:none}
+main{max-width:650px;margin:auto;padding:22px 30px 14px}
+button,input{font:inherit}button,label{cursor:pointer}button{color:inherit;background:none;border:none;padding:0}
+button:focus-visible,label:has(:focus-visible){outline:2px solid #99e4e1;outline-offset:4px}
+header{display:flex;align-items:center;gap:14px;margin-bottom:18px}
+header svg{width:45px;height:51px;flex:none}
+h1{font:600 28px/1.14 Georgia,serif;letter-spacing:-.65px;margin:3px 0 0;color:#fff3de}
+.kicker{font-size:10px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:var(--gold)}
+#drop{position:relative;isolation:isolate;border-radius:12px;border:1px dashed #698084;background:radial-gradient(ellipse at 50% 24%,#2c4248,#19262b 73%);min-height:194px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:13px 18px;overflow:hidden;transition:border-color .16s}
+#drop::before{content:"";position:absolute;inset:0;opacity:.23;z-index:-1;background:repeating-linear-gradient(54deg,#76989a22 0 1px,transparent 1px 14px),repeating-linear-gradient(126deg,#76989a22 0 1px,transparent 1px 14px);mask-image:linear-gradient(90deg,#000,transparent 44% 56%,#000)}
+#drop.over,#drop:hover{border-color:var(--gold)}#drop.over{box-shadow:inset 0 0 28px #efc58029}
+.plate{display:block;width:154px;height:86px;flex:none;margin:-2px 0 4px}
+#fileTitle{font-size:18px;font-weight:600;letter-spacing:-.25px;max-width:95%}
+#fileDetail{display:block;font-size:12.5px;line-height:21px;color:#b7c6cb;max-width:100%;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.links{display:flex;align-items:center;gap:6px;color:var(--low);font-size:13px;margin-top:6px}
+.links button{font-weight:600;color:var(--gold);border-bottom:1px solid #efc58066}
+.links button:hover{color:white}
+#clear{position:absolute;top:12px;right:12px;border:1px solid #536269;border-radius:50%;height:26px;width:26px;font:19px/20px "Segoe UI";background:#11171b80}
+#clear:hover{background:#39484e}
+fieldset{border:0;min-width:0;padding:0;margin:20px 0 0}
+legend{padding:0;font-size:14px;font-weight:600;color:#e0e7e9;margin:0 0 9px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+label{border:1px solid var(--line);background:#1b2328;border-radius:9px;display:flex;align-items:center;gap:11px;padding:13px 15px;min-height:49px;transition:background .12s,border-color .12s}
+label:hover{background:#253138;border-color:#637078}
+label:has(:checked){border-color:#d4a660;background:linear-gradient(105deg,#392f22,#29271f)}
+label:has(:checked) b{color:#ffdb9a}
+label:has(:disabled){opacity:.48;cursor:default}
+input{appearance:none;flex:none;margin:0;width:16px;height:16px;border:1.5px solid #798990;border-radius:50%;display:grid;place-content:center}
+input:checked{border:1.5px solid var(--gold)}
+input:checked::after{content:"";width:8px;height:8px;background:var(--gold);border-radius:50%}
+b{font-size:15px;font-weight:600}
+.mode label{align-items:flex-start;min-height:78px}.mode input{margin-top:3px}
+small{display:block;color:#b7c1c6;font-size:12.5px;line-height:1.35;margin-top:4px}
+#message{font-size:13px;display:flex;align-items:center;justify-content:center;gap:6px;text-align:center;min-height:50px;padding:8px 0;color:#aebec5;overflow-wrap:anywhere}
+#message.error{color:#ffad91}#message.ok{color:#94e0c9}
+#go{background:linear-gradient(#f7d797,#e5ae5b);border:1px solid #f8d497;border-radius:9px;width:100%;height:51px;font-size:16px;font-weight:700;color:#242015;position:relative;overflow:hidden;display:flex;gap:10px;align-items:center;justify-content:center}
+#go:disabled{opacity:.47;cursor:default}#go:not(:disabled):hover{filter:brightness(1.1)}
+#go:not(:disabled):active{transform:translateY(1px)}
+#go.running{opacity:.9}
+#go.running::after{content:"";position:absolute;inset:auto auto 0 0;width:40%;height:3px;background:#fff7cc;animation:bar 1.6s infinite ease-in-out}
+@keyframes bar{from{left:-40%}to{left:100%}}
+footer{display:flex;justify-content:center;gap:6px;align-items:center;font-size:12px;color:#95a5ad;margin-top:13px}
+[hidden]{display:none!important}
+@media(max-height:635px){main{padding:17px 23px}header{margin-bottom:14px}.plate{height:66px}#drop{min-height:150px;padding:9px}fieldset{margin-top:14px}#message{min-height:42px}footer{margin-top:9px}}
+@media(max-width:470px){main{padding-inline:18px}.grid{gap:9px}label{padding:11px;gap:8px}h1{font-size:25px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+#sourceChoices:has(#rbbb[hidden]){grid-template-columns:1fr}
+#sourceChoices label:first-child:only-of-type{width:100%}
+#sourceChoices:has(#rbbb[hidden]) label:first-child::after{content:"Original game body";margin-left:auto;color:#c2b69f;font-size:12px}
+#rig{color:#93dbc9;font-size:12.5px;font-weight:600;margin-top:5px}
+#drop:has(#rig:not([hidden])) .plate{height:64px}
+</style>
+</head>
+<body>
+<main>
+<header>
+<svg viewBox="0 0 46 52" fill="none" aria-hidden="true"><path d="M23 2 43 10 40 33 23 49 6 33 3 10Z" fill="#142127" stroke="#dcb776" stroke-width="1.7"/><path d="M23 7 38 13 36 31 23 43 10 31 8 13Z" stroke="#7e714f"/><path d="m13 16 10-5 10 5-4 3-5-2v19l-9-8 3-4 3 3V17l-5 2Z" fill="#f2ce89"/></svg>
+<div><div class="kicker">RuneScape Dragonwilds</div><h1>JBM Armour Converter</h1></div>
+</header>
+<section id="drop" aria-label="Armour mod">
+<svg class="plate" viewBox="0 0 200 112" fill="none" aria-hidden="true">
+<defs>
+<linearGradient id="steel" x2="0.7" y2="1"><stop stop-color="#c6d8df"/><stop offset=".48" stop-color="#698493"/><stop offset="1" stop-color="#314554"/></linearGradient>
+<linearGradient id="dark" x2="0.25" y2="1"><stop stop-color="#7492a0"/><stop offset="1" stop-color="#1c2b38"/></linearGradient>
+<linearGradient id="brass" x2="1" y2="0.4"><stop stop-color="#ffe3a0"/><stop offset=".52" stop-color="#b0874c"/><stop offset="1" stop-color="#f8d499"/></linearGradient>
+<g id="side" stroke-linejoin="round">
+<path d="M100 31 77 18 67 29 72 50 75 71 71 91 100 105Z" fill="url(#dark)" stroke="#101d24" stroke-width="3"/>
+<path d="M100 32 78 18 70 26 68 48 78 66 100 74Z" fill="url(#steel)" stroke="#283a43" stroke-width="2"/>
+<path d="M100 34 77 21 70 29 78 45 100 53Z" fill="#cee5e7" opacity=".35"/>
+<path d="m100 36-19-8 6 10 13 9M100 55 75 45l3 5 22 13" fill="#374f5d"/>
+<path d="M75 62 100 73 100 79 76 68ZM76 74 100 84V88L75 79ZM75 84 100 94V99L73 90Z" fill="url(#steel)" stroke="#263b46"/>
+<path d="M73 90 100 101 100 106 71 93Z" fill="url(#brass)"/>
+<path d="M73 32 55 30 45 48 61 57 73 51Z" fill="url(#dark)" stroke="#13222a" stroke-width="3"/>
+<path d="M79 18 67 16 53 22 42 39 59 49 73 42Z" fill="url(#steel)" stroke="#12232c" stroke-width="2"/>
+<path d="M79 18 66 18 54 24 45 38 61 30Z" fill="#c5dce4"/>
+<path d="M61 30 78 20 72 41 59 47Z" fill="#445e70"/>
+<path d="M44 38 59 45 73 39 72 43 59 50 42 41Z" fill="url(#brass)"/>
+<path d="m62 33 4-3-1 6-4 3Z" fill="#efd092"/>
+</g></defs>
+<circle cx="100" cy="56" r="53" stroke="#b8a57b" stroke-opacity=".27"/><circle cx="100" cy="56" r="47" stroke="#a59165" stroke-opacity=".34" stroke-dasharray="2 6"/>
+<path d="M0 56H42M158 56H200" stroke="#aa9565" stroke-opacity=".45"/>
+<path d="m20 56 4-5 4 5-4 5zm152 0 4-5 4 5-4 5z" fill="#bea473"/>
+<use href="#side"/><use href="#side" transform="translate(200 0) scale(-1 1)"/>
+<path d="M78 18 86 11 114 11 122 18 114 31 100 39 86 31Z" fill="#21303a" stroke="#0f2029" stroke-width="2"/>
+<path d="m80 17 7-6h26l7 6-20 7Z" fill="#122129" stroke="#91abba"/>
+<path d="m78 18 22 7 22-7-5 10-17 9-17-9Z" fill="url(#brass)"/>
+<path d="m84 21 16 6 16-6-4 6-12 6-12-6Z" fill="#354b58"/>
+<path d="m100 41 9 11-9 16-9-16Z" fill="url(#brass)" stroke="#473e30" stroke-width="1.5"/>
+<path d="m100 46 5 7-5 9-5-9Z" fill="#17434a"/><path d="m100 46 5 7-5 9Z" fill="#81ddd4"/>
+<path d="M100 69V98" stroke="#e5c886" stroke-width="2"/>
+</svg>
+<button id="clear" hidden aria-label="Remove mod">&#215;</button>
+<strong id="fileTitle">Drop an armour mod here</strong>
+<span id="fileDetail">ZIP, PAK, UTOC, UCAS or a mod folder</span>
+<div id="rig" hidden>Iron Armour detected · Recommended JBM rig selected</div>
+<div class="links"><button id="pick">Browse files</button> or <button id="folder">choose a folder</button></div>
+</section>
+<fieldset id="body"><legend>Source body</legend><div class="grid" id="sourceChoices">
+<label><input type="radio" name="body" value="Vanilla" checked><b>Vanilla</b></label>
+<label id="rbbb" hidden><input type="radio" name="body" value="RBBB"><b>RBBB</b></label>
+</div></fieldset>
+<fieldset class="mode" id="mode"><legend>Output</legend><div class="grid">
+<label><input type="radio" name="mode" value="AddOn" checked><span><b>Add-on</b><small>Keep the original installed.</small></span></label>
+<label><input type="radio" name="mode" value="Standalone"><span><b>Standalone</b><small>Replaces the original.</small></span></label>
+</div></fieldset>
+<div id="message" role="status" aria-live="polite"></div>
+<button id="go" disabled>Convert</button>
+<footer><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m10 2 7 3v5q-1 5-7 8-6-3-7-8V5Z"/><path d="m6 10 3 3 5-6"/></svg>Original files stay untouched</footer>
+</main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const selected=key=>document.querySelector('input[name="'+key+'"]:checked')?.value;
+const radio=v=>document.querySelector('input[value="'+v+'"]');
+const native=cmd=>window.ipc?.postMessage(cmd);
+let item=null,busy=false,done=false;
+function message(text,style=""){el("message").textContent=text;el("message").className=style}
+function draw(){
+  const body=selected('body'),mode=selected('mode');
+  const go=el('go');
+  for(const key of ["pick","folder","clear","mode","body"])el(key).disabled=busy;
+  radio("AddOn").disabled=item?.body==="RBBB";
+  radio("Standalone").disabled=!!item&&!item.full;
+  el("clear").hidden=!item;
+  el("rig").hidden=item?.body!=="Vanilla";
+  el("fileTitle").textContent=item?.name||"Drop an armour mod here";
+  el("fileDetail").textContent=item?item.file:"ZIP, PAK, UTOC, UCAS or a mod folder";
+  go.classList.toggle("running",busy);
+  go.textContent=busy?"Converting…":done?"Open output folder":"Convert";
+  go.disabled=busy||!item||body!==item?.body||!mode||radio(mode).disabled;
+  if(busy)message("Building and verifying your ZIP. This can take a few minutes.");
+  else if(!item)message(el("rbbb").hidden?"JBM adds morphs. You can wear the armour without it.":"Supports Fighter Torso and RBBB Steel chest.");
+  else if(!body)message("Select the body the original armour was made for.");
+  else if(body!==item.body)message(item.name+" was made for "+item.body+". Choose "+item.body+" to continue.","error");
+  else if(item.body==="RBBB")message("RBBB Steel chest only · Creates a separate self-contained item.");
+  else if(!item.full)message("For Standalone, drop the complete Fighter Torso folder or ZIP.");
+  else message(mode==="Standalone"?"Fighter Torso only · Includes textures and the original recipe.":"Fighter Torso only · Adds a separate item alongside the original.");
+}
+function update(data){
+  if(data.state==="over"){el("drop").classList.toggle("over",data.on);return}
+  el("drop").classList.remove("over");
+  if(data.state==="sources"){
+    el("rbbb").hidden=!data.enabled;
+    draw();
+    if(data.installed)message("RBBB source enabled. Drop the original armour mod.","ok");
+    return
+  }
+  if(data.state==="wait"){message("Please wait for the ZIP check before closing.");return}
+  busy=data.state==="busy";done=data.state==="done";
+  if(data.state==="clear"){
+    item=null;
+    for(const input of document.querySelectorAll("input"))input.checked=["Vanilla","AddOn"].includes(input.value);
+  }
+  if(data.state==="picked"){
+    item=data;
+    radio(item.body).checked=true;
+    if(item.body==="RBBB"||!item.full)radio(item.body==="RBBB"?"Standalone":"AddOn").checked=true;
+  }
+  draw();
+  if(done)message("ZIP ready · "+data.text,"ok");
+  if(data.state==="error")message(data.text,"error");
+}
+for(const action of ["pick","folder","clear"])el(action).onclick=()=>native(action);
+document.addEventListener("change",()=>{done=false;draw()});
+el("go").onclick=()=>native(done?"open":"convert/"+selected("body")+"/"+selected("mode"));
+draw();
+native("ready");
+</script>
+</body>
+</html>

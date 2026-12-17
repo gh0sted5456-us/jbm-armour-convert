@@ -19,13 +19,13 @@ sealed class CookedPackage(string path, string[] referenced) {
     public void Import(string package,string type,int outer,string name) =>
         imports.Add([Index(package),0,Index(type),0,outer,Index(name),0,0]);
     public void Export(int type,int template,int outer,string name,byte[] bytes,
-        int[] serialize,int[] create,bool mesh=false) {
+        int[] serialize,int[] create,bool mesh=false,bool material=false) {
         int first=dependencies.Count;
         dependencies.AddRange(serialize);
         dependencies.AddRange([type,template]);
         dependencies.AddRange(create);
         exports.Add(([type,0,template,outer,Index(name),0,outer==0?11:2],bytes,
-            [0,0,0,0,0,outer==0&&!mesh?0:1,mesh?1:0,0,first,mesh?1:0,serialize.Length-(mesh?1:0),2,create.Length]));
+            [0,0,0,0,0,outer==0&&!mesh&&!material?0:1,mesh||material?1:0,0,first,mesh?1:0,serialize.Length-(mesh?1:0),2,create.Length]));
     }
     public void Save(string tree,int? emptyBulkOffset=null) {
         Require(path.StartsWith("/Game/JBM/")&&!path.Contains(".."),"Invalid owned path");

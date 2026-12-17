@@ -13,7 +13,7 @@ if((Get-FileHash -LiteralPath $rt).Hash -ne 'A145F3557EC60B163ED1B78B2F380232D27
 . "$PSScriptRoot/Fighter-Source.ps1"
 $standalone=$Mode -eq 'Standalone'
 $moduleId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
-$version=if($standalone){'0.2.0-private'}else{'0.1.0-private'}
+$version='0.3.0-private'
 $id=[guid]::NewGuid().ToString('N')
 $job="$PWD/.work/Fighter/$id"
 $mod="$job/stage/$moduleId"
@@ -38,7 +38,7 @@ if($standalone){$modeFlags+='--standalone'}
 Write-Output $job
 & $exe $TrioMember --fighter $id @modeFlags
 if($LASTEXITCODE){throw 'Writer failed'}
-if($standalone){Export-FighterMaterials $job $TrioMember $rt}
+Export-FighterMaterials $job $TrioMember $rt $standalone
 New-Item -ItemType Directory -Path (Split-Path $toc) | Out-Null
 & $rt to-zen --version UE5_6 "$job/tree" $toc
 if($LASTEXITCODE){throw 'IoStore conversion failed'}
@@ -84,7 +84,7 @@ if($standalone){
     )|Set-Content "$mod/INSTALL.txt" -Encoding utf8NoBOM
 }else{
     [ordered]@{
-        format=1;id=$moduleId;name='Fighter Torso (JAC)';version='0.1.0-private';author='Jonesing4Space'
+        format=1;id=$moduleId;name='Fighter Torso (JAC)';version=$version;author='Jonesing4Space'
         requires=@('TikoOSRS_FighterTorso')
         description='Private conversion test. Original Fighter Torso and Barrows gloves by Tiko Developments. Keep the original installed. Do not distribute.'
     } | ConvertTo-Json | Set-Content "$mod/mod.json" -Encoding utf8NoBOM
@@ -140,7 +140,7 @@ if($standalone){
     if($settings.requires.Count -ne 1 -or $settings.requires[0] -cne $original -or $item.InternalName -cne 'jac_fighter_torso'){throw 'Invalid add-on dependency'}
     $zipRoot="RuneSchema/mods/$moduleId/"
     $fileCount=6
-    $packageCount=4
+    $packageCount=7
 }
 if((Get-Content "$job/ownership.json" -Raw|ConvertFrom-Json).packages.Count -ne $packageCount){throw 'Wrong cooked package count'}
 $rows=@(foreach($file in Get-ChildItem -LiteralPath $mod -File -Recurse |Sort-Object FullName){

@@ -27,11 +27,11 @@ domAddItem jac_fighter_torso 1
 
 The JBM neutral simulation assumes JBM sets the female StandardShape target to 1. It does not execute JBM or the item loader. The fit diagnostic counts armour triangles intersecting skin where the original 512-pixel BC1 mask samples as visible. It checks intersecting edges without animation, filtering, cloth or runtime hiding. The source already has crossings, especially around the gloves. These counts cannot establish whether clipping is visible in play.
 
-The original material has no explicit morph usage flag in the cooked property list. A fallback material or absent deformation remains possible with sliders active. A missing shader permutation may require a morph-enabled material cook. Do not edit usage flags to stand in for compiled shaders.
+Version 0.3.0 switches to a cooked morph-capable JBM parent with the original colour and normal textures. The ORM maps remain in the instances, but roughness and metallic response come from scalar parameters. Check the icon, texture details and surface finish with sliders off and on. Check the shoulders, neckline and chest while walking down stairs, sprinting and turning. The female torso adds left and right JBM chest bones. Offline translation tests cannot establish live CopyPose behavior or skin clearance. Verify vanilla animation with JBM absent too.
 
 ## Checking the add-on dependency
 
-The JACFighter ZIP is an add-on. Both original material instances, the parent material, six texture maps, two body masks and the icon come from the separate TikoOSRS_FighterTorso folder. The add-on cannot provide those assets by itself. Its four cooked packages contain only the two skeletal meshes and two wearable records.
+The add-on contains two converted meshes, two wearable records, two material instances and a morph-capable parent. It needs TikoOSRS_FighterTorso for textures, body masks and icon. Checking the original texture references alone does not verify all shader imports. Use the same reader version as the package.
 
 With the reader built, use PowerShell 7 from the converter root. Set `$jac` to the installed JACFighter directory. Omit `-GamePass` for Steam. Use `-WithJbm` to include installed JBM containers.
 

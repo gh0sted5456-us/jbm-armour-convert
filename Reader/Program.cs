@@ -72,12 +72,16 @@ internal static class Program
                 SteelPackage.Build(project,args[1],Path.Combine(project,".work","Steel",args[2]));
                 return 0;
             }
+            if(args.Length==2&&args[1]=="--identify-fighter"){
+                RigAudit.Identify(args[0]);
+                return 0;
+            }
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
             bool standalone=args.Contains("--standalone");
             bool materials=args.Length>=2 && args[1]=="--check-fighter-materials";
-            if(!audit&&!fighter&&!materials)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            if(!audit&&!fighter&&!materials&&!args.Contains("--capture-fighter-weights"))Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
@@ -96,6 +100,11 @@ internal static class Program
             Require(File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
             Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
             OodleHelper.Initialize(oodle);
+            if(args.Contains("--capture-fighter-weights")){
+                using var loaded=Open(toc,map,null,true,null,true);
+                FighterRig.Capture(loaded,input);
+                return 0;
+            }
             if(materials){
                 if(standalone){
                     Require(args.Skip(2).All(a=>a is "--standalone" or "--gamepass" or "--with-jbm"),"Standalone checks take no original mod.");

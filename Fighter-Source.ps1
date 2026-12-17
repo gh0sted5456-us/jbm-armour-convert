@@ -43,7 +43,7 @@ function Confirm-FighterSource([string]$Source,[string]$TikoZip){
     }
 }
 
-function Export-FighterMaterials([string]$Job,[string]$Member,[string]$Retoc){
+function Export-FighterMaterials([string]$Job,[string]$Member,[string]$Retoc,[bool]$Standalone){
     # Retoc needs the engine script object table to reconstruct legacy package headers.
     $paks='D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
     $globalHashes=@{
@@ -68,6 +68,7 @@ function Export-FighterMaterials([string]$Job,[string]$Member,[string]$Retoc){
     if($files.Count -ne 34 -or @($files|Where-Object Extension -eq '.uasset').Count -ne 13){throw 'Unexpected material and texture inventory'}
     foreach($f in $files){
         if($f.Name -cnotmatch '^(T_.+|M_TikoArmour|MI_FighterTorso_.+)\.(uasset|uexp|ubulk)$'){throw "Unexpected asset $f"}
+        if($f.BaseName -eq 'M_TikoArmour' -or (!$Standalone -and !$f.Name.StartsWith('MI_'))){continue}
         $target=Join-Path "$Job/tree/RSDragonwilds/Content/$to" ([IO.Path]::GetRelativePath($src,$f.FullName))
         [IO.Directory]::CreateDirectory((Split-Path $target))|Out-Null
         if($f.Extension -eq '.uasset'){
@@ -75,6 +76,9 @@ function Export-FighterMaterials([string]$Job,[string]$Member,[string]$Retoc){
             $header=[Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($f.FullName))
             if(!$header.Contains("/Game/$from")){throw "Unknown header $f"}
             $new=$header.Replace("/Game/$from","/Game/$to")
+            if(!$Standalone){$new=$new.Replace("/Game/${to}Armour/FighterTorso/Textures/","/Game/${from}Armour/FighterTorso/Textures/")}
+            $new=$new.Replace('M_TikoArmour','M_JACMorph01')
+            if($new.Contains('UnknownPackage')){throw "Unresolved package in $f"}
             [IO.File]::WriteAllBytes($target,[Text.Encoding]::Latin1.GetBytes($new))
         }else{
             Copy-Item -LiteralPath $f.FullName -Destination $target

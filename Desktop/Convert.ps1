@@ -1,0 +1,41 @@
+# Private Windows prototype. Paths come from the native file picker or drag-and-drop.
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot
+Set-Location -LiteralPath $root
+$inputFile=$env:JAC_INPUT
+$body=$env:JAC_BODY
+$mode=$env:JAC_MODE
+if((Get-Item -LiteralPath $root).PSDrive.Name -ne 'F'){throw 'Open the converter from F:.'}
+if($mode -cnotin 'AddOn','Standalone'){throw 'Select an output mode.'}
+$exe=Join-Path $root 'Reader/bin/Release/net10.0/JbmArmour.exe'
+if(!(Test-Path -LiteralPath $exe)){throw 'Reader missing. Run Build.ps1 first.'}
+$ErrorView='ConciseView'
+function Find-OutputJob($Lines,[string]$Category){
+    $parent=[IO.Path]::GetFullPath("$root/.work/$Category")
+    foreach($line in $Lines){
+        if("$line" -match '^[Ff]:[\\/].*[\\/][0-9a-f]{32}$'){
+            $folder=[IO.Path]::GetFullPath("$line")
+            if([IO.Path]::GetDirectoryName($folder) -eq $parent){return $folder}
+        }
+    }
+    throw 'The converter returned no output directory.'
+}
+try {
+    if($body -ceq 'Vanilla'){
+        $lines=& ./Pack-Fighter.ps1 -TrioMember $inputFile -Mode $mode -WarningAction Continue
+        $job=Find-OutputJob $lines Fighter
+    }elseif($body -ceq 'RBBB' -and $mode -ceq 'Standalone'){
+        $proofLines=& $exe $inputFile --steel
+        if($LASTEXITCODE){throw 'Steel mesh checks failed. Use the original RBBB 3 container.'}
+        $proofJob=Find-OutputJob $proofLines Steam
+        $lines=& ./Pack-Steel.ps1 -Proof "$proofJob/Steel.jbmproof"
+        $job=Find-OutputJob $lines Steel
+    }else{throw 'RBBB Steel currently supports Standalone only.'}
+    $manifest=Get-Content -LiteralPath "$job/manifest.json" -Raw|ConvertFrom-Json
+    $files=@(Get-ChildItem -LiteralPath $job -File -Filter '*.zip')
+    if($files.Count -ne 1 -or (Get-FileHash -LiteralPath $files[0].FullName).Hash -cne $manifest.ZipSHA256){throw 'Output verification failed.'}
+    Write-Output "JAC_OUTPUT=$($files[0].FullName)"
+}catch{
+    [Console]::Error.WriteLine("JAC_ERROR=$($_.Exception.Message)")
+    exit 1
+}

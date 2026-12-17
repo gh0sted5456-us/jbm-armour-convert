@@ -1,0 +1,291 @@
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const FIGHTER: &str = "TikoOSRS_FighterTorso";
+const STEEL: &str = "RSHCRBBB3_P";
+const HIDE: u32 = 0x08000000;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Piece {
+    Fighter,
+    Steel,
+}
+#[derive(Debug, Clone)]
+pub struct Input {
+    path: PathBuf,
+    pub piece: Piece,
+    pub full: bool,
+}
+
+impl Input {
+    pub fn selection(&self) -> Value {
+        let (name, body) = match self.piece {
+            Piece::Fighter => ("Fighter Torso", "Vanilla"),
+            Piece::Steel => ("Steel Armour chest", "RBBB"),
+        };
+        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full})
+    }
+    pub fn check(&self, body: &str, mode: &str) -> Result<(), String> {
+        match (self.piece, body, mode) {
+            (Piece::Fighter, "Vanilla", "AddOn") | (Piece::Steel, "RBBB", "Standalone") => Ok(()),
+            (Piece::Fighter, "Vanilla", "Standalone") if self.full => Ok(()),
+            (Piece::Fighter, "Vanilla", "Standalone") => {
+                Err("Drop the full Fighter Torso folder or ZIP to include the recipe.".into())
+            }
+            (Piece::Steel, "RBBB", "AddOn") => {
+                Err("Steel chest supports Standalone only in this build.".into())
+            }
+            _ => Err("Choose the body this armour was made for.".into()),
+        }
+    }
+}
+
+fn hash(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|_| "Could not read the mod. Check file access.")?;
+    let mut sha = Sha256::new();
+    io::copy(&mut file, &mut sha).map_err(|_| "Failed to read the mod.")?;
+    Ok(format!("{:X}", sha.finalize()))
+}
+
+fn detect(mut path: PathBuf) -> Result<Input, String> {
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if !path.exists() {
+        return Err("This item is no longer available. Drop it again.".into());
+    }
+    if path.is_file() && ext == "zip" {
+        let file = File::open(&path).map_err(|_| "Unable to open this ZIP.")?;
+        let archive = zip::ZipArchive::new(file)
+            .map_err(|_| "Unable to read this ZIP. Use the original TikoMods ZIP.")?;
+        let prefix = format!("RuneSchema/mods/{FIGHTER}/");
+        let missing = [
+            "mod.json",
+            "assets/10-items.jsonc",
+            "recipes/20-recipes.jsonc",
+            "paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.utoc",
+            "paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.ucas",
+            "paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.pak",
+        ]
+        .into_iter()
+        .any(|key| !archive.file_names().any(|n| n == format!("{prefix}{key}")));
+        if missing {
+            return Err(
+                "Use the TikoMods 1.0.0 ZIP. For RBBB 3, drop the extracted Steel container."
+                    .into(),
+            );
+        }
+        return Ok(Input {
+            path,
+            piece: Piece::Fighter,
+            full: true,
+        });
+    }
+    if path.is_dir() {
+        let module = path.join(format!("paks/{FIGHTER}/{FIGHTER}.utoc"));
+        let fighter = path.join(format!("{FIGHTER}.utoc"));
+        let steel = path.join(format!("{STEEL}.utoc"));
+        let found: Vec<_> = [module, fighter, steel]
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect();
+        if found.len() != 1 {
+            return Err("Drop one Fighter Torso folder or one RBBB 3 container.".into());
+        }
+        path = found.into_iter().next().unwrap();
+    } else if !matches!(ext.as_str(), "pak" | "utoc" | "ucas") {
+        return Err("Choose a mod ZIP, a folder or a PAK, UTOC or UCAS file.".into());
+    }
+    for e in ["pak", "utoc", "ucas"] {
+        let sibling = path.with_extension(e);
+        if !sibling.is_file() {
+            return Err(format!(
+                "Missing {}. Keep all three files together.",
+                sibling.file_name().unwrap().to_string_lossy()
+            ));
+        }
+    }
+    let piece =
+        match hash(&path.with_extension("utoc"))?.as_str() {
+            "B9F5000785F7712B2DCF876FA945EAB70218A59D5FE2B1AE62CFB0E1246E45E8" => Piece::Fighter,
+            "2B0B9686F3F9E027F66FE7939C50646433A04ABC28A0CA110B8FBA847CD87639" => Piece::Steel,
+            _ => return Err(
+                "This build supports the original Fighter Torso 1.0.0 and RBBB 3 Steel chest only."
+                    .into(),
+            ),
+        };
+    let full = piece == Piece::Steel
+        || path.ancestors().nth(3).is_some_and(|root| {
+            root.join("mod.json").is_file()
+                && root.join("assets/10-items.jsonc").is_file()
+                && root.join("recipes/20-recipes.jsonc").is_file()
+        });
+    Ok(Input { path, piece, full })
+}
+
+pub fn convert(root: &Path, input: &Input, body: &str, mode: &str) -> Result<PathBuf, String> {
+    input.check(body, mode)?;
+    let pwsh = fs::read_to_string(root.join(".work/pwsh.txt"))
+        .map_err(|_| "Run Build.ps1 to register PowerShell 7.")?;
+    let runner = Path::new(pwsh.trim());
+    if !runner.is_absolute()
+        || runner
+            .file_name()
+            .is_none_or(|s| !s.eq_ignore_ascii_case("pwsh.exe"))
+        || !runner.is_file()
+    {
+        return Err("PowerShell 7 moved. Run Build.ps1 again.".into());
+    }
+    let response = Command::new(runner)
+        .creation_flags(HIDE)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+        .arg(root.join("Desktop/Convert.ps1"))
+        .current_dir(root)
+        .env("JAC_INPUT", &input.path)
+        .env("JAC_BODY", body)
+        .env("JAC_MODE", mode)
+        .env_remove("JBM_GAME_TOC")
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .output()
+        .map_err(|_| "Could not start the local converter.")?;
+    let out = String::from_utf8_lossy(&response.stdout);
+    let err = String::from_utf8_lossy(&response.stderr);
+    if !response.status.success() {
+        let msg = err
+            .lines()
+            .find_map(|s| s.strip_prefix("JAC_ERROR="))
+            .unwrap_or("Conversion failed. Check the original mod and local tools.");
+        return Err(msg.chars().take(156).collect());
+    }
+    let zip = out
+        .lines()
+        .find_map(|s| s.strip_prefix("JAC_OUTPUT="))
+        .map(PathBuf::from)
+        .ok_or("No verified ZIP was returned.")?;
+    if !zip.is_file()
+        || !zip.starts_with(root.join(".work"))
+        || zip.extension().is_none_or(|e| e != "zip")
+    {
+        return Err("Unexpected output location.".into());
+    }
+    Ok(zip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn supported_combinations() {
+        let mut file = Input {
+            path: "a".into(),
+            piece: Piece::Fighter,
+            full: false,
+        };
+        assert!(file.check("Vanilla", "AddOn").is_ok());
+        assert!(file.check("Vanilla", "Standalone").is_err());
+        file.full = true;
+        assert!(file.check("Vanilla", "Standalone").is_ok());
+        assert!(file.check("RBBB", "Standalone").is_err());
+        file.piece = Piece::Steel;
+        assert!(file.check("RBBB", "AddOn").is_err());
+        assert!(file.check("RBBB", "Standalone").is_ok());
+        assert!(file.check("Vanilla", "AddOn").is_err());
+    }
+}
+const PACK: &str = "RBBB.jbm-source.json";
+const PROFILE: &str = include_str!("../Optional/RBBB.jbm-source.json");
+fn valid_pack(bytes: &[u8]) -> bool {
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    json == serde_json::from_str::<Value>(PROFILE).unwrap()
+}
+pub fn enabled(root: &Path) -> bool {
+    let file = root.join("Sources").join(PACK);
+    fs::metadata(&file).is_ok_and(|m| m.len() < 4096)
+        && fs::read(file).is_ok_and(|data| valid_pack(&data))
+}
+pub fn import(root: &Path, file: &Path) -> Result<(), String> {
+    if !fs::metadata(file).is_ok_and(|m| m.len() < 4096)
+        || !valid_pack(&fs::read(file).map_err(|_| "Cannot read the source profile.")?)
+    {
+        return Err("Unrecognised source profile. Use the supported RBBB source file.".into());
+    }
+    let dir = root.join("Sources");
+    fs::create_dir_all(&dir).map_err(|_| "Cannot create Sources.")?;
+    if enabled(root) {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut target = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(dir.join(PACK))
+        .map_err(|_| "Check your Sources folder. An existing profile was left untouched.")?;
+    target
+        .write_all(PROFILE.as_bytes())
+        .map_err(|_| "Cannot save the RBBB profile.".into())
+}
+pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
+    let item = detect(path)?;
+    if item.piece == Piece::Steel {
+        if !enabled(root) {
+            return Err(
+                "This armour uses RBBB. Drop the optional RBBB source profile first.".into(),
+            );
+        }
+    } else {
+        let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
+            .creation_flags(HIDE)
+            .arg(&item.path)
+            .arg("--identify-fighter")
+            .output()
+            .map_err(|_| "Build the local armour reader first.")?;
+        if !result.status.success()
+            || String::from_utf8_lossy(&result.stdout).trim() != "IronArmour_01"
+        {
+            return Err("Could not verify the Fighter Torso 1.0.0 Iron Armour bindings.".into());
+        }
+        let profile = root.join("private/Female-Chest-v1.bin");
+        if hash(&profile).ok().as_deref()
+            != Some("56D005A55C7A064E23C631D4164BA1CAC2F1273DC5AAC3ED5B9D40B75D43A357")
+        {
+            return Err(
+                "Iron Armour detected. The matching local JBM rig profile is missing or changed."
+                    .into(),
+            );
+        }
+    }
+    Ok(item)
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    #[test]
+    fn data_only() {
+        assert!(valid_pack(PROFILE.as_bytes()));
+        assert!(!valid_pack(br#"{"id":"RBBB","run":"anything"}"#));
+        assert!(!valid_pack(
+            PROFILE.replace("Standalone", "AddOn").as_bytes()
+        ));
+    }
+    #[test]
+    #[ignore]
+    fn local_conversion() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = PathBuf::from(std::env::var_os("JAC_TEST_MODULE").unwrap());
+        let item = inspect(&root, path).unwrap();
+        let zip = convert(&root, &item, "Vanilla", "AddOn").unwrap();
+        println!("{}", zip.display());
+    }
+}

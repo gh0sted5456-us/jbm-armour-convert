@@ -10,7 +10,7 @@ static class FighterFit {
     // Sample the original BC1 skin mask at each intersecting edge. Counts are diagnostics,
     // not a guarantee about bilinear filtering, motion or the game's hiding rules.
     public static object Measure(DefaultFileProvider provider,char sex,V[] p,Triangle[] faces,
-        Dictionary<string,V[]> decoded,bool jbm,bool standalone){
+        Dictionary<string,V[]> decoded,bool jbm,bool standalone,V[]? chest){
         var body=provider.LoadPackageObject<USkeletalMesh>(
             $"RSDragonwilds/Content/Art/Skeleton/Player/Body/{sex}_MED_Body_A_01/SK_{sex}_MED_Body_A_01");
         var mask=provider.LoadPackageObject<UTexture2D>(
@@ -56,6 +56,19 @@ static class FighterFit {
             p=p.Zip(standard,V.Add).ToArray();
         var neutral=Count(p,skin);
         Console.WriteLine($"Unconverted on this body {original}");
+        // Synthetic joint translations test weight transfer, not the game's physics.
+        var motion=new List<object>();
+        if(jbm&&chest!=null){
+            var bodyChest=FighterRig.Weights(body);
+            foreach(var offset in new V[]{new(0,-2,0),new(0,0,2),new(0,0,-2),new(1,0,0)}){
+                V Shift(V v,V weights)=>v+offset*(weights.X+weights.Y);
+                var deformed=skin.Zip(bodyChest,Shift).ToArray();
+                int rigid=Count(p,deformed).Torso;
+                int bound=Count(p.Zip(chest,Shift).ToArray(),deformed).Torso;
+                Console.WriteLine($"Simulated joint offset {offset} cm, rigid {rigid}, weighted {bound}");
+                motion.Add(new {offsetCm=new[]{offset.X,offset.Y,offset.Z},rigid,bound});
+            }
+        }
         var tests=new Dictionary<string,Counts>();
         Counts? combined=null;
         if(jbm){
@@ -85,6 +98,6 @@ static class FighterFit {
             if(sex=='F')Require(neutral.Torso<original.Torso,"Fixed shape failed to improve torso coverage");
         }
         Console.WriteLine($"Approximate masked crossings neutral {neutral}, highest torso {tests.Values.DefaultIfEmpty(neutral).Max(c=>c.Torso)}, gloves {tests.Values.DefaultIfEmpty(neutral).Max(c=>c.Gloves)}");
-        return new {bodyVertices=skin.Length,visibleCentroids=visible.Length,originalCrossings=original,neutralCrossings=neutral,halfChestBicepsHands=combined,singleSliderCrossings=tests};
+        return new {motion,bodyVertices=skin.Length,visibleCentroids=visible.Length,originalCrossings=original,neutralCrossings=neutral,halfChestBicepsHands=combined,singleSliderCrossings=tests};
     }
 }

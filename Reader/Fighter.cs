@@ -53,11 +53,13 @@ static class Fighter {
         pkg.Save(tree);
     }
 
-    const int SizeField=7425,Compressed=309764,Insert=147;
+    const int Insert=147;
     static void Mesh(string tree,string path,char sex,string[] names,byte[] data,
         V[] p,Triangle[] faces,int[] sections,Dictionary<string,V[]> deltas,bool standalone) {
-        string materials="/Game/"+Assets(standalone)+"Armour/FighterTorso/Materials/";
-        Require(data.Length==309878 && BitConverter.ToInt32(data,SizeField)==302353 &&
+        string materials="/Game/"+Local+"Armour/FighterTorso/Materials/";
+        int extra=sex=='F'?220:0;
+        int SizeField=7425+extra,Compressed=309764+extra;
+        Require(data.Length==309878+extra && BitConverter.ToInt32(data,SizeField)==302353 &&
             BitConverter.ToInt32(data,Compressed)==0 && BitConverter.ToSingle(data,132)==20 &&
             Convert.ToHexString(data,0,8)=="0002060205020C03","Unknown Fighter mesh layout");
         var pkg=new CookedPackage(path,names);
@@ -156,6 +158,7 @@ static class Fighter {
         string Remap(string value)=>value.Replace("/Game/"+Original,"/Game/"+Assets(standalone));
         if(!check)Require(!Directory.Exists(job),"Choose a fresh Fighter job");
         var tree=Path.Combine(job,"tree");
+        if(!check)FighterMaterials.WriteParent(input,tree);
         var reports=new List<object>();
         if(check){
             foreach(var asset in new[]{
@@ -164,7 +167,7 @@ static class Fighter {
                 "RSDragonwilds/Plugins/GameFeatures/ScornedWilderness/Content/Gameplay/Character/Player/Equipment/Body/ITEM_Armour_T8_Body_Rune"})
                 Require(provider.Files.ContainsKey(asset+".uasset"),"Missing item dependency "+asset);
             var files=provider.MountedVfs.Single(v=>v.Name.EndsWith(standalone?"JACFighterStandalone_P.utoc":"JACFighter_P.utoc")).Files;
-            Require(files.Keys.Count(k=>k.EndsWith(".uasset"))==(standalone?17:4),"Unexpected Fighter package count");
+            Require(files.Keys.Count(k=>k.EndsWith(".uasset"))==(standalone?17:7),"Unexpected Fighter package count");
             foreach(var v in provider.MountedVfs.Where(v=>v.Files!=files))
                 Require(!files.Keys.Any(k=>v.Files.ContainsKey(k)),"Package collision "+v.Name);
             if(label.EndsWith("-JBM"))Require(provider.MountedVfs.Any(v=>Path.GetFileName(v.Name).StartsWith("JBM")&&v.Name.EndsWith(".utoc")),"Missing JBM");
@@ -205,6 +208,9 @@ static class Fighter {
             Console.WriteLine($"{body} {p.Length} vertices, {deltas.Count} morphs");
             var (names,data)=Read(baseline.Files[src+".uasset"].Read(),65);
             var (links,fields)=Read(baseline.Files[wearable+".uasset"].Read(),6);
+            V[]? chest=null;
+            if(sex=='F')(names,data,chest)=FighterRig.Extend(input,names,data,hits);
+            int sizeField=7425+data.Length-309878;
             if(!check){
                 Mesh(tree,path,sex,names,data,p,faces,sections,deltas,standalone);
                 Wearable(tree,da,path,links,fields,standalone);
@@ -229,12 +235,17 @@ static class Fighter {
             Require(sk.Properties.Select(t=>t.Name.Text).SequenceEqual(new[]{"Skeleton","LODInfo","bHasVertexColors","MorphTargets","SamplingInfo"}),"Mesh properties");
             Require(sk.Skeleton?.ResolvedObject?.Name.Text==source.Skeleton!.ResolvedObject!.Name.Text,"Skeleton changed");
             string[] Slots(USkeletalMesh s)=>s.SkeletalMaterials.Select(m=>m.MaterialInterface!.ResolvedObject!.GetPathName()).ToArray();
-            Require(Slots(sk).SequenceEqual(Slots(source).Select(Remap)),"Slot change");
+            Require(Slots(sk).SequenceEqual(Slots(source).Select(s=>s.Replace("/Game/"+Original,"/Game/"+Local))),"Slot change");
             var result=sk.LODModels!.Single();
             Require(Proof.Points(result).SequenceEqual(p)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
             var zen=provider.Files[Key(path)+".uasset"].Read();
-            Require(zen.AsSpan().IndexOf(data.AsSpan(Insert,SizeField-Insert))>=0 &&
-                zen.AsSpan().IndexOf(data.AsSpan(SizeField+4,Compressed-SizeField-4))>=0,"Source rig or render buffers changed");
+            Require(zen.AsSpan().IndexOf(data.AsSpan(Insert,sizeField-Insert))>=0 &&
+                zen.AsSpan().IndexOf(data.AsSpan(sizeField+4,309764-7425-4))>=0,"Source rig or render buffers changed");
+            if(chest!=null){
+                var actualWeights=FighterRig.Weights(sk);
+                Require(actualWeights.SequenceEqual(chest),"Chest weight readback failed");
+                Require(sk.ReferenceSkeleton.FinalRefBoneInfo.Length==65,"Missing chest joints");
+            }
             var ordered=sk.MorphTargets!.Select(x=>x.ResolvedObject!.Name.Text).ToArray();
             Require(ordered.Length==(sex=='F'?64:56),"Unexpected active morph count");
             Require(ordered.SequenceEqual(deltas.Keys),"Morph export order");
@@ -257,9 +268,9 @@ static class Fighter {
                 worst=Math.Max(worst,actual.Zip(deltas[ordered[m]],V.Distance).Max());
             }
             Require(worst<.00018f,"Compressed morph error "+worst);
-            Console.WriteLine($"Identical neutral buffers, max compression error {worst} cm");
-            var fit=FighterFit.Measure(provider,sex,p,faces,decoded,label.EndsWith("-JBM"),standalone);
-            reports.Add(new {body,fit,path,da,neutralBuffersIdentical=true,slots=Slots(sk),vertices=p.Length,triangles=faces.Length,
+            Console.WriteLine($"Identical neutral geometry, max compression error {worst} cm");
+            var fit=FighterFit.Measure(provider,sex,p,faces,decoded,label.EndsWith("-JBM"),standalone,chest);
+            reports.Add(new {body,fit,path,da,neutralGeometryIdentical=true,chestVertices=chest?.Count(v=>v!=V.Zero)??0,slots=Slots(sk),vertices=p.Length,triangles=faces.Length,
                 maxErrorCm=worst,morphs=deltas.ToDictionary(x=>x.Key,x=>x.Value.Max(v=>v.Length()))});
         }
         if(check){

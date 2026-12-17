@@ -21,3 +21,12 @@
 !/Tools/retoc/LICENSE
 !/Test-Fighter.md
 !/Fighter Converter.cmd
+!/Desktop/
+!/Desktop/Cargo.toml
+!/Desktop/Cargo.lock
+!/Desktop/Convert.ps1
+!/Desktop/index.html
+!/Desktop/src/
+!/Desktop/src/*.rs
+!/Desktop/Optional/
+!/Desktop/Optional/*.jbm-source.json

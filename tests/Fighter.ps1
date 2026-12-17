@@ -56,8 +56,9 @@ foreach($platform in 'Steam','GamePass'){
             $mesh=$mesh[0]
             $fit=$mesh.fit
             $n=if($sex -eq 'Female'){64}else{56}
-            if(!$mesh.neutralBuffersIdentical -or $mesh.vertices -ne 6641 -or $mesh.triangles -ne 10516 -or
+            if(!($mesh.neutralGeometryIdentical -or $mesh.neutralBuffersIdentical) -or $mesh.vertices -ne 6641 -or $mesh.triangles -ne 10516 -or
                $mesh.morphs.Count -ne $n -or $mesh.maxErrorCm -ge 0.00018){throw 'Mesh readback regression'}
+            if($unit.Version -eq '0.3.0-private' -and (!$report.morphUsageField -or ($sex -eq 'Female' -and $mesh.chestVertices -le 0))){throw 'Missing motion support'}
             if($suffix){
                 if($fit.singleSliderCrossings.Count -ne $(if($n -eq 64){63}else{56}) -or !$fit.halfChestBicepsHands){throw 'Missing slider checks'}
                 if($sex -eq 'Female' -and (!$mesh.morphs.Contains('JBM_F_StandardShape') -or

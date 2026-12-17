@@ -2,6 +2,14 @@
 
 A Windows reader and standalone writer for two private proofs, the original female RBBB 3 Steel Armour chest and both vanilla-body fits of Tiko's Fighter Torso. The proof runs in .NET without starting Blender, Unreal Editor, the game or a server. It produces a private mesh interchange file and static diagnostic views. The separate Steel packer writes a private RuneSchema test item without launching Unreal Editor.
 
+## Windows desktop preview
+
+Run **JBM Armour Converter.exe** from the project root. Drop one mod or browse. **Source body** means the body the author built the armour for. Vanilla is the only default. The original TikoMods 1.0.0 ZIP and Fighter Torso folder select Vanilla. The reader verifies the original package and both Iron Armour skeleton and animation blueprint references before recommending the JBM rig. That recommendation is automatic for this pinned module. Drop the mod, check the source, choose Add-on or Standalone, click Convert and use Open output folder. The app never installs or removes mods.
+
+**Optional RBBB source** — Drop `Desktop/Optional/RBBB.jbm-source.json` on the converter to enable RBBB. It installs only an allowlisted JSON profile in the local Sources folder. Remove that profile and restart to return to Vanilla only. A release could supply this small file separately on GitHub. It contains no source mesh or runnable plug-in code. The only RBBB recipe at present is a separate Steel chest item, with the original female container as input. No whole-set conversion or arbitrary plug-in is supported.
+
+Build with `./Build-Desktop.ps1 -Offline` when both caches are populated. Use Windows x64, Rust stable MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Keep Cargo home on F: or D:. The launcher is a Rust interface over the local .NET reader and PowerShell packers. Keep it with this checkout, its tools and private author data. The zipped preview is a runtime mod, independent of the desktop tools. The desktop build runs Rust tests and a hidden WebView2 smoke test. Use a pre-provisioned toolchain and the local caches for reproducible offline builds.
+
 ## Run locally
 
 Use a physical F: checkout and PowerShell 7.6 with the .NET 10 SDK. Build with `./Build.ps1` or `./Build.ps1 -Offline` if the CUE4Parse 1.2.2.202610 NuGet dependency tree is already in `.work/feed`. The build script redirects temporary files, CLI home and restore caches into this checkout. Treat the checkout as private. Only use armour you have permission to convert.
@@ -50,11 +58,11 @@ The audit resolves imported packages and public exports, checks both mesh data r
 
 ## Vanilla source proof with Tiko's Fighter Torso 1.0.0
 
-Drop a permitted TikoMods 1.0.0 ZIP or its complete `TikoOSRS_FighterTorso` folder on **Fighter Converter.cmd** and choose a mode. The launcher needs PowerShell 7 on PATH and the built reader. It prints the ZIP path and leaves the install alone. Both modes need the local retoc and reader prerequisites, Female.npz, FemaleUV.bin and Male.npz. The Steel templates are unnecessary for this proof.
+Drop a permitted TikoMods 1.0.0 ZIP or its complete `TikoOSRS_FighterTorso` folder on **Fighter Converter.cmd** and choose a mode. The launcher needs PowerShell 7 on PATH and the built reader. It prints the ZIP path and leaves the install alone. Both modes need the local retoc and reader prerequisites, Female.npz, FemaleUV.bin and Male.npz. Both modes use the project-owned morph material payload M_JBM_RBBB.uexp in private/Steel56 and the 41,040-byte private/Female-Chest-v1.bin weight profile. The latter carries two joint transforms and paired influence values in reference order. It has no triangle data or body positions and is meaningful only with the pinned reference. To regenerate that private profile on the author machine, use the reader with a Fighter trio member followed by --capture-fighter-weights --gamepass, with the verified JBM install and private Steel template available. No extraction is required on the player's machine.
 
 | Choice | Keep installed | Result |
 | --- | --- | --- |
-| 1 • Add-on (default) | Original module and JACFighter | A second test item referring to the original material slots, masks and icon |
+| 1 • Add-on (default) | Original module and JACFighter | A second test item with local morph materials referring to original textures, masks and icon |
 | 2 • Standalone | JACFighterStandalone only | Replacement with the original Fighter Torso identity and recipe, two converted meshes, two wearable records and thirteen local material and texture packages |
 
 Use the same choices from PowerShell. A single trio member also works for AddOn. Standalone needs the item and recipe in the original module layout, so supply the full folder or ZIP.
@@ -67,8 +75,8 @@ Use the same choices from PowerShell. A single trio member also works for AddOn.
 
 Each fresh job in .work/Fighter contains a stage, ownership check, ZIP, manifest and client reports. Both stock storefronts are checked. Use -WithInstalledMods to run the additional two JBM checks required by the regression script. See [Test-Fighter.md](Test-Fighter.md) for the different install layouts. Keep both outputs private.
 
-The standalone packer uses the pinned Steam global metadata and retoc to recover only the thirteen required non-mesh packages. It changes their package references to /Game/JBM/JACFit/v1/ and rebuilds the Zen tables. Validation compares all cooked export payloads and eight bulk streams byte for byte. The original is open in a separate comparison provider and cannot satisfy runtime dependencies. The two editions share the converted mesh paths. Install one edition at a time.
+The standalone packer uses the pinned Steam global metadata and retoc to recover only the thirteen required non-mesh packages. It changes their package references to /Game/JBM/JACFit/v1/ and rebuilds the Zen tables. The converter preserves the texture and instance exports and eight bulk streams byte for byte. It replaces the shader parent with the project-owned morph-compatible material and checks its engine imports. The parent uses base colour and normal maps. The original packed ORM maps remain referenced but this parent uses scalar metallic and roughness instead, so surface response may differ. The original is open in a separate comparison provider and cannot satisfy runtime dependencies. The two editions share the converted mesh paths. Install one edition at a time.
 
-The UE 5.6 writer preserves each single-LOD neutral render buffer, slot order, rig and wearable settings. The female fit uses body UV correspondence to generate a fixed target, then transfers sliders at the fitted positions. The male fit transfers sliders directly. Readback checks the original buffers, resolved references, decoded deltas, mask intersections and a three-slider combination. No body or head is included.
+The UE 5.6 writer preserves neutral positions, topology, UVs, slot order and wearable settings. The female chest gains two extra joints and an adjusted four-influence skin blend. Unmatched joints are expected to inherit the spine pose on vanilla. This needs runtime validation. The female fit uses body UV correspondence to generate a fixed target, then transfers sliders at the fitted positions. The male fit transfers sliders directly. Readback checks the original buffers, resolved references, decoded deltas, mask intersections and a three-slider combination. No body or head is included.
 
 Only the two pinned meshes are supported. The writer rejects changed inputs before using fixed offsets. Do not apply this layout to other mods, streamed LODs, Chaos Cloth, different exports or a different game build.
