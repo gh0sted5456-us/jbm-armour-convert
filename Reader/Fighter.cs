@@ -1,0 +1,265 @@
+using CUE4Parse.FileProvider;
+using CUE4Parse.UE4.Assets;
+using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
+using Newtonsoft.Json;
+using V=System.Numerics.Vector3;
+using static Program;
+
+// Verified Tiko Fighter Torso 1.0.0 only. Every offset below is tied to these bytes.
+static class Fighter {
+    const string Core="/Script/CoreUObject", Engine="/Script/Engine";
+    const string Materials="/Game/Mods/TikoOSRS/Armour/FighterTorso/Materials/";
+    const string ItemRoot="/Game/JBM/Items/JACFighter/v1";
+    public static void Pin(string stem){
+        Require(Hash(stem+".pak")=="75E7144577253917F6DA7312EF5E585B12FB728226A22B0938323751A6B555CD" &&
+            Hash(stem+".ucas")=="7B907B769FB01CC6A6130A00FE48164C98A96C48F0A2064A2E0F4500FF39B3B3" &&
+            Hash(stem+".utoc")=="B9F5000785F7712B2DCF876FA945EAB70218A59D5FE2B1AE62CFB0E1246E45E8",
+            "Unsupported Fighter Torso trio. Expected the pinned original 1.0.0.");
+    }
+
+    static (string[] names,byte[] body) Read(byte[] zen,int used) {
+        int At(int i)=>BitConverter.ToInt32(zen,i);
+        int map=At(32),header=At(4),n=At(60);
+        Require(At(36)==map+72&&At(map)==0&&At(map+8)==zen.Length-header-4&&n==used+2,
+            "Expected one original export with a local name batch");
+        var names=new string[used];
+        int lens=76+n*8,pos=lens+n*2;
+        for(int i=0;i<used;i++){
+            int len=zen[lens+2*i]*256+zen[lens+2*i+1];
+            Require(len is >0 and <256,"Expected short ASCII FName");
+            names[i]=System.Text.Encoding.ASCII.GetString(zen,pos,len);
+            pos+=len;
+        }
+        return (names,zen[header..^4]);
+    }
+
+    static void Wearable(string tree,string path,string meshPath,string[] names,byte[] data) {
+        Require(data.Length==97&&names[1].EndsWith("/"+names[4]),"Unexpected wearable data");
+        names[1]=meshPath;
+        names[4]=Path.GetFileName(meshPath);
+        var pkg=new CookedPackage(path,names);
+        const string predicate="BP_Predicate_BodySlotOccupied",script="/Script/Dominion",type="WearableEquipmentMeshData";
+        const string bp="/Game/Gameplay/Character/Player/Predicates/"+predicate;
+        pkg.Import(Engine,"BlueprintGeneratedClass",-4,predicate+"_C");
+        pkg.Import(bp,predicate+"_C",-4,"Default__"+predicate+"_C");
+        pkg.Import(Core,"Class",-5,type);
+        pkg.Import(Core,"Package",0,bp);
+        pkg.Import(Core,"Package",0,script);
+        pkg.Import(script,type,-5,"Default__"+type);
+        pkg.Export(-3,-6,0,Path.GetFileName(path),data,[-1],[]);
+        pkg.Save(tree);
+    }
+
+    const int SizeField=7425,Compressed=309764,Insert=147;
+    static void Mesh(string tree,string path,char sex,string[] names,byte[] data,
+        V[] p,Triangle[] faces,int[] sections,Dictionary<string,V[]> deltas) {
+        Require(data.Length==309878 && BitConverter.ToInt32(data,SizeField)==302353 &&
+            BitConverter.ToInt32(data,Compressed)==0 && BitConverter.ToSingle(data,132)==20 &&
+            Convert.ToHexString(data,0,8)=="0002060205020C03","Unknown Fighter mesh layout");
+        var pkg=new CookedPackage(path,names);
+        string skeleton=$"SKEL_{sex}_MED_BODY_IronArmour_01";
+        const string glove="MI_FighterTorso_BGloves",chest="MI_FighterTorso_Torso";
+        pkg.Import(Core,"Class",-7,"SkeletalMesh");
+        pkg.Import(Engine,"MaterialInstanceConstant",-4,glove);
+        pkg.Import(Engine,"MaterialInstanceConstant",-5,chest);
+        pkg.Import(Core,"Package",0,Materials+glove);
+        pkg.Import(Core,"Package",0,Materials+chest);
+        pkg.Import(Core,"Package",0,$"/Game/Art/Skeleton/Armour/{sex}_MED/IronArmour_01/"+skeleton);
+        pkg.Import(Core,"Package",0,Engine);
+        pkg.Import(Engine,"SkeletalMesh",-7,"Default__SkeletalMesh");
+        pkg.Import(Engine,"Skeleton",-6,skeleton);
+        pkg.Import(Core,"Class",-7,"MorphTarget");
+        pkg.Import(Engine,"MorphTarget",-7,"Default__MorphTarget");
+
+        V[] Normals(V[] q){
+            var result=new V[q.Length];
+            foreach(var (a,b,c) in faces){
+                var n=V.Cross(q[c]-q[a],q[b]-q[a]);
+                result[a]+=n;result[b]+=n;result[c]+=n;
+            }
+            for(int i=0;i<result.Length;i++)
+                if(result[i].LengthSquared()>1e-16f)result[i]=V.Normalize(result[i]);
+            return result;
+        }
+        var baseNormals=Normals(p);
+        var gpu=new MorphStream();
+        int mesh=deltas.Count+1,bulk=0;
+        foreach(var (name,d) in deltas){
+            var normals=Normals(p.Zip(d,V.Add).ToArray());
+            var (count,affected)=gpu.Add(d,normals.Zip(baseNormals,V.Subtract).ToArray(),sections);
+            using var meta=new MemoryStream();
+            using var mw=new BinaryWriter(meta);
+            mw.Write(Convert.FromHexString("00033F00000000000000050001000000"));
+            mw.Write(1);mw.Write(count);mw.Write(count);mw.Write(affected.Length);
+            foreach(int s in affected)mw.Write(s);
+            mw.Write(0);mw.Write(0);
+            pkg.Export(-10,-11,mesh,name,meta.ToArray(),[],[mesh]);
+            bulk+=(int)meta.Length;
+        }
+        using var bytes=new MemoryStream();
+        using var w=new BinaryWriter(bytes);
+        // Unversioned fragments for Skeleton, LODInfo, vertex colors, MorphTargets and SamplingInfo.
+        w.Write(Convert.FromHexString("00020602050208020303"));
+        w.Write(data,8,132-8);
+        w.Write(1f); // MorphTargetPositionErrorTolerance matches MorphStream precision
+        w.Write(data,136,Insert-136);
+        var refs=Enumerable.Range(1,deltas.Count).ToArray();
+        w.Write(refs.Length);
+        foreach(int i in refs)w.Write(i);
+        w.Write(data,Insert,Compressed-Insert);
+        w.Write(1);
+        int start=(int)bytes.Position;
+        gpu.Write(w);
+        int added=(int)bytes.Position-start;
+        w.Write(data,Compressed+4,data.Length-Compressed-4);
+        bytes.Position=SizeField+6+refs.Length*4;
+        w.Write(302353+added);
+        pkg.Export(-1,-8,0,Path.GetFileName(path),bytes.ToArray(),[-9,..refs,-3,-2],[],true);
+        pkg.Save(tree,bulk+(int)bytes.Length-86);
+    }
+
+    // The two body exports share UV islands, but differ in indexing and split seams.
+    // Resolve mirrored UVs by position. JBM sets this fixed target only while active.
+    static V[] Standard(V[] p,FStaticLODModel stock,string input,Reference reference){
+        var (body,coords,_)=Gloves.ReadUv(input,reference);
+        var xyz=Proof.Points(stock);
+        var vb=stock.VertexBufferGPUSkin;
+        var uv=vb.VertsFloat?.Select(x=>new System.Numerics.Vector2(x.UVs[0].U,x.UVs[0].V)).ToArray()
+            ??vb.VertsHalf!.Select(x=>new System.Numerics.Vector2((float)x.UVs[0].U,(float)x.UVs[0].V)).ToArray();
+        static (Half,Half) Key(System.Numerics.Vector2 v)=>((Half)v.X,(Half)v.Y);
+        var lookup=Enumerable.Range(0,body.Length).ToLookup(i=>Key(coords[i]));
+        var offsets=new V[xyz.Length];
+        int mapped=0;
+        for(int i=0;i<xyz.Length;i++){
+            var best=lookup[Key(uv[i])].DefaultIfEmpty(-1).MinBy(j=>j<0?float.MaxValue:V.DistanceSquared(xyz[i],body[j]));
+            if(best<0||V.Distance(xyz[i],body[best])>10)continue;
+            offsets[i]=body[best]-xyz[i];
+            mapped++;
+        }
+        Require(mapped==xyz.Length&&offsets.Max(v=>v.Length())<5.32f,"Female UV correspondence changed");
+        var surface=new Surface(xyz,Proof.Faces(stock));
+        var change=new V[p.Length];
+        for(int i=0;i<3343;i++){
+            var h=surface.Near(p[i]);
+            change[i]=h.Face.Blend(offsets,h.Weights);
+        }
+        return change;
+    }
+
+    public static void Run(USkeletalMesh vanilla,DefaultFileProvider provider,string input,string job,bool check,string label){
+        if(!check)Require(!Directory.Exists(job),"Choose a fresh Fighter job");
+        var tree=Path.Combine(job,"tree");
+        var reports=new List<object>();
+        if(check){
+            foreach(var asset in new[]{
+                "RSDragonwilds/Content/Mods/TikoOSRS/Icons/T_Icon_TikoOSRS_FighterTorso",
+                "RSDragonwilds/Content/Gameplay/Character/Player/Equipment/DT_WearableEquipment",
+                "RSDragonwilds/Plugins/GameFeatures/ScornedWilderness/Content/Gameplay/Character/Player/Equipment/Body/ITEM_Armour_T8_Body_Rune"})
+                Require(provider.Files.ContainsKey(asset+".uasset"),"Missing item dependency "+asset);
+            var files=provider.MountedVfs.Single(v=>v.Name.EndsWith("JACFighter_P.utoc")).Files;
+            Require(files.Keys.Count(k=>k.EndsWith(".uasset"))==4,"Unexpected Fighter package count");
+            foreach(var v in provider.MountedVfs.Where(v=>v.Files!=files))
+                Require(!files.Keys.Any(k=>v.Files.ContainsKey(k)),"Package collision "+v.Name);
+            if(label.EndsWith("-JBM"))Require(provider.MountedVfs.Any(v=>Path.GetFileName(v.Name).StartsWith("JBM")&&v.Name.EndsWith(".utoc")),"Missing JBM");
+        }
+        foreach(string body in new[]{"Female","Male"}){
+            char sex=body[0];
+            string key="RSDragonwilds/Content/Mods/TikoOSRS/";
+            string src=key+$"Armour/FighterTorso/{sex}_MED/SK_{sex}_MED_BODY_FighterTorso";
+            string wearable=key+"Items/MeshData/WEMD_FighterTorso_"+body;
+            string path=$"/Game/JBM/Providers/v1/{body}/Armor/JACFighter/v1/SK_{sex}_MED_BODY_JACFighter";
+            string da=ItemRoot+"/WEMD_JACFighter_"+body;
+            var source=provider.LoadPackageObject<USkeletalMesh>(src);
+            var lod=source.LODModels!.Single();
+            var p=Proof.Points(lod);
+            var faces=Proof.Faces(lod);
+            Require(p.Length==6641&&faces.Length==10516&&lod.Sections!.Length==2&&lod.Sections[0].NumTriangles==5088,"Unexpected Fighter topology");
+            var sections=new int[p.Length];
+            for(int i=0;i<2;i++){
+                var section=lod.Sections![i];
+                Array.Fill(sections,i,(int)section.BaseVertexIndex,(int)section.NumVertices);
+            }
+            var reference=new Reference(input,sex=='M');
+            var surface=new Surface(reference.Points,reference.Faces);
+            var deltas=new Dictionary<string,V[]>();
+            var fitted=p;
+            if(sex=='F'){
+                var stock=vanilla.LODModels![0];
+                var correction=Standard(p,stock,input,reference);
+                Require(correction.Any(v=>v.Length()>.1f),"No JBM standard shape");
+                deltas.Add("JBM_F_StandardShape",correction);
+                fitted=p.Zip(correction,V.Add).ToArray();
+            }
+            var hits=fitted.Select(surface.Near).ToArray();
+            foreach(var (name,field) in reference.Morphs){
+                var movement=hits.Select(h=>h.Face.Blend(field,h.Weights)).ToArray();
+                if(movement.Any(x=>x.LengthSquared()>1e-6f))deltas.Add(name,movement);
+            }
+            Console.WriteLine($"{body} {p.Length} vertices, {deltas.Count} morphs");
+            var (names,data)=Read(provider.Files[src+".uasset"].Read(),65);
+            var (links,fields)=Read(provider.Files[wearable+".uasset"].Read(),6);
+            if(!check){
+                Mesh(tree,path,sex,names,data,p,faces,sections,deltas);
+                Wearable(tree,da,path,links,fields);
+                continue;
+            }
+
+            string Key(string game)=>"RSDragonwilds/Content/"+game[6..];
+            foreach(string target in new[]{da,path}){
+                var package=(IoPackage)provider.LoadPackage(Key(target));
+                Require(package.Name==target,"Incorrect package path");
+                foreach(var link in package.ImportMap.Where(x=>x.IsPackageImport)){
+                    var pair=link.AsPackageImportRef;
+                    var imported=package.ImportedPackages.Value[pair.ImportedPackageIndex];
+                    ulong hash=package.ImportedPublicExportHashes![pair.ImportedPublicExportHashIndex];
+                    Require(imported!=null&&imported.ExportMap.Any(x=>x.PublicExportHash==hash),"Missing dependency in "+target);
+                }
+            }
+            string Props(string k)=>JsonConvert.SerializeObject(provider.LoadPackage(k).GetExports().Single().Properties.ToDictionary(x=>x.Name.Text,x=>x.Tag));
+            Require(provider.Files.ContainsKey(Key(links[0])+".uasset"),"Missing animation blueprint "+links[0]);
+            Require(Props(Key(da))==Props(wearable).Replace(links[1]+"."+links[4],path+"."+Path.GetFileName(path)),"Wearable link mismatch");
+            var sk=provider.LoadPackageObject<USkeletalMesh>(Key(path));
+            Require(sk.Properties.Select(t=>t.Name.Text).SequenceEqual(new[]{"Skeleton","LODInfo","bHasVertexColors","MorphTargets","SamplingInfo"}),"Mesh properties");
+            Require(sk.Skeleton?.ResolvedObject?.Name.Text==source.Skeleton!.ResolvedObject!.Name.Text,"Skeleton changed");
+            string[] Slots(USkeletalMesh s)=>s.SkeletalMaterials.Select(m=>m.MaterialInterface!.ResolvedObject!.GetPathName()).ToArray();
+            Require(Slots(sk).SequenceEqual(Slots(source)),"Slot change");
+            var result=sk.LODModels!.Single();
+            Require(Proof.Points(result).SequenceEqual(p)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
+            var zen=provider.Files[Key(path)+".uasset"].Read();
+            Require(zen.AsSpan().IndexOf(data.AsSpan(Insert,SizeField-Insert))>=0 &&
+                zen.AsSpan().IndexOf(data.AsSpan(SizeField+4,Compressed-SizeField-4))>=0,"Source rig or render buffers changed");
+            var ordered=sk.MorphTargets!.Select(x=>x.ResolvedObject!.Name.Text).ToArray();
+            Require(ordered.Length==(sex=='F'?64:56),"Unexpected active morph count");
+            Require(ordered.SequenceEqual(deltas.Keys),"Morph export order");
+            var gpu=result.MorphTargetVertexInfoBuffers!;
+            Require(gpu.BatchesPerMorph.Length==ordered.Length&&gpu.BatchesPerMorph.All(n=>n>0),"Missing morph batches");
+            float worst=0;
+            var decoded=new Dictionary<string,V[]>();
+            for(int m=0;m<ordered.Length;m++){
+                var actual=new V[p.Length];
+                int last=-1;
+                for(int j=0;j<gpu.BatchesPerMorph[m];j++){
+                    var batch=gpu.MorphData[gpu.BatchStartOffsetPerMorph[m]+j];
+                    foreach(var d in batch.QuantizedDelta){
+                        Require(d.Index>last&&d.Index<p.Length,"Out-of-order GPU vertex");
+                        last=(int)d.Index;
+                        actual[last]=new V(d.Position.X+batch.PositionMin.X,d.Position.Y+batch.PositionMin.Y,d.Position.Z+batch.PositionMin.Z)*gpu.PositionPrecision;
+                    }
+                }
+                decoded.Add(ordered[m],actual);
+                worst=Math.Max(worst,actual.Zip(deltas[ordered[m]],V.Distance).Max());
+            }
+            Require(worst<.00018f,"Compressed morph error "+worst);
+            Console.WriteLine($"Identical neutral buffers, max compression error {worst} cm");
+            var fit=FighterFit.Measure(provider,sex,p,faces,decoded,label.EndsWith("-JBM"));
+            reports.Add(new {body,fit,path,da,neutralBuffersIdentical=true,slots=Slots(sk),vertices=p.Length,triangles=faces.Length,
+                maxErrorCm=worst,morphs=deltas.ToDictionary(x=>x.Key,x=>x.Value.Max(v=>v.Length()))});
+        }
+        if(check){
+            var material=provider.LoadPackage("RSDragonwilds/Content/Mods/TikoOSRS/Materials/M_TikoArmour").GetExports().First(o=>o.Name=="M_TikoArmour");
+            bool morphUsageField=material.Properties.Any(t=>t.Name.Text=="bUsedWithMorphTargets");
+            if(!morphUsageField)Console.WriteLine("Warning: M_TikoArmour has no explicit morph usage. Test for material fallback in game.");
+            File.WriteAllText(Path.Combine(job,label+".json"),JsonConvert.SerializeObject(new {label,reports,morphUsageField,inGameTested=false},Formatting.Indented));
+        }
+    }
+}

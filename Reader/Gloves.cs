@@ -12,24 +12,7 @@ sealed class Gloves {
         var v=stock.VertexBufferGPUSkin;
         var uv=v.VertsFloat?.Select(x=>new Vector2(x.UVs[0].U,x.UVs[0].V)).ToArray()
             ??v.VertsHalf!.Select(x=>new Vector2((float)x.UVs[0].U,(float)x.UVs[0].V)).ToArray();
-        var file=Path.Combine(input,"FemaleUV.bin");
-        Require(Hash(file)=="6AC1011EEBEE3D2F88A7ED08DA0BA78A9EBF34D0F3D72CEE2EE22E1A161D0FC3","Unknown JBM UV reference.");
-        using var r=new BinaryReader(File.OpenRead(file));
-        int count=r.ReadInt32(),indices=r.ReadInt32(),sections=r.ReadInt32();
-        r.BaseStream.Position+=12*sections;
-        var order=Enumerable.Range(0,indices).Select(_=>r.ReadInt32()).ToArray();
-        var render=new Vector3[count];var coords=new Vector2[count];
-        for(int i=0;i<count;i++) {
-            render[i]=new(r.ReadSingle(),r.ReadSingle(),r.ReadSingle());
-            coords[i]=new(r.ReadSingle(),r.ReadSingle());
-            r.BaseStream.Position+=12;
-        }
-        // Correspond by positions, not by vertex number (UV seams split render vertices).
-        var tri=Enumerable.Range(0,indices/3).Select(i=>new Triangle(order[3*i],order[3*i+1],order[3*i+2])).ToArray();
-        var ids=new HashSet<(int,int,int)>();
-        static (int,int,int) Key(Vector3 a)=>((int)MathF.Round(a.X*100),(int)MathF.Round(a.Y*100),(int)MathF.Round(a.Z*100));
-        foreach(var a in render)ids.Add(Key(a));
-        Require(reference.Points.All(a=>ids.Contains(Key(a))||render.Any(b=>Vector3.DistanceSquared(a,b)<.0001f)),"Mismatched reference vertices.");
+        var (render,coords,tri)=ReadUv(input,reference);
         static bool Hand(Vector3 p)=>Math.Abs(p.X)>48;
         static bool Hidden(Vector3[] p,Triangle t)=>Hand(p[t.A])&&Hand(p[t.B])&&Hand(p[t.C]);
         void Bake(Vector3[] p,Triangle[] ts,Vector2[] tex) {
@@ -59,5 +42,26 @@ sealed class Gloves {
         Validate(points,uv);Validate(render,coords);
         Stock=faces.Where(t=>!Hidden(points,t)).ToArray();
         Jbm=reference.Faces.Where(t=>!Hidden(reference.Points,t)).ToArray();
+    }
+    internal static (Vector3[],Vector2[],Triangle[]) ReadUv(string input,Reference reference){
+        var file=Path.Combine(input,"FemaleUV.bin");
+        Require(Hash(file)=="6AC1011EEBEE3D2F88A7ED08DA0BA78A9EBF34D0F3D72CEE2EE22E1A161D0FC3","Unknown JBM UV reference.");
+        using var r=new BinaryReader(File.OpenRead(file));
+        int count=r.ReadInt32(),indices=r.ReadInt32(),sections=r.ReadInt32();
+        r.BaseStream.Position+=12*sections;
+        var order=Enumerable.Range(0,indices).Select(_=>r.ReadInt32()).ToArray();
+        var render=new Vector3[count];var coords=new Vector2[count];
+        for(int i=0;i<count;i++) {
+            render[i]=new(r.ReadSingle(),r.ReadSingle(),r.ReadSingle());
+            coords[i]=new(r.ReadSingle(),r.ReadSingle());
+            r.BaseStream.Position+=12;
+        }
+        // Correspond by positions, not by vertex number (UV seams split render vertices).
+        var tri=Enumerable.Range(0,indices/3).Select(i=>new Triangle(order[3*i],order[3*i+1],order[3*i+2])).ToArray();
+        var ids=new HashSet<(int,int,int)>();
+        static (int,int,int) Key(Vector3 a)=>((int)MathF.Round(a.X*100),(int)MathF.Round(a.Y*100),(int)MathF.Round(a.Z*100));
+        foreach(var a in render)ids.Add(Key(a));
+        Require(reference.Points.All(a=>ids.Contains(Key(a))||render.Any(b=>Vector3.DistanceSquared(a,b)<.0001f)),"Mismatched reference vertices.");
+        return (render,coords,tri);
     }
 }

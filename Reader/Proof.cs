@@ -4,12 +4,12 @@ using V=System.Numerics.Vector3;
 using static Program;
 
 static class Proof {
-    static V[] Points(FStaticLODModel l) {
+    internal static V[] Points(FStaticLODModel l) {
         var v=l.VertexBufferGPUSkin;
         return v.VertsFloat?.Select(a=>new V(a.Pos.X,a.Pos.Y,a.Pos.Z)).ToArray()
             ?? v.VertsHalf!.Select(a=>new V(a.Pos.X,a.Pos.Y,a.Pos.Z)).ToArray();
     }
-    static Triangle[] Faces(FStaticLODModel l) {
+    internal static Triangle[] Faces(FStaticLODModel l) {
         var t=l.Indices!;
         return Enumerable.Range(0,t.Length/3).Select(i=>new Triangle((int)t[i*3],(int)t[i*3+1],(int)t[i*3+2])).ToArray();
     }

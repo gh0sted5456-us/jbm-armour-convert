@@ -38,7 +38,7 @@ internal static class Program
         static string Stem(string f) => Path.ChangeExtension(f,null)!;
     }
 
-    static DefaultFileProvider Open(string toc, string map, string? mod=null,bool jbm=false) {
+    static DefaultFileProvider Open(string toc, string map, string? mod=null,bool jbm=false,string? extra=null,bool fighterOnly=false) {
         var provider = new DefaultFileProvider(Path.GetDirectoryName(toc)!,SearchOption.TopDirectoryOnly,
             new VersionContainer(EGame.GAME_UE5_6), StringComparer.OrdinalIgnoreCase);
         provider.MappingsContainer = new FileUsmapTypeMappingsProvider(map);
@@ -52,10 +52,11 @@ internal static class Program
         if(jbm) {
             var binaries=toc.Contains("WinGDK")?"WinGDK":"Win64";
             string mods=Path.GetFullPath(Path.Combine(Path.GetDirectoryName(toc)!,"../../Binaries",binaries,"ue4ss/Mods"));
-            foreach(string folder in new[]{"JBM/paks","RuneSchema/mods/JBMRBBB/paks"})
+            foreach(string folder in fighterOnly?new[]{"JBM/paks"}:new[]{"JBM/paks","RuneSchema/mods/JBMRBBB/paks"})
                 foreach(string companion in Directory.GetFiles(Path.Combine(mods,folder),"*.utoc",SearchOption.AllDirectories))
                     provider.RegisterVfs(companion);
         }
+        if(extra!=null)provider.RegisterVfs(extra+".utoc");
         provider.Mount();
         if(mod!=null) Require(provider.MountedVfs.Any(x=>Path.GetFileName(x.Name).Equals(Path.GetFileName(mod)+".utoc",StringComparison.OrdinalIgnoreCase)),
             "Could not mount selected IoStore. Check encryption, compression and companion files.");
@@ -73,7 +74,8 @@ internal static class Program
             }
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
-            if(!audit)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
+            if(!audit&&!fighter)Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
@@ -96,6 +98,19 @@ internal static class Program
             var body=stock.LoadPackageObject<USkeletalMesh>("RSDragonwilds/Content/Art/Skeleton/Player/Body/F_MED_Body_A_01/SK_F_MED_Body_A_01");
             Require(body.ReferenceSkeleton.FinalRefBoneInfo.Length==69 && body.LODModels![0].NumVertices==25636
                 && body.Skeleton!=null && body.SkeletalMaterials.Length>0,"Stock skeletal mesh schema probe failed.");
+            if(fighter){
+                Require(Guid.TryParseExact(args[2],"N",out _),"Expected Fighter job ID");
+                var job=Path.Combine(root,".work","Fighter",args[2]);
+                bool check=args[1]=="--audit-fighter";
+                bool jbm=args.Contains("--with-jbm");
+                var stem=stems.Single();
+                Fighter.Pin(stem);
+                var candidate=Path.Combine(job,"stage","JACFighter","paks","JACFighter","JACFighter_P");
+                if(check)Discover(candidate+".utoc");
+                using var p=Open(toc,map,stem,jbm,check?candidate:null,true);
+                Fighter.Run(body,p,input,job,check,(gdk?"GamePass":"Steam")+(jbm?"-JBM":""));
+                return 0;
+            }
             if(audit){
                 bool jbm=args.Contains("--with-jbm");
                 using var candidate=Open(toc,map,stems.Single(),jbm);

@@ -1,6 +1,6 @@
 # JBM Armour Converter
 
-A Windows reader and offline geometry proof for the **original female RBBB 3 Steel Armour chest**. The proof runs in .NET without starting Blender, Unreal Editor, the game or a server. It produces a private mesh interchange file and static diagnostic views. The separate Steel packer writes a private RuneSchema test item without launching Unreal Editor.
+A Windows reader and standalone writer for two private proofs, the original female RBBB 3 Steel Armour chest and both vanilla-body fits of Tiko's Fighter Torso. The proof runs in .NET without starting Blender, Unreal Editor, the game or a server. It produces a private mesh interchange file and static diagnostic views. The separate Steel packer writes a private RuneSchema test item without launching Unreal Editor.
 
 ## Run locally
 
@@ -48,4 +48,17 @@ Each job under .work/Steel gets its own tree, stage/JACSteel, ownership and clie
 
 The audit resolves imported packages and public exports, checks both mesh data records, compares all female positions, indices, UV0, skin weights by bone, tangent frames and decoded morph displacements, and checks the top mask mip. The registry creates one separately identified item without a recipe or item overrides. A passed audit cannot establish in-game shader behaviour, actual slider binding, motion, mask filtering or multiplayer safety.
 
-Tiko's Fighter Torso is an inventory-only control. Its nested armour paths are supported. Both fits use the stock Iron Armour skeleton references. No Tiko assets, metadata or identifiers are packaged.
+## Vanilla source proof with Tiko's Fighter Torso 1.0.0
+
+Use the exact permitted original Fighter Torso trio. The packer accepts a member of that trio. Supply the same reader dependencies, local retoc, Female.npz and FemaleUV.bin described above, plus the pinned private Male.npz. This path has no Steel template dependency. Build the reader first.
+
+```powershell
+./Pack-Fighter.ps1 -TrioMember ./private/TikoFighter/TikoOSRS_FighterTorso.utoc -WithInstalledMods
+./tests/Fighter.ps1 -Job '<printed F: job directory>'
+```
+
+The packer always reads both stock storefronts. The switch also mounts the JBM paks on both clients for the full regression. Each job under .work/Fighter contains the four-package cook, staged module, ownership check, ZIP, manifest and per-client reports. See [Test-Fighter.md](Test-Fighter.md) for dependencies, risks and manual tests. Keep these outputs local.
+
+The UE 5.6 writer generates new package tables and preserves each single-LOD neutral render buffer, slot order, rig and wearable fields. It references Tiko's original material instances and masks. A separate RuneSchema clone points to two new wearable records and meshes under /Game/JBM/. The female fit uses body UV correspondence to generate a fixed target, then transfers sliders at the fitted positions. The male fit transfers sliders directly. Readback checks the original buffers, resolved references, decoded deltas, mask intersections and a three-slider combination. No body or head is included.
+
+Only the two pinned meshes are supported. The writer rejects changed inputs before using fixed offsets. Do not apply this layout to other mods, streamed LODs, Chaos Cloth, different exports or a different game build.

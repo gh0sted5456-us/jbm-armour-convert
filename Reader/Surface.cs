@@ -75,7 +75,9 @@ sealed class Surface {
         }
     }
     // Independent segment/triangle test in both directions; excludes coplanar contact.
-    static bool Pierce(V o,V end,V a,V b,V c) {
+    static bool Pierce(V o,V end,V a,V b,V c)=>Pierce(o,end,a,b,c,out _);
+    static bool Pierce(V o,V end,V a,V b,V c,out V hit) {
+        hit=default;
         V dir=end-o,ab=b-a,ac=c-a,h=V.Cross(dir,ac);
         float det=V.Dot(ab,h);
         if(Math.Abs(det)<1e-8f)return false;
@@ -85,6 +87,7 @@ sealed class Surface {
         float v=V.Dot(dir,q)/det;
         if(v<0||v+u>1)return false;
         float t=V.Dot(ac,q)/det;
+        hit=new(t,u,v);
         return t>=0 && t<=1;
     }
     // A face normal alone gives a false sign near concave edges and open seams.
@@ -98,14 +101,20 @@ sealed class Surface {
         }
         return votes>=2;
     }
-    public bool Crosses(V a,V b,V c)=>Check(tree,V.Min(a,V.Min(b,c)),V.Max(a,V.Max(b,c)),a,b,c);
-    bool Check(Node n,V min,V max,V a,V b,V c) {
+    public bool Crosses(V a,V b,V c,Func<Triangle,V,bool>? visible=null)=>Check(tree,V.Min(a,V.Min(b,c)),V.Max(a,V.Max(b,c)),a,b,c,visible);
+    bool Check(Node n,V min,V max,V a,V b,V c,Func<Triangle,V,bool>? visible) {
         if(Vector3.GreaterThanAny(min,n.Max)||Vector3.GreaterThanAny(n.Min,max))return false;
-        if(n.Left!=null)return Check(n.Left,min,max,a,b,c)||Check(n.Right!,min,max,a,b,c);
+        if(n.Left!=null)return Check(n.Left,min,max,a,b,c,visible)||Check(n.Right!,min,max,a,b,c,visible);
         for(int i=n.Start;i<n.End;i++) {
             var t=faces[i]; V d=p[t.A],e=p[t.B],f=p[t.C];
-            if(Pierce(a,b,d,e,f)||Pierce(b,c,d,e,f)||Pierce(c,a,d,e,f)||
-                Pierce(d,e,a,b,c)||Pierce(e,f,a,b,c)||Pierce(f,d,a,b,c))return true;
+            // Armour edge against skin returns two barycentric coordinates on t.
+            // Skin edge against armour returns a fraction along that edge.
+            bool Skin(V x,V y)=>Pierce(x,y,d,e,f,out var h)&&
+                (visible==null||visible(t,new V(1-h.Y-h.Z,h.Y,h.Z)));
+            bool Edge(V x,V y,V u,V v)=>Pierce(x,y,a,b,c,out var h)&&
+                (visible==null||visible(t,V.Lerp(u,v,h.X)));
+            if(Skin(a,b)||Skin(b,c)||Skin(c,a)||Edge(d,e,V.UnitX,V.UnitY)||
+                Edge(e,f,V.UnitY,V.UnitZ)||Edge(f,d,V.UnitZ,V.UnitX))return true;
         }
         return false;
     }
