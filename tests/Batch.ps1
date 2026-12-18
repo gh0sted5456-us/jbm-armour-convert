@@ -1,0 +1,86 @@
+param([Parameter(Mandatory)][string]$ZipPath,[Parameter(Mandatory)][string]$Job)
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot
+if((Get-Item $root).PSDrive.Name -ne 'F'){throw 'Use the F: checkout'}
+$env:TEMP=$env:TMP=$env:TMPDIR="$root/.work/tmp"
+$env:DOTNET_CLI_HOME=$env:USERPROFILE=$env:HOME="$root/.work/home"
+$env:LOCALAPPDATA=$env:APPDATA="$root/.work/app"
+$manifest=Get-Content -LiteralPath "$Job/manifest.json" -Raw|ConvertFrom-Json
+$scan=$manifest.Inventory
+$mode=$manifest.RuntimeUnits[0].Mode
+$standalone=$mode -ceq 'Standalone'
+if($scan.modules -ne 18 -or $scan.wearables -ne 52 -or $manifest.Converted -ne 27 -or $manifest.Meshes -ne 22 -or $manifest.RuntimeUnits.Count -ne 5 -or $manifest.InGameTested){throw 'Incomplete inventory'}
+foreach($slot in @{Torso=14;Legs=13;Head=23;Cape=2}.GetEnumerator()){
+    $rows=@($scan.items|Where-Object slot -eq $slot.Key)
+    if($rows.Count -ne $slot.Value -or @($rows|Where-Object {$_.convert -ne ($_.slot -in 'Torso','Legs')}).Count){throw 'Slot filtering failed'}
+}
+function Get-EntryHash($Entry){
+    $s=$Entry.Open()
+    try{[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($s))}finally{$s.Dispose()}
+}
+function Read-BatchJson($Entry){
+    $r=[IO.StreamReader]::new($Entry.Open())
+    try{$r.ReadToEnd() |ConvertFrom-Json -AsHashtable}finally{$r.Dispose()}
+}
+$out=(Get-ChildItem -LiteralPath $Job -Filter '*.zip' -File).FullName
+if($manifest.ZipSHA256 -ne (Get-FileHash -LiteralPath $out).Hash -or $manifest.SourceZipSHA256 -ne (Get-FileHash -LiteralPath $ZipPath).Hash){throw 'Unexpected archive'}
+$source=[IO.Compression.ZipFile]::OpenRead($ZipPath)
+$target=[IO.Compression.ZipFile]::OpenRead($out)
+try{
+    $notice=Get-EntryHash $source.GetEntry('RuneSchema/mods/TikoMods_README.txt')
+    $approved=(Get-FileHash "$root/license-jonesing4space.txt").Hash
+    $ids=@{}
+    $itemCount=0
+    $originals=@{}
+    foreach($entry in $source.Entries|Where-Object Name -eq '10-items.jsonc'){
+        foreach($row in (Read-BatchJson $entry).Values){$originals[$row.InternalName]=$row.PersistenceID}
+    }
+    foreach($unit in $manifest.RuntimeUnits){
+        $prefix="RuneSchema/mods/$($unit.Id)/"
+        $meta=Read-BatchJson $target.GetEntry($prefix+'mod.json')
+        if($meta.id -cne $unit.Id -or $meta.version -cne $unit.Version -or $meta.requires.Count -ne [int](!$standalone)){throw 'Wrong runtime metadata'}
+        if((Get-EntryHash $target.GetEntry($prefix+'license-jonesing4space.txt')) -ne $approved -or
+           (Get-EntryHash $target.GetEntry($prefix+'Notices/Original/01-TikoMods_README.txt')) -ne $notice -or
+           !$target.GetEntry($prefix+'JBM-CONVERSION.txt')){throw 'Notice mismatch'}
+        foreach($row in $unit.Files){
+            if((Get-EntryHash $target.GetEntry($prefix+$row.Path)) -ne $row.SHA256){throw "Bad runtime file $($row.Path)"}
+        }
+        $items=Read-BatchJson $target.GetEntry($prefix+'assets/10-items.jsonc')
+        foreach($row in $items.Values){
+            if($ids.ContainsKey($row.PersistenceID)){throw 'Duplicate item'}
+            $ids[$row.PersistenceID]=$true
+            if($standalone){
+                if($originals[$row.InternalName] -cne $row.PersistenceID){throw 'Standalone identity changed'}
+            }elseif($originals.ContainsKey($row.InternalName) -or $row.PersistenceID -cin $originals.Values){throw 'Add-on identity collision'}
+            if($row.FemaleMeshData -like '/Game/JBM/*' -and $row.MaleMeshData -like '/Game/JBM/*'){$itemCount++}
+        }
+        if($standalone -and $unit.Id -ne 'JACFighterStandalone'){
+            $old=Read-BatchJson $source.GetEntry($prefix+'assets/10-items.jsonc')
+            if($old.Count -ne $items.Count){throw 'Mixed module lost items'}
+            foreach($key in $old.Keys){
+                $a=$old[$key];$b=$items[$key]
+                if($b.FemaleMeshData -like '/Game/JBM/*'){
+                    $a.FemaleMeshData=$b.FemaleMeshData
+                    $a.MaleMeshData=$b.MaleMeshData
+                }
+                if(($a|ConvertTo-Json -Depth 30 -Compress) -cne ($b|ConvertTo-Json -Depth 30 -Compress)){throw "Unrelated property changed $key"}
+            }
+            foreach($entry in $source.Entries|Where-Object {$_.FullName.StartsWith($prefix) -and $_.Name -notin 'mod.json','10-items.jsonc'}){
+                if((Get-EntryHash $entry) -ne (Get-EntryHash $target.GetEntry($entry.FullName))){throw 'Original recipe, script or dependency changed'}
+            }
+        }
+    }
+    if($itemCount -ne 27 -or !$target.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Missing converted items or report'}
+    foreach($piece in 'Ahrims','MetalArmour','DragonArmour','Bandos'){
+        foreach($client in 'Steam','GamePass'){
+            foreach($suffix in '','-JBM'){
+                if($suffix -and !$manifest.CheckedWithJBM){continue}
+                $report=Get-Content -LiteralPath "$Job/$piece/$client$suffix.json" -Raw|ConvertFrom-Json
+                foreach($mesh in $report.results){
+                    if($mesh.error -ge .00018 -or $mesh.morphs -le 0 -or ($mesh.dest -like '*SK_F_MED_BODY*' -and $mesh.chest -le 0)){throw "Mesh readback failed $piece"}
+                }
+            }
+        }
+    }
+    "PASS $mode - $itemCount armour items, $($ids.Count) total item IDs, five verified runtime roots."
+}finally{$target.Dispose();$source.Dispose()}

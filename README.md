@@ -1,6 +1,6 @@
 # JBM Armour Converter
 
-A Windows reader and standalone writer for two private proofs, the original female RBBB 3 Steel Armour chest and both vanilla-body fits of Tiko's Fighter Torso. The proof runs in .NET without starting Blender, Unreal Editor, the game or a server. It produces a private mesh interchange file and static diagnostic views. The separate Steel packer writes a private RuneSchema test item without launching Unreal Editor.
+A Windows converter for the original TikoMods 1.0.0 ZIP, the individual Fighter Torso module and the optional RBBB 3 Steel chest proof. The local reader and writer operate on supported cooked data without launching Blender, Unreal Editor or the game.
 
 ## Windows desktop preview
 
@@ -9,6 +9,19 @@ Run **JBM Armour Converter.exe** from the project root. If the previous app was 
 **Optional RBBB source** — Drop `Desktop/Optional/RBBB.jbm-source.json` on the converter to enable RBBB. It installs only an allowlisted JSON profile in the local Sources folder. Remove that profile and restart to return to Vanilla only. A release could supply this small file separately on GitHub. It contains no source mesh or runnable plug-in code. The only RBBB recipe at present is a separate Steel chest item, with the original female container as input. No whole-set conversion or arbitrary plug-in is supported.
 
 Build with `./Build-Desktop.ps1 -Offline` when both caches are populated. Use Windows x64, Rust stable MSVC, Visual Studio C++ build tools, Windows SDK and WebView2. Keep Cargo home on F: or D:. The launcher is a Rust interface over the local .NET reader and PowerShell packers. Keep it with this checkout, its tools and private author data. The zipped preview is a runtime mod, independent of the desktop tools. The desktop build runs Rust tests and a hidden WebView2 smoke test. Use a pre-provisioned toolchain and the local caches for reproducible offline builds.
+
+### TikoMods batch preview
+
+Drop the complete unmodified TikoMods 1.0.0 ZIP, choose Vanilla, check **View items** and choose Add-on or Standalone. The 18 modules contain 52 wearable records. The converter follows the 14 torso and 13 leg definitions to 22 unique male and female skeletal meshes. It skips 23 head items and two capes. Fancy Boots uses a consumable and a script, outside these wearable records. The other modules are left out of the export. Drop a Fighter Torso folder for just that item.
+
+The private build writes one ZIP under `.work/Batch/<job>`. Read `INSTALL-AND-REPORT.txt` in the archive. Use one mode only. Close the game and use a disposable character. Do not redistribute the converted assets.
+
+- **Standalone** replaces TikoOSRS_Ahrims, TikoOSRS_Bandos, TikoOSRS_DragonArmour, TikoOSRS_FighterTorso and TikoOSRS_MetalArmour. Remove those modules and corresponding JAC add-ons before installation. Mixed modules retain recipes, save IDs, the original dependency containers and the Ahrim's staff script. Their armour definitions point to separate converted assets. Fighter Torso uses its existing self-contained JACFighterStandalone recipe.
+- **Add-on** keeps those original modules installed. Remove standalone replacements first. The additional items have independent IDs and no crafting recipes. Use the item browser or console for testing, for example `domAddItem jac_bandos_chestplate 1`.
+
+The scanner reads RuneSchema JSON and JSONC asset definitions. Batch writing requires the checked TikoMods ZIP fingerprint and its known UE 5.6 mesh layouts. The writer preserves the neutral vertices, triangle order, skeleton references, masks and material slot order, adds morph data and adjusts female chest weights. It writes separate packages under `/Game/JBM/` and rebuilds IoStore using retoc. This is a cooked mesh rewrite. The morph-ready parent reuses existing textures and may alter metal tints, surface highlights or ghost translucency. Check these effects, clipping and chest motion in game. Multi-LOD meshes and Chaos Cloth are outside this adapter.
+
+Run `./Pack-Batch.ps1 -ZipPath $zip -Mode Standalone -WithInstalledMods` for the four offline mount checks, or select `AddOn`. Test the resulting ZIP with `./tests/Batch.ps1 -ZipPath $zip -Job $job`. The job manifest records the inventory, selected items, runtime hashes and package checks. The desktop automatically checks both base storefronts without requiring JBM installed.
 
 ### Licenses and notices
 

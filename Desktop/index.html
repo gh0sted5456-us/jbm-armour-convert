@@ -77,6 +77,14 @@ dialog p{color:#c3cfd3;line-height:1.5;font-size:13px;margin:11px 0}
 #sheetError{color:#ffb69e;overflow-wrap:anywhere}
 @media(max-height:650px){#legal{padding:9px 0;margin-top:12px}.mode label{min-height:60px}header svg{height:44px}#drop .plate{height:54px}}
 @media(max-width:500px){#legal{gap:8px}#legal svg{display:none}.mode small{font-size:12px}}
+#inventory{color:#9ee7d8;font-weight:600;font-size:13px;margin-top:5px;border-bottom:1px solid #538378}
+#drop:has(#inventory:not([hidden])) .plate{height:49px}
+#inventory:hover{color:white}
+#pieces{max-height:47vh;overflow:auto;padding:0 10px 0 0;user-select:text}
+#pieces div{display:flex;gap:14px;justify-content:space-between;border-bottom:1px solid #36444c;padding:6px 0;align-items:baseline}
+#pieces div span{color:#92dcc9;font-size:12px;flex:none}
+#pieces .skip,#pieces .skip span{color:#a9b4bb}
+#dismiss{margin-left:auto;padding:8px 19px;background:var(--gold);color:#211c14;border-radius:7px;font-weight:600}
 </style>
 </head>
 <body>
@@ -120,9 +128,17 @@ dialog p{color:#c3cfd3;line-height:1.5;font-size:13px;margin:11px 0}
 <button id="clear" hidden aria-label="Remove mod">&#215;</button>
 <strong id="fileTitle">Drop an armour mod here</strong>
 <span id="fileDetail">ZIP, PAK, UTOC, UCAS or a mod folder</span>
+<button id="inventory" hidden></button>
 <div id="rig" hidden>Iron Armour detected · JBM rig selected</div>
 <div class="links"><button id="pick">Browse files</button> or <button id="folder">choose a folder</button></div>
 </section>
+<dialog id="collection" aria-labelledby="batchTitle">
+<h2 id="batchTitle">Armour in this ZIP</h2>
+<p id="totals"></p>
+<div id="pieces"></div>
+<p>Headgear and capes stay unchanged. Check tints and ghost effects in game. The new shader can change their appearance.</p>
+<div class="dialog-actions"><button id="dismiss">Done</button></div>
+</dialog>
 <fieldset id="body"><legend>Source body</legend><div class="grid" id="sourceChoices">
 <label><input type="radio" name="body" value="Vanilla" checked><b>Vanilla</b></label>
 <label id="rbbb" hidden><input type="radio" name="body" value="RBBB"><b>RBBB</b></label>
@@ -185,16 +201,32 @@ function draw(){
   radio("AddOn").disabled=item?.body==="RBBB";
   radio("Standalone").disabled=!!item&&!item.full;
   el("clear").hidden=!item;
-  el("rig").hidden=item?.body!=="Vanilla";
+  const batch=item?.batch;
+  el("rig").hidden=item?.body!=="Vanilla"||!!batch;
+  el("inventory").hidden=!batch;
+  el("inventory").textContent=batch?batch.eligible+" of "+batch.wearables+" wearables selected · View items":"";
+  if(batch){
+    const rows=batch.items, count=type=>rows.filter(r=>r.convert&&r.slot===type).length;
+    el("totals").textContent=count("Torso")+" torso pieces and "+count("Legs")+" leg pieces across "+new Set(rows.filter(r=>r.convert).map(r=>r.module)).size+" armour modules.";
+    const list=el("pieces");
+    list.replaceChildren();
+    for(const r of [...rows].sort((a,b)=>Number(b.convert)-Number(a.convert)||a.name.localeCompare(b.name))){
+      const div=document.createElement("div"), status=document.createElement("span");
+      div.className=r.convert?"":"skip";
+      status.textContent=r.slot+(r.convert?" · Convert":" · Skip");
+      div.append(document.createTextNode(r.name),status);list.append(div);
+    }
+  }
   el("fileTitle").textContent=item?.name||"Drop an armour mod here";
-  el("fileDetail").textContent=item?item.file:"ZIP, PAK, UTOC, UCAS or a mod folder";
+  el("fileDetail").textContent=batch?batch.modules+" modules scanned · Iron Armour rig detected":item?item.file:"ZIP, PAK, UTOC, UCAS or a mod folder";
   go.classList.toggle("running",busy);
-  go.textContent=busy?"Converting…":done?"Open output folder":"Convert";
+  go.textContent=busy?"Converting…":done?"Open output folder":batch?"Convert "+batch.eligible+" items":"Convert";
   go.disabled=busy||!item||body!==item?.body||!mode||radio(mode).disabled;
   if(busy)message("Building and verifying your ZIP. This can take a few minutes.");
-  else if(!item)message(el("rbbb").hidden?"Wear it with or without JBM. Enable JBM for morphs.":"Supports Fighter Torso and RBBB Steel chest.");
+  else if(!item)message(el("rbbb").hidden?"Wear it with or without JBM. Enable JBM for morphs.":"TikoMods armour collection, Fighter Torso or RBBB Steel chest.");
   else if(!body)message("Select the body the original armour was made for.");
   else if(body!==item.body)message(item.name+" was made for "+item.body+". Choose "+item.body+" to continue.","error");
+  else if(batch)message(mode==="Standalone"?"Replace only the five listed modules. Keep your other mods.":"Keep the original modules. Converted items have separate IDs.");
   else if(item.body==="RBBB")message("RBBB Steel chest only · Creates a separate self-contained item.");
   else if(!item.full)message("For Standalone, drop the complete Fighter Torso folder or ZIP.");
   else message(mode==="Standalone"?"Fighter Torso only · Includes textures and the original recipe.":"Fighter Torso only · Adds a separate item alongside the original.");
@@ -212,6 +244,7 @@ function update(data){
   busy=data.state==="busy";done=data.state==="done";
   if(data.state==="clear"){
     el("sheet").close();
+    el("collection").close();
     item=null;
     for(const input of document.querySelectorAll("input"))input.checked=["Vanilla","AddOn"].includes(input.value);
   }
@@ -228,6 +261,8 @@ function update(data){
     el("sheetError").textContent=data.text;
   }
 }
+el("inventory").onclick=()=>el("collection").showModal();
+el("dismiss").onclick=()=>el("collection").close();
 el("review").onclick=()=>el("sheet").showModal();
 el("close").onclick=()=>el("sheet").close();
 for(const action of ["pick","folder","clear","license","remove-license"])el(action).onclick=()=>native(action);

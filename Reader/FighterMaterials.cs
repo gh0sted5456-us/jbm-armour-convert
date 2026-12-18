@@ -7,13 +7,13 @@ using static Program;
 static class FighterMaterials {
     // The Tiko master lacks a cooked morph permutation. Use our pre-cooked
     // BaseColor/Normal parent. The original MI and texture bytes stay unchanged.
-    public static void WriteParent(string input,string tree){
+    public static void WriteParent(string input,string tree,string local=Fighter.Local,string name="M_JACMorph01",string tint="Tint"){
         const string core="/Script/CoreUObject",engine="/Script/Engine";
         const string normal="/Engine/EngineMaterials/DefaultNormal",white="/Engine/EngineResources/WhiteSquareTexture";
         var file=Path.Combine(input,"Steel56/RSDragonwilds/Content/JBM/Items/RBBB/v1/Materials/M_JBM_RBBB.uexp");
         Require(Hash(file)=="C5A3701D4B57079B72BC442A2BF267A8BFEBE322A6E7E7A7E6C5A99087FF7A92","Missing pinned morph material");
-        var parent=new CookedPackage("/Game/"+Fighter.Local+"Materials/M_JACMorph01",
-            [normal,white,"BaseColor","DefaultNormal","Metallic","Normal","Roughness","Tint","WhiteSquareTexture"]);
+        var parent=new CookedPackage("/Game/"+local+"Materials/"+name,
+            [normal,white,"BaseColor","DefaultNormal","Metallic","Normal","Roughness",tint,"WhiteSquareTexture"]);
         parent.Import(core,"Class",-5,"Material");
         parent.Import(engine,"Material",-5,"Default__Material");
         parent.Import(core,"Package",0,normal);
@@ -21,7 +21,7 @@ static class FighterMaterials {
         parent.Import(core,"Package",0,engine);
         parent.Import(engine,"Texture2D",-3,"DefaultNormal");
         parent.Import(engine,"Texture2D",-4,"WhiteSquareTexture");
-        parent.Export(-1,-2,0,"M_JACMorph01",File.ReadAllBytes(file)[..^4],[-7,-6],[],material:true);
+        parent.Export(-1,-2,0,name,File.ReadAllBytes(file)[..^4],[-7,-6],[],material:true);
         parent.Save(tree);
     }
 

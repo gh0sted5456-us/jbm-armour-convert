@@ -11,6 +11,7 @@ const STEEL: &str = "RSHCRBBB3_P";
 const HIDE: u32 = 0x08000000;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Piece {
+    Batch,
     Fighter,
     Steel,
 }
@@ -21,15 +22,17 @@ pub struct Input {
     pub full: bool,
     license: Option<PathBuf>,
     review: Value,
+    batch: Value,
 }
 
 impl Input {
     pub fn selection(&self) -> Value {
         let (name, body) = match self.piece {
+            Piece::Batch => ("TikoMods armour collection", "Vanilla"),
             Piece::Fighter => ("Fighter Torso", "Vanilla"),
             Piece::Steel => ("Steel Armour chest", "RBBB"),
         };
-        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full,"files":self.review["files"]})
+        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full,"batch":self.batch,"files":self.review["files"]})
     }
     pub fn set_license(&mut self, root: &Path, license: Option<PathBuf>) -> Result<(), String> {
         let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
@@ -57,6 +60,11 @@ impl Input {
     }
     pub fn check(&self, body: &str, mode: &str) -> Result<(), String> {
         match (self.piece, body, mode) {
+            (Piece::Batch, "Vanilla", "AddOn" | "Standalone")
+                if self.batch["supported"] == true =>
+            {
+                Ok(())
+            }
             (Piece::Fighter, "Vanilla", "AddOn") | (Piece::Steel, "RBBB", "Standalone") => Ok(()),
             (Piece::Fighter, "Vanilla", "Standalone") if self.full => Ok(()),
             (Piece::Fighter, "Vanilla", "Standalone") => {
@@ -77,7 +85,7 @@ fn hash(path: &Path) -> Result<String, String> {
     Ok(format!("{:X}", sha.finalize()))
 }
 
-fn detect(mut path: PathBuf) -> Result<Input, String> {
+fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
     let ext = path
         .extension()
         .unwrap_or_default()
@@ -87,6 +95,33 @@ fn detect(mut path: PathBuf) -> Result<Input, String> {
         return Err("This item is no longer available. Drop it again.".into());
     }
     if path.is_file() && ext == "zip" {
+        let scan = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
+            .creation_flags(HIDE)
+            .arg("--scan-zip")
+            .arg(&path)
+            .output()
+            .map_err(|_| "Cannot start the ZIP reader.")?;
+        if !scan.status.success() {
+            return Err("Cannot read the ZIP or its RuneSchema definitions.".into());
+        }
+        let batch: Value =
+            serde_json::from_slice(&scan.stdout).map_err(|_| "Invalid ZIP inventory.")?;
+        if batch["supported"] == true {
+            return Ok(Input {
+                path,
+                piece: Piece::Batch,
+                full: true,
+                license: None,
+                review: Value::Null,
+                batch,
+            });
+        }
+        if batch["modules"].as_u64().unwrap_or(0) > 1 {
+            return Err(format!(
+                "Found {} wearables in {} modules. Batch conversion supports the original TikoMods 1.0.0 ZIP. No files written.",
+                batch["wearables"], batch["modules"]
+            ));
+        }
         let file = File::open(&path).map_err(|_| "Unable to open this ZIP.")?;
         let archive = zip::ZipArchive::new(file)
             .map_err(|_| "Unable to read this ZIP. Use the original TikoMods ZIP.")?;
@@ -113,6 +148,7 @@ fn detect(mut path: PathBuf) -> Result<Input, String> {
             full: true,
             license: None,
             review: Value::Null,
+            batch: Value::Null,
         });
     }
     if path.is_dir() {
@@ -160,6 +196,7 @@ fn detect(mut path: PathBuf) -> Result<Input, String> {
         full,
         license: None,
         review: Value::Null,
+        batch: Value::Null,
     })
 }
 
@@ -182,6 +219,14 @@ pub fn convert(root: &Path, input: &Input, body: &str, mode: &str) -> Result<Pat
         .arg(root.join("Desktop/Convert.ps1"))
         .current_dir(root)
         .env("JAC_INPUT", &input.path)
+        .env(
+            "JAC_BATCH",
+            if input.piece == Piece::Batch {
+                "1"
+            } else {
+                "0"
+            },
+        )
         .env("JAC_BODY", body)
         .env("JAC_MODE", mode)
         .env(
@@ -232,6 +277,7 @@ mod tests {
             full: false,
             license: None,
             review: Value::Null,
+            batch: Value::Null,
         };
         assert!(file.check("Vanilla", "AddOn").is_ok());
         assert!(file.check("Vanilla", "Standalone").is_err());
@@ -279,7 +325,7 @@ pub fn import(root: &Path, file: &Path) -> Result<(), String> {
         .map_err(|_| "Cannot save the RBBB profile.".into())
 }
 pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
-    let mut item = detect(path)?;
+    let mut item = detect(root, path)?;
     if item.piece == Piece::Steel {
         if !enabled(root) {
             return Err(
@@ -332,6 +378,12 @@ mod checks {
             .to_path_buf();
         let path = PathBuf::from(std::env::var_os("JAC_TEST_MODULE").unwrap());
         let item = inspect(&root, path).unwrap();
+        if item.piece == Piece::Batch {
+            assert_eq!(item.batch["items"].as_array().unwrap().len(), 52);
+            assert_eq!(item.batch["eligible"], 27);
+            assert!(item.check("Vanilla", "Standalone").is_ok());
+            assert!(item.check("RBBB", "AddOn").is_err());
+        }
         let zip = convert(&root, &item, "Vanilla", "AddOn").unwrap();
         println!("{}", zip.display());
     }

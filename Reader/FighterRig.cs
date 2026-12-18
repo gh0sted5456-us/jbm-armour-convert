@@ -66,23 +66,46 @@ static class FighterRig {
 
     // UE5.6 Fighter 1.0.0 inline LOD0 only. Append children to spine_03. Existing
     // mesh bone indices, other sections and the complete neutral vertex stream stay stable.
-    public static (string[] names,byte[] data,V[] weights) Extend(string input,string[] names,byte[] src,Hit[] hits){
+    public static (string[] names,byte[] data,V[] weights) Extend(string input,string[] names,byte[] src,Hit[] hits,FStaticLODModel? lod=null){
         var path=Path.Combine(input,Profile);
         Require(Hash(path)=="56D005A55C7A064E23C631D4164BA1CAC2F1273DC5AAC3ED5B9D40B75D43A357","Missing or incompatible JBM chest reference");
         int Read(int i)=>BitConverter.ToInt32(src,i);
-        Require(src.Length==309878&&names.Length==65&&Read(321)==63&&Read(1081)==63&&Read(6125)==63&&
-            Read(6903)==63&&Read(7070)==16&&Read(7299)==61&&Read(7425)==302353&&Read(230000)==53128&&
-            names[Read(325+6*12)]=="spine_03"&&BitConverter.ToUInt16(src,7074+6*2)==6,"Unsupported binding layout");
+        int bones=233+44*Read(229),active=bones+6582,sections=active+130;
+        int size=Fighter.SizeOffset(src),palette=sections+37;
+        Require(Read(bones)==63 && Read(bones+760)==63 && Read(bones+5804)==63 &&
+            names[Read(bones+4+6*12)]=="spine_03" && Read(active)==63,"Unsupported chest skeleton");
+        var palettes=new List<int>();
+        int[] limits=new int[hits.Length];
+        for(int j=0;j<Read(sections);j++){
+            int n=Read(palette);
+            Require(n is >0 and <254,"Bad palette");
+            if(lod!=null){
+                var s=lod.Sections![j];
+                Require(n==s.BoneMap.Length && Enumerable.Range(0,n).All(i=>s.BoneMap[i]==BitConverter.ToUInt16(src,palette+4+i*2)),"Bone palette mismatch");
+                Array.Fill(limits,n,(int)s.BaseVertexIndex,(int)s.NumVertices);
+                palettes.Add(palette);
+            }else if(j==0){
+                Require(src.Length==309878 && n==16 && palette==7070 && names.Length==65,"Unknown Fighter layout");
+                Array.Fill(limits,n,0,3343);
+                palettes.Add(palette);
+            }
+            palette+=71+2*n;
+        }
+        int required=palette-33;
+        Require(required+4+2*Read(required)==size,"Invalid required bones");
+        int weight=src.AsSpan().IndexOf(BitConverter.GetBytes(hits.Length*8))+4;
+        Require(weight>size && weight+hits.Length*8<src.Length,"Missing four-influence weight buffer");
         using var r=new BinaryReader(File.OpenRead(path));
         var pose=r.ReadBytes(160);
         var field=Enumerable.Range(0,5110).Select(_=>new V(r.ReadSingle(),r.ReadSingle(),0)).ToArray();
         var weights=new V[hits.Length];
         var data=(byte[])src.Clone();
-        for(int i=0;i<3343;i++){
+        for(int i=0;i<hits.Length;i++){
+            if(limits[i]==0)continue;
             var hit=hits[i];
             var target=hit.Face.Blend(field,hit.Weights);
             if(Math.Max(target.X,target.Y)<.5f/255)continue;
-            int at=230004+i*8;
+            int at=weight+i*8;
             var list=new List<(int joint,int weight)>();
             for(int k=0;k<4;k++)if(src[at+4+k]>0)list.Add((src[at+k],src[at+4+k]));
             Require(list.Sum(x=>x.weight)==255,"Bad source weights");
@@ -97,7 +120,7 @@ static class FighterRig {
                 list[k]=(list[k].joint,part);total+=part;
             }
             list[0]=(list[0].joint,list[0].weight+remaining-total);
-            for(int side=0;side<2;side++)list.Add((16+side,soft[side]));
+            for(int side=0;side<2;side++)list.Add((limits[i]+side,soft[side]));
             list=list.Where(x=>x.weight>0).OrderByDescending(x=>x.weight).ToList();
             while(list.Count>4){
                 var removed=list[^1];list.RemoveAt(list.Count-1);
@@ -107,7 +130,7 @@ static class FighterRig {
             for(int k=0;k<list.Count;k++){
                 var (index,value)=list[k];
                 data[at+k]=(byte)index;data[at+4+k]=checked((byte)value);
-                if(index>=16)weights[i][index-16]=value/255f;
+                if(index>=limits[i])weights[i][index-limits[i]]=value/255f;
             }
         }
         Console.WriteLine($"Chest weights L {weights.Count(v=>v.X>0)} R {weights.Count(v=>v.Y>0)} peak {weights.Max(v=>v.X+v.Y):F3}");
@@ -120,16 +143,16 @@ static class FighterRig {
             w.Write(data,start+4,end-start-4);cursor=end;
         }
         void Append(){w.Write((ushort)63);w.Write((ushort)64);}
-        Increase(321,1081);
-        for(int i=0;i<2;i++){w.Write(65+i);w.Write(0);w.Write(6);}
-        Increase(1081,6125);w.Write(pose);
-        Increase(6125,6885);
-        for(int i=0;i<2;i++){w.Write(65+i);w.Write(0);w.Write(63+i);}
-        Increase(6903,7033);Append();
-        Increase(7070,7106);Append();
-        Increase(7299,7425);Append();
+        Increase(bones,bones+760);
+        for(int i=0;i<2;i++){w.Write(names.Length+i);w.Write(0);w.Write(6);}
+        Increase(bones+760,bones+5804);w.Write(pose);
+        Increase(bones+5804,bones+6564);
+        for(int i=0;i<2;i++){w.Write(names.Length+i);w.Write(0);w.Write(63+i);}
+        Increase(active,sections);Append();
+        foreach(int offset in palettes){Increase(offset,offset+4+2*Read(offset));Append();}
+        Increase(required,size);Append();
         w.Write(data,cursor,data.Length-cursor);
-        Require(buffer.Length==data.Length+220,"Chest binding layout");
+        Require(buffer.Length==data.Length+216+4*palettes.Count,"Chest binding layout");
         return ([..names,Left,Right],buffer.ToArray(),weights);
     }
 }

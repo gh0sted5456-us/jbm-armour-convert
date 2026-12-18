@@ -166,7 +166,12 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                             el("sheet").close();
                             report.push(ok);radio('Standalone').click();
                             ok=ok&&selected('mode')==='Standalone'&&document.body.scrollHeight<=innerHeight+1;
-                            report.push(ok,document.body.scrollHeight,innerHeight);update({state:'clear'});update({state:'sources',enabled:true});
+                            report.push(ok,document.body.scrollHeight,innerHeight);update({state:'clear'});
+                            update({state:'picked',name:'TikoMods armour collection',body:'Vanilla',full:true,batch:{eligible:2,wearables:3,modules:2,items:[{name:'Legs',slot:'Legs',module:'Metal',convert:true},{name:'Plate',slot:'Torso',module:'Metal',convert:true},{name:'Helm',slot:'Head',module:'Metal',convert:false}]}});
+                            el('inventory').click();
+                            ok=ok&&el('collection').open&&el('pieces').children.length===3&&el('go').textContent==='Convert 2 items';
+                            el('dismiss').click();
+                            update({state:'clear'});update({state:'sources',enabled:true});
                             update({state:'picked',body:'RBBB',full:true,name:'Steel Armour chest',file:'Steel.utoc'});
                             ok=ok&&!el('rbbb').hidden&&radio('RBBB').checked&&radio('AddOn').disabled&&!el('go').disabled;
                             native(ok?'ui-pass':'ui-fail '+JSON.stringify([...report,el('rbbb').hidden,radio('RBBB').checked,radio('AddOn').disabled,el('go').disabled]));

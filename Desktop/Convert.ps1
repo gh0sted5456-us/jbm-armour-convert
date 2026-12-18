@@ -23,7 +23,10 @@ function Find-OutputJob($Lines,[string]$Category){
 $notices=@{LicenseTxt=$env:JAC_LICENSE;NoticeFingerprint=$env:JAC_NOTICE_HASH}
 if($env:JAC_NOTICE_HASH -and $env:JAC_NOTICE_HASH -cnotmatch '^[A-F0-9]{64}$'){throw 'Review the mod notices before conversion.'}
 try {
-    if($body -ceq 'Vanilla'){
+    if($body -ceq 'Vanilla' -and $env:JAC_BATCH -eq '1'){
+        $lines=& ./Pack-Batch.ps1 -ZipPath $inputFile -Mode $mode @notices -WarningAction Continue
+        $job=Find-OutputJob $lines Batch
+    }elseif($body -ceq 'Vanilla'){
         $lines=& ./Pack-Fighter.ps1 -TrioMember $inputFile -Mode $mode @notices -WarningAction Continue
         $job=Find-OutputJob $lines Fighter
     }elseif($body -ceq 'RBBB' -and $mode -ceq 'Standalone'){

@@ -80,12 +80,15 @@ internal static class Program
                 RigAudit.Identify(args[0]);
                 return 0;
             }
+            if(args.Length==2 && args[0]=="--scan-zip"){
+                TikoBatch.Scan(args[1]); return 0;
+            }
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
             bool standalone=args.Contains("--standalone");
             bool materials=args.Length>=2 && args[1]=="--check-fighter-materials";
-            if(!audit&&!fighter&&!materials&&!args.Contains("--capture-fighter-weights"))Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            if(!args.Contains("--batch")&&!audit&&!fighter&&!materials&&!args.Contains("--capture-fighter-weights"))Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
@@ -127,6 +130,15 @@ internal static class Program
             var body=stock.LoadPackageObject<USkeletalMesh>("RSDragonwilds/Content/Art/Skeleton/Player/Body/F_MED_Body_A_01/SK_F_MED_Body_A_01");
             Require(body.ReferenceSkeleton.FinalRefBoneInfo.Length==69 && body.LODModels![0].NumVertices==25636
                 && body.Skeleton!=null && body.SkeletalMaterials.Length>0,"Stock skeletal mesh schema probe failed.");
+            if(args.Length>=3 && args[1]=="--batch"){
+                Require(Guid.TryParseExact(args[2],"N",out _),"Invalid batch job");
+                var batchRoot=Path.Combine(root,".work","Batch",args[2]);
+                var stem=stems.Single();
+                using var source=Open(toc,map,stem);
+                using var result=args.Length>=4?Open(toc,map,stem,args.Contains("--with-jbm"),Discover(args[3]).Single(),true):null;
+                TikoBatch.Run(source,result,body,input,batchRoot,stem,(gdk?"GamePass":"Steam")+(args.Contains("--with-jbm")?"-JBM":""));
+                return 0;
+            }
             if(fighter){
                 Require(Guid.TryParseExact(args[2],"N",out _),"Expected Fighter job ID");
                 var job=Path.Combine(root,".work","Fighter",args[2]);

@@ -18,7 +18,7 @@ static class Fighter {
             "Unsupported Fighter Torso trio. Expected the pinned original 1.0.0.");
     }
 
-    static (string[] names,byte[] body) Read(byte[] zen,int used) {
+    internal static (string[] names,byte[] body) Read(byte[] zen,int used) {
         int At(int i)=>BitConverter.ToInt32(zen,i);
         int map=At(32),header=At(4),n=At(60);
         Require(At(36)==map+72&&At(map)==0&&At(map+8)==zen.Length-header-4&&n==used+2,
@@ -34,15 +34,18 @@ static class Fighter {
         return (names,zen[header..^4]);
     }
 
-    static void Wearable(string tree,string path,string meshPath,string[] names,byte[] data,bool standalone) {
+    internal static void Wearable(string tree,string path,string meshPath,string[] names,byte[] data,bool standalone,bool batch=false,string predicate="BP_Predicate_BodySlotOccupied") {
+        if(!batch){
         Require(data.Length==97&&names[1].EndsWith("/"+names[4]),"Unexpected wearable data");
         Require(names[2].StartsWith("/Game/"+Original),"Expected Tiko body mask");
         names[2]=names[2].Replace("/Game/"+Original,"/Game/"+Assets(standalone));
         names[1]=meshPath;
         names[4]=Path.GetFileName(meshPath);
+        }
         var pkg=new CookedPackage(path,names);
-        const string predicate="BP_Predicate_BodySlotOccupied",script="/Script/Dominion",type="WearableEquipmentMeshData";
-        const string bp="/Game/Gameplay/Character/Player/Predicates/"+predicate;
+        Require(predicate.StartsWith("BP_Predicate_")&&predicate.EndsWith("SlotOccupied"),"Unexpected predicate "+predicate);
+        const string script="/Script/Dominion",type="WearableEquipmentMeshData";
+        string bp="/Game/Gameplay/Character/Player/Predicates/"+predicate;
         pkg.Import(Engine,"BlueprintGeneratedClass",-4,predicate+"_C");
         pkg.Import(bp,predicate+"_C",-4,"Default__"+predicate+"_C");
         pkg.Import(Core,"Class",-5,type);
@@ -54,28 +57,32 @@ static class Fighter {
     }
 
     const int Insert=147;
-    static void Mesh(string tree,string path,char sex,string[] names,byte[] data,
-        V[] p,Triangle[] faces,int[] sections,Dictionary<string,V[]> deltas,bool standalone) {
-        string materials="/Game/"+Local+"Armour/FighterTorso/Materials/";
-        int extra=sex=='F'?220:0;
-        int SizeField=7425+extra,Compressed=309764+extra;
-        Require(data.Length==309878+extra && BitConverter.ToInt32(data,SizeField)==302353 &&
-            BitConverter.ToInt32(data,Compressed)==0 && BitConverter.ToSingle(data,132)==20 &&
-            Convert.ToHexString(data,0,8)=="0002060205020C03","Unknown Fighter mesh layout");
+    internal static void Mesh(string tree,string path,char sex,string[] names,byte[] data,
+        V[] p,Triangle[] faces,int[] sections,Dictionary<string,V[]> deltas,bool standalone,
+        string[]? slots=null,string? skeletonPath=null) {
+        const string materials="/Game/"+Local+"Armour/FighterTorso/Materials/";
+        slots??=[materials+"MI_FighterTorso_Torso",materials+"MI_FighterTorso_BGloves"];
+        skeletonPath??=$"/Game/Art/Skeleton/Armour/{sex}_MED/IronArmour_01/SKEL_{sex}_MED_BODY_IronArmour_01";
+        int Read(int i)=>BitConverter.ToInt32(data,i);
+        int SizeField=SizeOffset(data),Compressed=data.Length-114;
+        Require(Read(Compressed)==0 && BitConverter.ToSingle(data,132)==20 && Read(229)==slots.Length &&
+            Convert.ToHexString(data,0,8)=="0002060205020C03","Unknown Tiko inline LOD layout");
         var pkg=new CookedPackage(path,names);
-        string skeleton=$"SKEL_{sex}_MED_BODY_IronArmour_01";
-        const string glove="MI_FighterTorso_BGloves",chest="MI_FighterTorso_Torso";
-        pkg.Import(Core,"Class",-7,"SkeletalMesh");
-        pkg.Import(Engine,"MaterialInstanceConstant",-4,glove);
-        pkg.Import(Engine,"MaterialInstanceConstant",-5,chest);
-        pkg.Import(Core,"Package",0,materials+glove);
-        pkg.Import(Core,"Package",0,materials+chest);
-        pkg.Import(Core,"Package",0,$"/Game/Art/Skeleton/Armour/{sex}_MED/IronArmour_01/"+skeleton);
+        var unique=slots.Distinct().Order(StringComparer.Ordinal).ToArray();
+        int engine=-(unique.Length*2+3),template=engine-1,skeleton=engine-2;
+        Require(Read(8)==skeleton,"Unexpected skeletal import count");
+        pkg.Import(Core,"Class",engine,"SkeletalMesh");
+        for(int i=0;i<unique.Length;i++)
+            pkg.Import(Engine,"MaterialInstanceConstant",-(2+unique.Length+i),Path.GetFileName(unique[i]));
+        foreach(string material in unique)pkg.Import(Core,"Package",0,material);
+        pkg.Import(Core,"Package",0,skeletonPath);
         pkg.Import(Core,"Package",0,Engine);
-        pkg.Import(Engine,"SkeletalMesh",-7,"Default__SkeletalMesh");
-        pkg.Import(Engine,"Skeleton",-6,skeleton);
-        pkg.Import(Core,"Class",-7,"MorphTarget");
-        pkg.Import(Engine,"MorphTarget",-7,"Default__MorphTarget");
+        pkg.Import(Engine,"SkeletalMesh",engine,"Default__SkeletalMesh");
+        pkg.Import(Engine,"Skeleton",engine+1,Path.GetFileName(skeletonPath));
+        pkg.Import(Core,"Class",engine,"MorphTarget");
+        pkg.Import(Engine,"MorphTarget",engine,"Default__MorphTarget");
+        var dependencies=slots.Select(s=>-2-Array.IndexOf(unique,s)).ToArray();
+        for(int i=0;i<slots.Length;i++)Require(Read(233+44*i)==dependencies[i],"Material index mismatch "+slots[i]);
 
         V[] Normals(V[] q){
             var result=new V[q.Length];
@@ -99,7 +106,7 @@ static class Fighter {
             mw.Write(1);mw.Write(count);mw.Write(count);mw.Write(affected.Length);
             foreach(int s in affected)mw.Write(s);
             mw.Write(0);mw.Write(0);
-            pkg.Export(-10,-11,mesh,name,meta.ToArray(),[],[mesh]);
+            pkg.Export(engine-3,engine-4,mesh,name,meta.ToArray(),[],[mesh]);
             bulk+=(int)meta.Length;
         }
         using var bytes=new MemoryStream();
@@ -119,14 +126,17 @@ static class Fighter {
         int added=(int)bytes.Position-start;
         w.Write(data,Compressed+4,data.Length-Compressed-4);
         bytes.Position=SizeField+6+refs.Length*4;
-        w.Write(302353+added);
-        pkg.Export(-1,-8,0,Path.GetFileName(path),bytes.ToArray(),[-9,..refs,-3,-2],[],true);
+        w.Write(Read(SizeField)+added);
+        pkg.Export(-1,template,0,Path.GetFileName(path),bytes.ToArray(),[skeleton,..refs,..dependencies.Distinct()],[],true);
         pkg.Save(tree,bulk+(int)bytes.Length-86);
     }
 
     // The two body exports share UV islands, but differ in indexing and split seams.
     // Resolve mirrored UVs by position. JBM sets this fixed target only while active.
-    static V[] Standard(V[] p,FStaticLODModel stock,string input,Reference reference){
+    internal static int SizeOffset(byte[] data) =>
+        Enumerable.Range(1500,7500).Single(i=>BitConverter.ToInt32(data,i)==data.Length-100-i);
+
+    internal static V[] Standard(V[] p,FStaticLODModel stock,string input,Reference reference,int count=3343){
         var (body,coords,_)=Gloves.ReadUv(input,reference);
         var xyz=Proof.Points(stock);
         var vb=stock.VertexBufferGPUSkin;
@@ -145,7 +155,7 @@ static class Fighter {
         Require(mapped==xyz.Length&&offsets.Max(v=>v.Length())<5.32f,"Female UV correspondence changed");
         var surface=new Surface(xyz,Proof.Faces(stock));
         var change=new V[p.Length];
-        for(int i=0;i<3343;i++){
+        for(int i=0;i<count;i++){
             var h=surface.Near(p[i]);
             change[i]=h.Face.Blend(offsets,h.Weights);
         }

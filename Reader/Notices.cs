@@ -140,7 +140,7 @@ static class Notices {
             var mod = Path.GetFullPath(args[3]);
             var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             var rel = Path.GetRelativePath(Path.Combine(project,".work"),mod).Replace('\\','/');
-            Require(Regex.IsMatch(rel,@"^(?:Fighter/[a-f0-9]{32}/stage/JACFighter(?:Standalone)?|Steel/[a-f0-9]{32}/stage/JACSteel)$")
+            Require(Regex.IsMatch(rel,@"^(?:Fighter/[a-f0-9]{32}/stage/JACFighter(?:Standalone)?|Steel/[a-f0-9]{32}/stage/JACSteel|Batch/[a-f0-9]{32}/stage/RuneSchema/mods/(?:JAC|TikoOSRS_)(?:Bandos|DragonArmour|MetalArmour|Ahrims))$")
                 && Directory.Exists(mod) && args[4] is "Standalone" or "AddOn", "Invalid notice destination.");
             void Save(string path, byte[] bytes) {
                 var target = Path.Combine(mod,path);
@@ -148,10 +148,14 @@ static class Notices {
                 using (var output = new FileStream(target,FileMode.CreateNew,FileAccess.Write)) output.Write(bytes);
                 Require(Hash(target)==Convert.ToHexString(SHA256.HashData(bytes)), "Notice copy verification failed.");
             }
-            var steel = Path.GetFileName(mod)=="JACSteel";
+            string sourceName=Path.GetFileName(mod) switch {
+                "JACSteel"=>"RBBB 3 Steel chest",
+                "JACFighter" or "JACFighterStandalone"=>"Fighter Torso by Tiko Developments",
+                var module=>Regex.Replace(module,"^(?:TikoOSRS_|JAC)","")+" by Tiko Developments"
+            };
             var lines = new List<string> {
                 "JBM Armour Converter  |  Jonesing4Space (J4S)", "",
-                steel ? "Source armour — RBBB 3 Steel chest" : "Source armour — Fighter Torso by Tiko Developments",
+                "Source armour — "+sourceName,
                 "Conversion — " + (args[4]=="Standalone"?"Standalone":"Add-on") + " with optional JBM morph support.",
                 "The converter prepared the armour mesh for JBM morphs while retaining a vanilla fit.", "",
                 "The original mod author retains ownership of their work and sets its license terms.",
