@@ -68,8 +68,8 @@ impl Input {
                 Ok(())
             }
             (Piece::Fighter, "Vanilla", "AddOn") | (Piece::Steel, "RBBB", "Standalone") => Ok(()),
-            (Piece::Fighter, "Vanilla", "Standalone") if self.full => Ok(()),
-            (Piece::Fighter, "Vanilla", "Standalone") => {
+            (Piece::Fighter, "Vanilla", "Standalone" | "MeshOnly") if self.full => Ok(()),
+            (Piece::Fighter, "Vanilla", "Standalone" | "MeshOnly") => {
                 Err("Drop the full Fighter Torso folder or ZIP to include the recipe.".into())
             }
             (Piece::Steel, "RBBB", "AddOn") => {
@@ -355,6 +355,7 @@ mod tests {
         assert!(file.check("Vanilla", "Standalone").is_err());
         file.full = true;
         assert!(file.check("Vanilla", "Standalone").is_ok());
+        assert!(file.check("Vanilla", "MeshOnly").is_ok());
         assert!(file.check("RBBB", "Standalone").is_err());
         file.piece = Piece::Steel;
         assert!(file.check("RBBB", "AddOn").is_err());
@@ -486,12 +487,26 @@ mod checks {
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
         let mut last = 0;
-        let (zip, pairs) = convert(&root, &item, "Vanilla", "AddOn", &ids, "", |pct, label| {
-            assert!(pct >= last && !label.is_empty());
-            last = pct;
-        })
+        let (zip, pairs) = convert(
+            &root,
+            &item,
+            "Vanilla",
+            "MeshOnly",
+            &ids,
+            "",
+            |pct, label| {
+                assert!(pct >= last && !label.is_empty());
+                last = pct;
+            },
+        )
         .unwrap();
         assert_eq!(last, 96);
+        for pair in pairs.as_array().unwrap() {
+            for key in ["mesh", "skeleton", "materials"] {
+                assert_eq!(pair["original"][key], pair["converted"][key]);
+            }
+            assert!(!pair["converted"]["morphs"].as_array().unwrap().is_empty());
+        }
         assert_eq!(
             pairs.as_array().unwrap().len(),
             if item.piece == Piece::Batch { 22 } else { 2 }

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly')][string]$Mode='AddOn',
+param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly')][string]$Mode='MeshOnly',[switch]$FighterOnly,
     [string[]]$SelectedIds,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -26,19 +26,35 @@ function Send-BatchProgress([int]$Percent,[string]$Stage){
     if($env:JAC_PROGRESS -eq '1'){[Console]::WriteLine("JAC_PROGRESS=$Percent|$Stage")}
 }
 Send-BatchProgress 6 'Reading equipment slots and mesh links'
-$scan=& $exe --scan-zip $ZipPath|ConvertFrom-Json
-if($scan.warning){throw $scan.warning}
-if($LASTEXITCODE -or !$scan.supported){throw 'Unsupported batch. Use the complete, unmodified TikoMods 1.0.0 ZIP.'}
+$fighterFolder=$null
 $sourceHash=(Get-FileHash -LiteralPath $ZipPath).Hash
-if($sourceHash -cne 'B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055'){throw 'Archive changed'}
-$available=@($scan.items |Where-Object convert)
+if($FighterOnly){
+    if(!$meshOnly){throw 'The Fighter patcher requires same-path mesh replacement.'}
+    . "$PSScriptRoot/Fighter-Source.ps1"
+    if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){
+        $fighterFolder="$job/source/TikoOSRS_FighterTorso"
+        Confirm-FighterSource $fighterFolder $ZipPath
+    }else{
+        $fighterFolder=Split-Path (Split-Path (Split-Path $ZipPath))
+        Confirm-FighterSource $fighterFolder
+    }
+    $scan=& $exe --scan-zip $fighterFolder|ConvertFrom-Json
+    if($LASTEXITCODE -or $scan.warning -or $scan.items.Count -ne 1 -or $scan.items[0].module -cne 'TikoOSRS_FighterTorso' -or $scan.items[0].slot -cne 'Torso' -or $scan.items[0].slotSource -cne 'Game item'){throw 'Unexpected Fighter equipment record.'}
+    $available=@($scan.items)
+}else{
+    $scan=& $exe --scan-zip $ZipPath|ConvertFrom-Json
+    if($scan.warning){throw $scan.warning}
+    if($LASTEXITCODE -or !$scan.supported){throw 'Unsupported batch. Use the complete, unmodified TikoMods 1.0.0 ZIP.'}
+    if($sourceHash -cne 'B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055'){throw 'Archive changed'}
+    $available=@($scan.items |Where-Object convert)
+}
 if(!$PSBoundParameters.ContainsKey('SelectedIds')){$SelectedIds=$available.id}
 $selection=@($available|Where-Object {$_.id -cin $SelectedIds})
 if(!$selection.Count -or $selection.Count -ne $SelectedIds.Count){throw 'Select valid armour items without duplicates.'}
 if($meshOnly){
     foreach($set in $available|Where-Object shared|Group-Object shared){
         $count=@($set.Group|Where-Object {$_.id -cin $SelectedIds}).Count
-        if($count -and $count -ne $set.Count){throw 'These colour variants share one mesh. Uncheck Replace meshes only to convert them separately.'}
+        if($count -and $count -ne $set.Count){throw 'These colour variants share one mesh. Select every variant of this mesh or leave them all unchanged.'}
     }
 }
 $groups=@($selection|Group-Object module)
@@ -52,6 +68,15 @@ $NoticeFingerprint=$review.fingerprint
 Write-Output $job
 # Preserve mixed modules as units. Only explicitly named members of this pinned release may be staged.
 function Copy-ZipEntry($Zip,[string]$Name,[string]$Dest){
+    if($fighterFolder){
+        $prefix='RuneSchema/mods/TikoOSRS_FighterTorso/'
+        if(!$Name.StartsWith($prefix) -or $Name.Contains('..')){throw 'Invalid Fighter member'}
+        $sourceFile=Join-Path $fighterFolder $Name.Substring($prefix.Length)
+        [IO.Directory]::CreateDirectory((Split-Path $Dest))|Out-Null
+        [IO.File]::Copy($sourceFile,$Dest,$false)
+        if((Get-FileHash -LiteralPath $sourceFile).Hash -cne (Get-FileHash -LiteralPath $Dest).Hash){throw 'Fighter source changed'}
+        return
+    }
     $entry=$Zip.GetEntry($Name)
     if(!$entry -or $entry.Length -gt 128MB){throw "Invalid source file $Name"}
     [IO.Directory]::CreateDirectory((Split-Path $Dest))|Out-Null
@@ -78,7 +103,7 @@ function Write-ArmourMaterials([string]$Work,[string]$Legacy){
     }
 }
 
-$archive=[IO.Compression.ZipFile]::OpenRead($ZipPath)
+$archive=if(!$fighterFolder){[IO.Compression.ZipFile]::OpenRead($ZipPath)}
 try{
     $finished=0
     Send-BatchProgress 14 'Checking sources and preparing modules'
@@ -202,7 +227,8 @@ try{
         }
         $stage=$finalStage
     }
-}finally{$archive.Dispose()}
+}finally{if($archive){$archive.Dispose()}}
+if($fighterFolder){Confirm-FighterSource $fighterFolder}
 
 if((Get-FileHash -LiteralPath $ZipPath).Hash -ne $sourceHash){throw 'Original ZIP changed'}
 $converted=0
@@ -250,6 +276,9 @@ foreach($row in $selection){
     foreach($asset in $row.female,$row.male){
         $original=$scan.details.$asset
         $match=@($pairs|Where-Object {$_.original.mesh -ceq $original.mesh})
+        if($meshOnly -and ($match.Count -ne 1 -or $match[0].converted.mesh -cne $original.mesh -or $match[0].converted.skeleton -cne $original.skeleton)){
+            throw "Replacement changed a mesh or skeleton path for $asset"
+        }
         if(!$original.mesh -or $match.Count -ne 1 -or $match[0].original.skeleton -cne $original.skeleton -or !$match[0].converted.morphs.Count){
             throw "Mesh comparison failed for $asset"
         }
@@ -272,7 +301,7 @@ $guide=@(
     foreach($i in $scan.items){$status=if($i.id -cin $SelectedIds){'Converted'}else{'Unchanged'};"$status | $($i.slot) | $($i.name) | $($i.module)"}
 )
 $guide|Set-Content "$job/INSTALL-AND-REPORT.txt" -Encoding utf8NoBOM
-$zipOut="$job/JAC-TikoMods-$Mode-$version.zip"
+$zipOut=if($FighterOnly){"$job/TikoOSRS_FighterTorso-MeshOnly-$version.zip"}else{"$job/JAC-TikoMods-$Mode-$version.zip"}
 $pending="$zipOut.partial"
 $z=[IO.Compression.ZipFile]::Open($pending,'Create')
 try{
@@ -295,6 +324,6 @@ try{
     if($z.Entries.Count -ne $count -or !$z.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Unexpected archive layout'}
 }finally{$z.Dispose()}
 [IO.File]::Move($pending,$zipOut)
-[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Write-Output "Verified $converted armour definitions, $meshCount unique meshes in $($units.Count) modules."
 Write-Output $zipOut

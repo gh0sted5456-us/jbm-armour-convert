@@ -188,10 +188,10 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 <label class="option"><input type="radio" name="body" value="Vanilla" checked><b>Vanilla</b></label>
 <label class="option" id="rbbb" hidden><input type="radio" name="body" value="RBBB"><b>RBBB</b></label></div></fieldset>
 <fieldset id="mode"><legend>Output</legend><div class="options">
-<label class="option"><input type="radio" name="mode" value="AddOn" checked><span><b>Add-on</b><small>Keep the original installed.</small></span></label>
-<label class="option"><input type="radio" name="mode" value="Standalone"><span><b>Standalone</b><small>Replace the selected modules.</small></span></label>
+<label class="option"><input type="radio" name="mode" value="Standalone" checked><span><b id="patchTitle">Standalone patch</b><small id="patchHint">Keep original mesh paths.</small></span></label>
+<label class="option"><input type="radio" name="mode" value="AddOn"><span><b>Add-on</b><small>New items and mesh paths.</small></span></label>
 </div>
-<label class="inline" id="keep" hidden><input id="meshOnly" type="checkbox" checked>Replace meshes only</label>
+<div id="keep" hidden>Original materials and textures preserved</div>
 </fieldset>
 <div id="sourceField">
 <label class="line" for="source">Original mod page <small>Optional</small></label>
@@ -230,7 +230,7 @@ for(let i=0;i<64;i++){
  tree.setAttribute("href","#pine");tree.setAttribute("transform","translate("+x+" "+(505+200*Math.sin(x/1100*Math.PI)-k*60)+") scale("+k+")");
  el("forest").append(tree);
 }
-let preferMesh=true,item=null,rows=[],chosen=new Set(),busy=false,done=false,scanning=false,visible=[];
+let item=null,rows=[],chosen=new Set(),busy=false,done=false,scanning=false,visible=[];
 function message(text,cls=""){el("message").textContent=text;el("message").className=cls}
 function validUrl(){
  const value=el("source").value.trim();
@@ -241,7 +241,7 @@ function sharedPartial(){
  return rows.some(r=>groups.has(r.shared)&&!chosen.has(r.id))
 }
 function outputMode(){
- return item?.batch?.supported&&selected("mode")==="Standalone"&&el("meshOnly").checked&&!sharedPartial()?"MeshOnly":selected("mode")
+ return item?.body==="Vanilla"&&selected("mode")==="Standalone"?"MeshOnly":selected("mode")
 }
 function notices(){
  const files=item?.files||[],custom=files.some(f=>f.custom);
@@ -273,7 +273,7 @@ function showDetails(r){
  el("piece").replaceChildren(...shown.map((x,i)=>new Option(x.name,i)));
  el("piece").value=String(shown.indexOf(r));
  el("piece").disabled=shown.length<2;
- el("summary").textContent=comparing?shown.length+" selected · "+comparisons.length+" unique meshes checked":"Source inventory";
+ el("summary").textContent=comparing?shown.length+" selected · "+comparisons.length+(outputMode()==="MeshOnly"?" mesh paths preserved":" unique meshes checked"):"Source inventory";
  side="Female";renderDetails();
  if(!el("detail").open)el("detail").showModal();
 }
@@ -351,10 +351,10 @@ function draw(refresh=true){
  el("sub").textContent=batch?batch.modules+" modules · "+batch.wearables+" wearables · "+batch.eligible+" compatible":item?.file||"";
  for(const id of ["pick","folder","clear","body","mode","source","query","filter","review"])el(id).disabled=busy;
  radio("AddOn").disabled=item?.body==="RBBB";radio("Standalone").disabled=!!item&&!item.full;
- el("keep").hidden=!batch?.supported||selected("mode")!=="Standalone";
- const partial=sharedPartial();
- el("meshOnly").disabled=partial;
- el("meshOnly").checked=!partial&&preferMesh;
+ el("patchTitle").textContent=item?.body==="RBBB"?"Separate Steel proof":"Standalone patch";
+ el("patchHint").textContent=item?.body==="RBBB"?"Creates new mesh paths.":"Keep original mesh paths.";
+ el("keep").hidden=outputMode()!=="MeshOnly"||inspectOnly;
+ const partial=outputMode()==="MeshOnly"&&sharedPartial();
  if(refresh)drawList();
  const filtered=el("filter").value||el("query").value.trim();
  const avail=visible.filter(r=>r.convert),count=avail.filter(r=>chosen.has(r.id)).length;
@@ -365,21 +365,20 @@ function draw(refresh=true){
  el("urlError").hidden=validUrl();
  el("state").textContent=scanning?"Scanning":busy?"Working":done?"Verified":inspectOnly?"View only":item?"Scanned":"Ready";
  const go=el("go");
- go.disabled=busy||!item||inspectOnly||chosen.size===0||!validUrl()||selected("body")!==item.body;
+ go.disabled=busy||partial||!item||(!item.full&&outputMode()==="MeshOnly")||inspectOnly||chosen.size===0||!validUrl()||selected("body")!==item.body;
  go.classList.toggle("running",busy);
  el("verb").textContent=scanning?"Scanning…":busy?"Converting…":done?"Open output folder":!item?"Convert":"Convert "+chosen.size+(chosen.size===1?" item":" items");
  if(scanning)message("Reading item definitions and checking the source.");
  else if(busy)message("Building and verifying the selected pieces. This can take a few minutes.");
- else if(done)message("ZIP verified. See the output folder for installation details.","ok");
+ else if(done)message(outputMode()==="MeshOnly"?"Original paths verified. Remove the old modules before installing the ZIP.":"ZIP verified. See the output folder for installation details.","ok");
  else if(!item)message("Drop an armour mod to see which pieces can use JBM morphs.");
  else if(inspectOnly)message(batch.warning||"Inventory only. This source has no verified conversion profile."+(batch.malformed?" Some definitions could not be read.":""),"error");
  else if(!chosen.size)message("Select at least one compatible piece.");
  else if(selected("body")!==item.body)message("This armour requires the "+item.body+" source profile.","error");
  else if(item.body==="RBBB")message("Steel chest only. Creates a separate self-contained item.");
- else if(!item.full)message("Standalone needs the complete Fighter Torso folder.");
- else if(!el("keep").hidden&&partial)message("Some colours share a mesh. Selected variants will use separate JBM meshes to preserve the others.");
- else if(outputMode()==="MeshOnly")message("Original shaders may turn grey with morphs. Uncheck for the JBM shader.");
- else if(selected("mode")==="Standalone")message("Keep unselected pieces unchanged in the replacement modules.");
+ else if(!item.full&&outputMode()==="MeshOnly")message("Drop the full Fighter Torso folder to preserve its original module paths.");
+ else if(partial)message("Shared mesh. Select all colours for that slot or clear them all.","error");
+ else if(outputMode()==="MeshOnly")message("Patches a copy at the original paths. Test the original shaders with morphs on.");
  else message("Adds separate items for your selection. Keep the original installed.");
  notices();
 }
@@ -396,7 +395,7 @@ function update(data){
  el("sheetError").hidden=true;
  if(data.state==="clear"){
   el("detail").close();el("sheet").close();if(item)el("source").value="";item=null;rows=[];chosen.clear();
-  preferMesh=true;radio("Vanilla").checked=radio("AddOn").checked=el("meshOnly").checked=true;
+  radio("Vanilla").checked=radio("Standalone").checked=true;
   el("query").value=el("filter").value="";
  }
  if(data.state==="picked"){
@@ -406,7 +405,7 @@ function update(data){
    rows.sort((a,b)=>Number(b.convert)-Number(a.convert)||a.name.localeCompare(b.name));
    chosen=new Set(rows.filter(r=>r.convert).map(r=>r.id));
    radio(item.body).checked=true;
-   radio(item.body==="RBBB"?"Standalone":"AddOn").checked=true;
+   radio("Standalone").checked=true;
    el("list").scrollTop=0;
   }
  }
@@ -417,7 +416,7 @@ function update(data){
 el("all").onchange=()=>{for(const r of visible.filter(r=>r.convert))el("all").checked?chosen.add(r.id):chosen.delete(r.id);changed(true)};
 el("none").onclick=()=>{chosen.clear();changed(true)};
 for(const id of ["query","filter"])el(id).oninput=()=>{el("list").scrollTop=0;draw()};
-el("meshOnly").oninput=()=>{preferMesh=el("meshOnly").checked};
+
 for(const id of ["source","body","mode"])el(id).oninput=()=>changed();
 for(const id of ["pick","folder","clear","license","remove-license"])el(id).onclick=()=>native(id);
 el("review").onclick=()=>el("sheet").showModal();el("close").onclick=()=>el("sheet").close();
@@ -437,13 +436,12 @@ function smokeTest(){
   update({state:"done",pairs:[{sex:"Female",original:mesh,converted:{...mesh,morphs:["JBM"]}}]});
   if(!el("detail").open||!el("specs").textContent.includes("JBM"))throw Error("comparison");
   el("detailClose").click();changed(true);
-  radio("Standalone").click();
-  if(outputMode()!=="MeshOnly")throw Error("mesh only");
+  if(outputMode()!=="MeshOnly")throw Error("default same-path patch");
   el("list").querySelector("input").click();
-  if(outputMode()!=="Standalone"||chosen.size!==1)throw Error("shared variants");
-  if(el("meshOnly").checked||!el("meshOnly").disabled)throw Error("partial mesh setting");
+  if(outputMode()!=="MeshOnly"||chosen.size!==1||!el("go").disabled)throw Error("partial mesh must block");
   el("all").click();if(outputMode()!=="MeshOnly")throw Error("shared reset");
-  el("meshOnly").click();if(outputMode()!=="Standalone")throw Error("material mode");
+  radio("AddOn").click();
+  if(outputMode()!=="AddOn")throw Error("explicit add-on");
   el("none").click();if(!el("go").disabled)throw Error("empty");
   el("query").value="Two";el("query").dispatchEvent(new Event("input"));el("all").click();
   if(chosen.size!==1||!chosen.has("Two"))throw Error("filtered selection");

@@ -6,7 +6,7 @@ $inputFile=$env:JAC_INPUT
 $body=$env:JAC_BODY
 $mode=$env:JAC_MODE
 if((Get-Item -LiteralPath $root).PSDrive.Name -ne 'F'){throw 'Open the converter from F:.'}
-if($mode -ceq 'MeshOnly' -and $env:JAC_BATCH -cne '1'){throw 'Mesh replacement requires a verified ZIP.'}
+if($body -ceq 'Vanilla' -and $mode -ceq 'Standalone'){$mode='MeshOnly'}
 if($mode -cnotin 'AddOn','Standalone','MeshOnly'){throw 'Select an output mode.'}
 $exe=Join-Path $root 'Reader/bin/Release/net10.0/JbmArmour.exe'
 if(!(Test-Path -LiteralPath $exe)){throw 'Reader missing. Run Build.ps1 first.'}
@@ -30,6 +30,9 @@ try {
         $ids=ConvertFrom-Json -InputObject $env:JAC_SELECTION -NoEnumerate
         if($ids -isnot [array] -or !$ids.Count){throw 'Select at least one armour item.'}
         $lines=& ./Pack-Batch.ps1 -SelectedIds $ids -ZipPath $inputFile -Mode $mode @notices -WarningAction Continue
+        $job=Find-OutputJob $lines Batch
+    }elseif($body -ceq 'Vanilla' -and $mode -ceq 'MeshOnly'){
+        $lines=& ./Pack-Batch.ps1 -FighterOnly -ZipPath $inputFile -Mode MeshOnly @notices
         $job=Find-OutputJob $lines Batch
     }elseif($body -ceq 'Vanilla'){
         [Console]::WriteLine('JAC_PROGRESS=15|Reading Fighter Torso')
