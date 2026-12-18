@@ -314,7 +314,7 @@ body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;bac
 </main>
 <dialog id="trios" aria-labelledby="trioTitle">
 <h2 id="trioTitle">PAK companions</h2>
-<p>Each set needs a .pak, .utoc and .ucas with the same name in the same folder. Complete sets still need a compatible mesh profile for conversion.</p>
+<p>Each set needs a .pak, .utoc and .ucas with the same name in the same folder. The converter checks each mesh against the JBM armour rigs.</p>
 <pre id="trioList"></pre>
 <form method="dialog"><button>Close</button></form>
 </dialog>
@@ -428,9 +428,11 @@ function renderDetails(){
  // A verified mesh-only pair represents a rewritten chunk even when its path is identical.
  field("Mesh",before?.mesh??"—",after?.mesh,!!after&&outputMode()==="MeshOnly"&&after.mesh===before?.mesh);
  props("Skeleton","skeleton");
+ if(!r.convert&&r.reason)field("Status",r.reason);
  if(before?.reference||after?.reference){
   props("JBM reference","reference",ref=>ref?.path||(ref?.candidates?ref.candidates+" possible matches":"No match"));
   props("Match evidence","reference",ref=>ref?.evidence||"—");
+  if(before?.reference?.candidates>1&&!before.reference.path)props("Shared by","reference",ref=>ref?.matches?.join("\n")||"—");
   props("Reference morphs","reference",ref=>ref?.morphs??"—");
  }
  props("Morphs","morphs",a=>a.length);
@@ -470,6 +472,11 @@ function drawList(){
   box.onchange=()=>{box.checked?chosen.add(r.id):chosen.delete(r.id);changed(filter==="Selected")};
   row.querySelector(".itemName").textContent=r.name;
   row.querySelector(".sub").textContent=(r.module||"").replace(/^TikoOSRS_/,"").replace(/([a-z])([A-Z])/g,"$1 $2")+(r.shared?" · Shared mesh":"");
+  if(item.batch?.automatic&&r.convert){
+   const ref=(original(r,"Female")||original(r,"Male"))?.reference;
+   const family=ref?.path?.split("/").at(-2)?.replace(/_\d+$/,"").replace(/([a-z])([A-Z])/g,"$1 $2");
+   row.querySelector(".sub").textContent=(family?"JBM · "+family:"JBM · Shared rig")+(r.shared?" · Shared mesh":"");
+  }
   row.querySelector(".slot").textContent=r.convert?r.slot:r.reason==="Slot conflict"?"Conflict":r.slotSource==="Row hint"?r.slot+" ?":r.slot;
   row.title=[r.name,r.slot,r.slotSource,r.reason].filter(Boolean).join(" · ");
   if(canMove(r)){
@@ -509,7 +516,7 @@ function draw(refresh=true){
  el("title").textContent=item?.name||"";el("title").title=item?.file||"";
  el("sub").textContent=batch?batch.modules+" modules · "+batch.wearables+" wearables · "+batch.eligible+" compatible":item?.file||"";
  for(const id of ["pick","folder","clear","body","mode","source","query","filter","review"])el(id).disabled=busy;
- radio("AddOn").disabled=item?.body==="RBBB";radio("Standalone").disabled=!!item&&!item.full;
+ radio("AddOn").disabled=item?.body==="RBBB"||batch?.automatic===true;radio("Standalone").disabled=!!item&&!item.full;
  el("patchTitle").textContent=item?.body==="RBBB"?"Separate Steel proof":"Standalone patch";
  el("patchHint").textContent=item?.body==="RBBB"?"Creates new mesh paths.":"Keep original mesh paths.";
  el("keep").hidden=outputMode()!=="MeshOnly"||inspectOnly;
@@ -531,12 +538,13 @@ function draw(refresh=true){
  else if(busy)message("Building and verifying the selected pieces. This can take a few minutes.");
  else if(done)message(outputMode()==="MeshOnly"?"Original paths verified. Remove the old modules before installing the ZIP.":"ZIP verified. See the output folder for installation details.","ok");
  else if(!item)message("Scan a mod to choose which pieces get JBM morphs.");
- else if(inspectOnly)message(batch.warning||(problem?problem.status+". Open the trio list for paths.":trios.length?"PAK trio found. No verified conversion profile for this source.":"No complete PAK trio found.")+(batch.malformed?" Some definitions could not be read.":""),"error");
+ else if(inspectOnly)message(batch.warning||(problem?problem.status+". Open the trio list for paths.":trios.length?"No supported JBM rig and mesh layout found. Check piece details.":"No complete PAK trio found.")+(batch.malformed?" Some definitions could not be read.":""),"error");
  else if(!chosen.size)message("Select at least one compatible piece.");
  else if(selected("body")!==item.body)message("This armour requires the "+item.body+" source profile.","error");
  else if(item.body==="RBBB")message("Steel chest only. Creates a separate self-contained item.");
  else if(!item.full&&outputMode()==="MeshOnly")message("Drop the full Fighter Torso folder to preserve its original module paths.");
  else if(partial)message("Shared mesh. Select all colours for that slot or clear them all.","error");
+ else if(batch?.automatic)message("Matched to JBM rigs. Standalone keeps the original ZIP layout. Turn off Jiggle for rigid pieces.");
  else if(outputMode()==="MeshOnly")message("Turn off Jiggle for rigid pieces. Shared colours use the same setting.");
  else message("Adds separate items for your selection. Keep the original installed.");
  notices();
@@ -619,7 +627,8 @@ function smokeTest(){
   el("review").click();if(!el("sheet").open)throw Error("license dialog");
   update({state:"clear"});
   const parts=["Torso","Legs","Head"].map(slot=>({id:slot,name:slot,slot,module:"Test",convert:true}));
-  update({state:"picked",name:"Wrapped",body:"Vanilla",full:true,batch:{supported:true,modules:1,wearables:3,eligible:3,items:parts,trios:[{path:"Wrapper/Any",status:"Complete"}]}});
+  update({state:"picked",name:"Wrapped",body:"Vanilla",full:true,batch:{supported:true,automatic:true,modules:1,wearables:3,eligible:3,items:parts,trios:[{path:"Wrapper/Any",status:"Complete"}]}});
+  if(!radio("AddOn").disabled||el("go").disabled)throw Error("automatic fit mode");
   el("trioInfo").click();
   if(!el("trios").open||!el("trioList").textContent.includes("Wrapper/Any"))throw Error("trio inventory");
   el("trios").close();

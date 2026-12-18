@@ -83,50 +83,108 @@ sealed class TrioIndex {
         return roots;
     }
 
-    // Bare cooked trios have no RuneSchema definitions. Inspect only the selected
-    // archive's own exports. An inferred slot is never permission to rewrite.
-    public void Inspect(string game,string mapping,EquipmentSlots slots,IEnumerable<string> definedModules,List<TikoBatch.Item> rows,Dictionary<string,object> details){
-        var defined=definedModules.ToHashSet(StringComparer.OrdinalIgnoreCase);
+    public readonly Dictionary<string,AutoFit.Piece[]> Plans=new(StringComparer.Ordinal);
+    public readonly Dictionary<string,string> Reasons=new(StringComparer.Ordinal);
+    public bool HasExtra(ISet<string> modules)=>groups.Values.Any(g=>g.Status=="Complete"&&!modules.Contains(Path.GetFileName(g.Key)));
+    public string? Shared(string id){
+        if(!Plans.TryGetValue(id,out var plan))return null;
+        return Plans.Values.Count(p=>p.SequenceEqual(plan))>1?plan[0].Path:null;
+    }
+    public void Inspect(string game,string mapping,EquipmentSlots slots,List<TikoBatch.Item> rows,Dictionary<string,object> details,bool automatic){
         long budget=256L*1024*1024;
         int opened=0;
+        var definitions=rows.ToArray();
+        var found=new List<(string id,AutoFit.Piece[] parts)>();
         foreach(var set in groups.Values){
             string module=Path.GetFileName(set.Key);
-            if(set.Status!="Complete"||defined.Contains(module))continue;
-            if(set.Parts.Values.Any(p=>p.Size>128*1024*1024)||set.Parts.Values.Sum(p=>p.Size)>budget||opened>=8){
-                set.Inspection="Mesh preview limit reached";
-                continue;
+            if(set.Status!="Complete")continue;
+            if(set.Parts.Values.Any(p=>p.Size>128*1024*1024)||set.Parts.Values.Sum(p=>p.Size)>budget||opened>=12){
+                set.Inspection="Mesh preview limit reached";continue;
             }
-            int before=rows.Count;
             ++opened;budget-=set.Parts.Values.Sum(p=>p.Size);
             try{
                 using var p=Open(game,mapping,register:provider=>provider.RegisterVfs(
-                    new FByteArchive("Inspection.utoc",set.Read(".utoc"),provider.Versions),new MemoryStream(set.Read(".ucas")),null));
-                var mounted=p.MountedVfs.Single(v=>Path.GetFileName(v.Name)=="Inspection.utoc");
-                foreach(string key in mounted.Files.Keys.Where(k=>k.EndsWith(".uasset",StringComparison.OrdinalIgnoreCase)).Take(4096)){
-                    if(rows.Count>=3000){set.Inspection="Wearable limit reached";return;}
+                    new FByteArchive("Inspection_P.utoc",set.Read(".utoc"),provider.Versions),new MemoryStream(set.Read(".ucas")),null));
+                var mounted=p.MountedVfs.Single(v=>Path.GetFileName(v.Name)=="Inspection_P.utoc");
+                bool Owned(string key)=>mounted.Files.TryGetValue(key,out var file)&&p.Files[key]==file;
+                var linked=new Dictionary<string,string>();
+                foreach(var link in definitions.SelectMany(r=>new[]{r.female,r.male}).Distinct()){
+                    if(!Regex.IsMatch(link,@"^/Game/[A-Za-z0-9_/]{1,220}(\.[A-Za-z0-9_]+)?$"))continue;
+                    string data=AutoFit.Key(link.Split('.')[0]);
+                    if(!Owned(data+".uasset"))continue;
+                    try{linked[link]=EquipmentSlots.SoftLink(p.LoadPackage(data).GetExports().Single(),"SoftSkeletalMesh");}
+                    catch(Exception){continue;}
+                }
+                var parts=new Dictionary<string,AutoFit.Piece>();
+                var issues=new Dictionary<string,string>();
+                var targets=linked.Values.ToHashSet();
+                foreach(string key in mounted.Files.Keys.Where(k=>k.EndsWith(".uasset")&&k.StartsWith("RSDragonwilds/Content/")).Take(4096)){
+                    if(rows.Count>=3000||parts.Count>=128){set.Inspection="Wearable limit reached";break;}
                     string name=Path.GetFileNameWithoutExtension(key);
-                    string? slot=slots.Mesh(key);
-                    bool stock=slot!=null;
-                    if(slot is "Conflict" or "Other" or "Cape"||!name.StartsWith("SK_",StringComparison.OrdinalIgnoreCase))continue;
-                    if(!stock&&!Regex.IsMatch(key,@"/(Armou?r|Equipment|Outfits?)/",RegexOptions.IgnoreCase))continue;
-                    if(Regex.IsMatch(name,@"(Nude|Naked|BodyBase|Bare|Skin|Hair|Face)",RegexOptions.IgnoreCase))continue;
+                    string path="/Game/"+key["RSDragonwilds/Content/".Length..^7];
+                    string? stock=slots.Mesh(key);
+                    if(!Owned(key)||stock is "Conflict" or "Other" or "Cape")continue;
+                    if(Regex.IsMatch(name,@"(Nude|Naked|BodyBase|Bare|Skin|Hair|Face|PlayerBody)",RegexOptions.IgnoreCase))continue;
                     try{
-                        if(p.Files[key]!=mounted.Files[key])continue;
+                        // Unknown filenames can still identify as the UE 5.6 inline layout.
+                        if(!targets.Contains(path)&&stock==null&&!name.StartsWith("SK_")){
+                            var bytes=p.Files[key].Read();
+                            if(bytes.Length<144)continue;
+                            int offset=BitConverter.ToInt32(bytes,4);
+                            if(offset<144||offset>bytes.Length-8||BitConverter.ToUInt64(bytes,offset)!=0x030c020502060200UL)continue;
+                        }
                         var mesh=p.LoadPackage(key[..^7]).GetExports().OfType<USkeletalMesh>().SingleOrDefault();
                         if(mesh?.LODModels is not {Length:>0})continue;
-                        string rig=mesh.Skeleton?.ResolvedObject?.Name.Text??"";
-                        var hint=Regex.Match(rig+"_"+name,@"_(BODY|TORSO|TOP|LEGS|PANTS|HEAD|HELMET)(?:_|$)",RegexOptions.IgnoreCase);
-                        slot??=hint.Groups[1].Value.ToUpperInvariant() switch{
-                            "BODY" or "TORSO" or "TOP"=>"Torso","LEGS" or "PANTS"=>"Legs","HEAD" or "HELMET"=>"Head",_=>"Other"};
-                        if(slot=="Other")continue;
-                        var id=set.Key+"|"+key;
-                        details[id]=MeshReport.Describe(mesh);
-                        bool male=name.StartsWith("SK_M_",StringComparison.OrdinalIgnoreCase);
-                        rows.Add(new(module,id,name,slot,stock?"Game mesh":"Cooked mesh","",male?"":id,male?id:"",false));
+                        var (sex,slot)=AutoFit.Rig(mesh);
+                        if(slot=="Other"&&!targets.Contains(path)&&stock==null)continue;
+                        var part=new AutoFit.Piece(set.Key,path,sex,stock??slot);
+                        var report=MeshReport.Describe(mesh);
+                        foreach(var (link,target) in linked)if(target==path)details[link]=report;
+                        try{
+                            Require(stock==null||stock==slot,"Slot conflict");
+                            AutoFit.Check(mesh,p.Files[key].Read());
+                        }catch(Exception ex){issues[path]=ex is InvalidDataException?ex.Message:"Unsupported mesh layout";}
+                        parts[path]=part;
+                        if(targets.Contains(path)||definitions.Any(d=>d.module==module))continue;
+                        string id="mesh-"+Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(set.Key+"|"+path)))[..24];
+                        details[id]=report;
+                        rows.Add(new(module,id,name,part.Slot,stock==null?"Armour rig":"Game mesh","",sex=='M'?"":id,sex=='M'?id:"",false));
+                        if(issues.TryGetValue(path,out var why))Reasons[id]=why;
+                        else found.Add((id,[part]));
                     }catch(Exception){continue;}
                 }
-                set.Inspection=rows.Count==before?"No readable armour meshes":$"{rows.Count-before} armour meshes";
+                foreach(var row in definitions){
+                    if(row.slotSource is "Slot conflict" or "Unknown item slot"||row.slot=="Cape")continue;
+                    bool infer=row.slotSource is "Unknown slot" or "Row hint";
+                    var selected=new List<AutoFit.Piece>();
+                    foreach(var (link,sex) in new[]{(row.female,'F'),(row.male,'M')}){
+                        if(link.Length==0)continue;
+                        if(!linked.TryGetValue(link,out var path)||!parts.TryGetValue(path,out var part))continue;
+                        if(issues.TryGetValue(path,out var why)){Reasons[row.id]=why;continue;}
+                        if((!infer&&part.Slot!=row.slot)||part.Sex!=sex){Reasons[row.id]="Slot or body mismatch";continue;}
+                        selected.Add(part);
+                    }
+                    if(selected.Count>0&&selected.Count==new[]{row.female,row.male}.Count(s=>s!="")&&selected.All(p=>p.Slot==selected[0].Slot)){
+                        if(infer){
+                            int i=rows.FindIndex(r=>r.id==row.id);
+                            rows[i]=row with {slot=selected[0].Slot,slotSource="Armour rig"};
+                        }
+                        found.Add((row.id,selected.ToArray()));
+                    }
+                }
+                set.Inspection=parts.Count==0?"No readable armour meshes":$"{parts.Count} armour meshes";
             }catch(Exception){set.Inspection="Cannot read this IoStore container";}
         }
+        if(!automatic)return;
+        var conflicts=found.SelectMany(f=>f.parts).GroupBy(p=>p.Path,StringComparer.OrdinalIgnoreCase)
+            .Where(g=>g.Select(p=>p.Stem).Distinct().Count()>1).Select(g=>g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach(var (id,parts) in found){
+            if(rows.Count(r=>r.id==id)!=1||found.Count(x=>x.id==id)!=1||parts.Any(p=>conflicts.Contains(p.Path))||
+                found.Any(other=>!parts.SequenceEqual(other.parts)&&parts.Intersect(other.parts).Any())){
+                Reasons[id]="Ambiguous or partially shared mesh";continue;
+            }
+            if(!Reasons.ContainsKey(id))Plans[id]=parts;
+        }
+        for(int i=0;i<rows.Count;i++)rows[i]=rows[i] with {convert=Plans.ContainsKey(rows[i].id)};
     }
 }

@@ -13,7 +13,7 @@ $port="$PWD/.work/portable"
 & ./Build.ps1 -Offline
 New-Item -Type Directory -Path "$port/dist" -Force|Out-Null
 $reader='Reader/bin/Release/net10.0'
-if($RefreshIndex -or !(Test-Path "$port/armour-index.json")){
+if($RefreshIndex -or !(Test-Path "$port/armour-index.json") -or !(Select-String -LiteralPath "$port/armour-index.json" -SimpleMatch '"joints":' -Quiet)){
     & "$reader/JbmArmour.exe" --index-armour "$port/armour-index.json"
     if($LASTEXITCODE){throw 'Could not index installed JBM armour references'}
 }

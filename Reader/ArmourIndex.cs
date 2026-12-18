@@ -7,7 +7,18 @@ using static Program;
 
 // Reference metadata, never a donor mesh. Only a single matching topology is conclusive.
 static class ArmourIndex {
-    record Entry(string path,string rig,string topology,int morphs);
+    record Entry(string path,string rig,string topology,int morphs,string[]? joints);
+    static string[] Joints(USkeletalMesh mesh){
+        var bones=mesh.ReferenceSkeleton.FinalRefBoneInfo;
+        return bones.Select(b=>b.Name.Text+"="+(b.ParentIndex<0?"":bones[b.ParentIndex].Name.Text)).ToArray();
+    }
+    static Entry[] Compatible(USkeletalMesh mesh){
+        var rig=Rig(mesh);
+        if(rig=="")return [];
+        var source=Joints(mesh);
+        return entries.Value.Where(x=>x.rig==rig&&x.joints!=null&&x.morphs>0&&!source.Except(x.joints).Any()).ToArray();
+    }
+    public static bool Supports(USkeletalMesh mesh)=>Compatible(mesh).Length>0;
     static string Rig(USkeletalMesh mesh)=>mesh.Skeleton?.ResolvedObject?.GetPathName().Split('.')[0]??"";
     static string Topology(USkeletalMesh mesh){
         var lod=mesh.LODModels![0];
@@ -15,18 +26,22 @@ static class ArmourIndex {
     }
     static readonly Lazy<Entry[]> entries=new(()=>{
         var file=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private/armour-index.json"));
+        if(!File.Exists(file)&&Environment.GetEnvironmentVariable("JAC_PORTABLE")!="1")
+            file=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../.work/portable/armour-index.json"));
         return File.Exists(file)?JsonSerializer.Deserialize<Entry[]>(File.ReadAllBytes(file))!:[];
     });
     public static object? Match(USkeletalMesh mesh){
         if(mesh.LODModels is not {Length:>0})return null;
         string rig=Rig(mesh);
-        var pool=entries.Value.Where(x=>x.rig==rig).ToArray();
+        var pool=Compatible(mesh);
+        if(pool.Length==0&&entries.Value.Any(x=>x.rig==rig))return new {evidence="Bone hierarchy mismatch",candidates=0};
         if(pool.Length==0)return null;
         var shape=Topology(mesh);
+        var samePath=pool.Where(x=>x.path==mesh.GetPathName().Split('.')[0]).ToArray();
         var exact=pool.Where(x=>x.topology==shape).ToArray();
         bool unique=exact.Length==1;
-        var candidate=unique?exact[0]:pool.Length==1?pool[0]:null;
-        return new {evidence=unique?"Skeleton and triangle layout":"Shared skeleton",
+        var candidate=samePath.Length==1?samePath[0]:unique?exact[0]:pool.Length==1?pool[0]:null;
+        return new {evidence=samePath.Length==1?"Original override path and rig":unique?"Skeleton and triangle layout":pool.Length==1?"Shared skeleton":"Shared rig · body fit",
             candidates=pool.Length,path=candidate?.path,morphs=candidate?.morphs,
             matches=pool.Take(5).Select(x=>x.path).ToArray()};
     }
@@ -37,7 +52,7 @@ static class ArmourIndex {
                 if(provider.Files[key]!=vfs.Files[key])continue;
                 var mesh=provider.LoadPackage(key[..^7]).GetExports().OfType<USkeletalMesh>().SingleOrDefault();
                 if(mesh?.LODModels is not {Length:>0}||mesh.MorphTargets is not {Length:>0}||Rig(mesh)=="")continue;
-                refs.Add(new(mesh.GetPathName().Split('.')[0],Rig(mesh),Topology(mesh),mesh.MorphTargets.Length));
+                refs.Add(new(mesh.GetPathName().Split('.')[0],Rig(mesh),Topology(mesh),mesh.MorphTargets.Length,Joints(mesh)));
             }
         }
         Require(refs.Any(x=>x.path.EndsWith("/SK_F_MED_BODY_IronArmour_01")),"No JBM Iron Armour reference was found.");

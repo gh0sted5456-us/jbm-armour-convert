@@ -43,10 +43,13 @@ try{
         "Test $variant, $($scan.wearables) wearables, $($scan.eligible) eligible. $($scan.trios.status -join ', ')"
         if($variant -eq 'wrapped'){
             if(!$scan.supported -or $scan.eligible -ne 2 -or $scan.roots.TikoOSRS_Bandos -cne 'Outer/Inner/TikoOSRS_Bandos/' -or $scan.trios.Count -ne 1){throw 'Wrapper detection failed'}
-        }elseif($scan.supported -or $scan.eligible){throw 'Unexpected conversion eligibility'}
-        elseif($variant -eq 'bare'){
+        }elseif($variant -eq 'bare'){
+            if(!$scan.supported -or !$scan.automatic -or $scan.eligible -ne 4){throw 'Missing automatic fit'}
             if($scan.trios[0].status -ne 'Complete' -or $scan.wearables -ne 4){throw 'Bare mesh scan failed'}
+        }elseif($variant -eq 'edited'){
+            if(!$scan.automatic -or $scan.eligible -ne 2 -or $scan.roots.TikoOSRS_Bandos){throw 'Expected rig matching only'}
         }elseif($variant -eq 'broken'){
+            if($scan.supported -or $scan.eligible){throw 'Unexpected conversion eligibility'}
             if($scan.trios.Count -ne 3 -or ($scan.trios.status -join '|') -cne 'Missing .ucas|Missing .pak, .utoc|Duplicate companion'){throw 'Companion isolation failed'}
         }
     }

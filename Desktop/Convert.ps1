@@ -26,7 +26,14 @@ if($env:JAC_NOTICE_HASH -and $env:JAC_NOTICE_HASH -cnotmatch '^[A-F0-9]{64}$'){t
 try {
     $env:JAC_PROGRESS='1'
     [Console]::WriteLine('JAC_PROGRESS=3|Checking input and selection')
-    if($body -ceq 'Vanilla' -and $env:JAC_BATCH -eq '1'){
+    if($env:JAC_AUTOFIT -eq '1'){
+        if($body -cne 'Vanilla' -or $mode -cne 'MeshOnly'){throw 'Use Standalone with automatic fitting.'}
+        $env:JAC_MODE='MeshOnly'
+        $id=[guid]::NewGuid().ToString('N')
+        $job="$root/.work/Batch/$id"
+        & $exe --auto $inputFile $id
+        if($LASTEXITCODE){throw 'Automatic fit failed. Check the selected rigs and original ZIP.'}
+    }elseif($body -ceq 'Vanilla' -and $env:JAC_BATCH -eq '1'){
         $ids=ConvertFrom-Json -InputObject $env:JAC_SELECTION -NoEnumerate
         if($ids -isnot [array] -or !$ids.Count){throw 'Select at least one armour item.'}
         $rigid=ConvertFrom-Json -InputObject $env:JAC_RIGID -NoEnumerate

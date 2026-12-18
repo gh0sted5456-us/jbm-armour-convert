@@ -9,7 +9,7 @@ using static Program;
 // UE 5.6 inline Tiko mesh packages only. Reuse the existing package, export
 // identity and texture/material/skeleton imports. No new package IDs.
 static class MeshSwap {
-    sealed class Zen(byte[] bytes) {
+    internal sealed class Zen(byte[] bytes) {
         public int At(int index)=>BitConverter.ToInt32(bytes,4*index);
         public int Count=>At(15);
         public int NamesEnd=>76+10*Count+At(16);
@@ -23,7 +23,7 @@ static class MeshSwap {
                 Enumerable.Range(0,Count).Sum(Length)==At(16),"Unsupported Zen mesh header");
         }
     }
-    static byte[] Replace(byte[] original,byte[] converted,string name,string path){
+    internal static byte[] Replace(byte[] original,byte[] converted,string name,string path){
         var a=new Zen(original);var b=new Zen(converted);
         a.Validate();b.Validate();
         Require(a.At(9)-a.At(8)==72 && b.At(9)-b.At(8)>72 && (b.At(9)-b.At(8))%72==0 &&

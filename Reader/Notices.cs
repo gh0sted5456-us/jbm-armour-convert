@@ -54,6 +54,10 @@ static class Notices {
         }
         public void Archive(string path) {
             using var zip = ZipFile.OpenRead(path);
+            Require(zip.Entries.Count<=20000,"Too many archive members.");
+            var roots=zip.Entries.Select(e=>e.FullName.Replace('\\','/'))
+                .Where(s=>s.EndsWith("/mod.json",StringComparison.OrdinalIgnoreCase))
+                .Select(s=>s[..^8]).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var e in zip.Entries) {
                 Visit();
                 if (e.Name.Length == 0) continue;
@@ -63,7 +67,7 @@ static class Notices {
                 if(start>=0){
                     var shared=name[(start+mods.Length)..];
                     var top=shared.Split('/')[0];
-                    if(shared.Contains('/')&&!TrioIndex.KnownModule(top)&&!Label.IsMatch(top)&&!top.Equals("docs",StringComparison.OrdinalIgnoreCase))continue;
+                    if(shared.Contains('/')&&!TrioIndex.KnownModule(top)&&!roots.Contains(name[..(start+mods.Length)]+top+"/")&&!Label.IsMatch(top)&&!top.Equals("docs",StringComparison.OrdinalIgnoreCase))continue;
                 }
                 Add(name, e.Length, e.Open);
             }
@@ -146,7 +150,7 @@ static class Notices {
             var mod = Path.GetFullPath(args[3]);
             var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             var rel = Path.GetRelativePath(Path.Combine(project,".work"),mod).Replace('\\','/');
-            Require(Regex.IsMatch(rel,@"^(?:Fighter/[a-f0-9]{32}/stage/JACFighter(?:Standalone)?|Steel/[a-f0-9]{32}/stage/JACSteel|Batch/[a-f0-9]{32}/stage/RuneSchema/mods/(?:JAC|TikoOSRS_)(?:Bandos|DragonArmour|MetalArmour|Ahrims|FighterTorso|HelmOfNeitiznot|SlayerHelmet))$")
+            Require(Regex.IsMatch(rel,@"^(?:Fighter/[a-f0-9]{32}/stage/JACFighter(?:Standalone)?|Steel/[a-f0-9]{32}/stage/JACSteel|Batch/[a-f0-9]{32}/stage/AutoFit|Batch/[a-f0-9]{32}/stage/RuneSchema/mods/(?:JAC|TikoOSRS_)(?:Bandos|DragonArmour|MetalArmour|Ahrims|FighterTorso|HelmOfNeitiznot|SlayerHelmet))$")
                 && Directory.Exists(mod) && args[4] is "Standalone" or "AddOn", "Invalid notice destination.");
             void Save(string path, byte[] bytes) {
                 var target = Path.Combine(mod,path);
@@ -155,6 +159,7 @@ static class Notices {
                 Require(Hash(target)==Convert.ToHexString(SHA256.HashData(bytes)), "Notice copy verification failed.");
             }
             string sourceName=Path.GetFileName(mod) switch {
+                "AutoFit"=>Path.GetFileName(args[1]),
                 "JACSteel"=>"RBBB 3 Steel chest",
                 "JACFighter" or "JACFighterStandalone"=>"Fighter Torso by Tiko Developments",
                 var module=>Regex.Replace(module,"^(?:TikoOSRS_|JAC)","")+" by Tiko Developments"

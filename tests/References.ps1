@@ -29,17 +29,17 @@ foreach($flag in 'Steam','GamePass'){
     $flags=@()
     if($flag -eq 'GamePass'){$flags+='--gamepass'}
     $scan=& $reader --scan-zip $fixture @flags|ConvertFrom-Json
-    if($LASTEXITCODE -or $scan.wearables -ne 2 -or $scan.eligible -ne 0 -or $scan.supported -or $scan.items.Where({$_.convert})){throw 'Unreviewed input passed a write gate'}
+    if($LASTEXITCODE -or $scan.wearables -ne 2 -or $scan.eligible -ne 2 -or !$scan.automatic -or !$scan.supported){throw 'Expected automatic matching'}
     $meshes=@($scan.details.PSObject.Properties.Value)
     if($meshes.Count -ne 4){throw "Expected four inspected meshes. $($scan.warning)"}
     foreach($mesh in $meshes){
         $ref=$mesh.reference
-        if($ref.evidence -ne 'Shared skeleton' -or $mesh.mesh -notlike '/Game/Mods/*Bandos*'){throw "Unexpected source or reference for $($mesh.mesh) $($mesh.error)"}
+        if($ref.evidence -notin 'Shared skeleton','Shared rig · body fit' -or $mesh.mesh -notlike '/Game/Mods/*Bandos*'){throw "Unexpected source or reference for $($mesh.mesh) $($mesh.error)"}
         if($mesh.mesh -like '*_BODY_*'){
             if($ref.path -notlike '*/IronArmour_01/SK_*_BODY_IronArmour_01' -or $ref.morphs -le 0){throw 'Expected an Iron Armour torso candidate'}
         }elseif($ref.path -or $ref.candidates -lt 2 -or !($ref.matches -like '*/IronArmour_01/SK_*_LEGS_IronArmour_01')){
             throw 'Ambiguous leg skeleton must not select a donor'
         }
     }
-    "PASS $flag, $($references.Count) JBM references, four source meshes, no automatic conversion."
+    "PASS $flag, $($references.Count) JBM references, four source meshes, automatic rig fitting."
 }

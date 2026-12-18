@@ -30,6 +30,7 @@ impl Input {
     pub fn selection(&self) -> Value {
         let (name, body) = match self.piece {
             Piece::Batch if self.batch["supported"] != true => ("Wearable inventory", "Vanilla"),
+            Piece::Batch if self.batch["automatic"] == true => ("JBM automatic fit", "Vanilla"),
             Piece::Batch => ("TikoMods armour collection", "Vanilla"),
             Piece::Fighter => ("Fighter Torso", "Vanilla"),
             Piece::Steel => ("Steel Armour chest", "RBBB"),
@@ -61,6 +62,9 @@ impl Input {
         Ok(())
     }
     pub fn check(&self, body: &str, mode: &str) -> Result<(), String> {
+        if self.batch["automatic"] == true && mode == "AddOn" {
+            return Err("Automatic fitting supports standalone replacement only.".into());
+        }
         match (self.piece, body, mode) {
             (Piece::Batch, "Vanilla", "AddOn" | "Standalone" | "MeshOnly")
                 if self.batch["supported"] == true =>
@@ -253,6 +257,8 @@ pub fn convert(
         .arg(root.join("Desktop/Convert.ps1"))
         .current_dir(root)
         .env("JAC_INPUT", &input.path)
+        .env("JAC_AUTOFIT", if input.batch["automatic"] == true { "1" } else { "0" })
+        .env("JAC_SOURCE_HASH", input.batch["sourceHash"].as_str().unwrap_or(""))
         .env(
             "JAC_BATCH",
             if input.piece == Piece::Batch {
@@ -441,7 +447,7 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
             != Some("CE1DFC41B2A59CFEE8D6DEC9292C284C9208261F6E226D6DE93882104AF706D6")
         {
             return Err(
-                "Iron Armour detected. The matching local JBM rig profile is missing or changed."
+                "The local JBM motion data is missing or changed."
                     .into(),
             );
         }

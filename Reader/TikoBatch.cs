@@ -28,7 +28,7 @@ static class TikoBatch {
                 match.Verified && slot is "Torso" or "Legs" or "Head" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
         }
     }
-    public static void Scan(string path,EquipmentSlots? index,string? warning,string game,string mapping){
+    public static void Scan(string path,EquipmentSlots? index,string? warning,string game,string mapping,string? autoJob=null){
         var modules=new SortedSet<string>();
         var rows=new List<Item>();
         int budget=16*1024*1024,visited=0;
@@ -93,26 +93,34 @@ static class TikoBatch {
                 catch(Exception){unresolved=true;details[asset]=new{error="Cannot resolve this wearable's skeletal mesh."};}
             }
         }
-        if(!supported&&index!=null){
+        if(folder&&index!=null){
             var targets=rows.Where(x=>x.slot is "Torso" or "Legs" or "Head"&&containers.CanPreview(x.module))
                 .SelectMany(x=>new[]{(x.module,asset:x.female),(x.module,asset:x.male)}).Distinct().ToArray();
             var distinct=targets.GroupBy(x=>x.asset).Where(g=>g.Count()==1).Select(g=>g.Single());
             foreach(var group in distinct.GroupBy(x=>x.module).Take(8))
                 containers.Preview(game,mapping,group.Key,group.Select(x=>x.asset),details);
         }
-        if(index!=null){
-            trios.Inspect(game,mapping,index,modules,rows,details);
+        bool automatic=false;
+        bool mixed=trios.HasExtra(modules)||rows.Any(r=>!containers.Has(r.module)&&!roots.ContainsKey(r.module)&&r.slot is "Torso" or "Legs" or "Head");
+        if(index!=null&&(!supported||mixed)){
+            trios.Inspect(game,mapping,index,rows,details,!folder);
+            supported=automatic=trios.Plans.Count>0;
             modules.UnionWith(rows.Select(x=>x.module));
         }
-        if(supported&&(unresolved||rows.Any(r=>r.convert&&(!details.ContainsKey(r.female)||!details.ContainsKey(r.male))))){
+        if(supported&&!automatic&&(unresolved||rows.Any(r=>r.convert&&(!details.ContainsKey(r.female)||!details.ContainsKey(r.male))))){
             warning="A required mesh reference could not be checked.";
             supported=false;
         }
+        if(autoJob!=null){
+            Require(automatic&&supported&&archive!=null,"No compatible JBM meshes. Rescan this ZIP.");
+            AutoPack.Run(autoJob,game,mapping,path,archive!,trios);
+            return;
+        }
         // The nine metal colourways share one physical mesh pair per slot in this pinned build.
-        Console.WriteLine(JsonSerializer.Serialize(new {supported,roots,sourceHash=supported?Hash(path):null,trios=trios.Summary(),warning,details,modules=modules.Count,wearables=rows.Count,malformed,
+        Console.WriteLine(JsonSerializer.Serialize(new {supported,automatic,roots,sourceHash=supported?Hash(path):null,trios=trios.Summary(),warning,details,modules=modules.Count,wearables=rows.Count,malformed,
             eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.slotSource,x.clone,x.female,x.male,
-                shared=supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
-                reason=x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot=="Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
+                shared=automatic?trios.Shared(x.id):supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
+                reason=trios.Reasons.TryGetValue(x.id,out var why)?why:x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot=="Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
                 convert=supported&&x.convert})}));
     }
 

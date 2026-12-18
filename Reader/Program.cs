@@ -101,19 +101,24 @@ internal static class Program
                 RigAudit.Identify(args[0]);
                 return 0;
             }
-            if(args[0]=="--scan-zip" && (args.Length==2 || args.Length==3 && args[2]=="--gamepass")){
+            if(args[0]=="--scan-zip" && (args.Length==2 || args.Length==3 && args[2]=="--gamepass")||args[0]=="--auto"&&args.Length==3){
+                string? autoJob=null;
+                if(args[0]=="--auto"){
+                    Require(Guid.TryParseExact(args[2],"N",out _),"Invalid job");
+                    autoJob=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../.work/Batch",args[2]));
+                }
                 var dir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private"));
                 EquipmentSlots? slots=null;
                 string? warning=null;
                 string game="",mapping="";
                 try {
-                    (game,mapping)=GameFiles(dir,args.Length==3);
+                    (game,mapping)=GameFiles(dir,args.Length==3&&autoJob==null);
                     using var baseGame=Open(game,mapping);
                     slots=new EquipmentSlots(baseGame);
                 } catch(Exception e) {
                     warning="Game slot lookup unavailable. "+e.Message;
                 }
-                TikoBatch.Scan(args[1],slots,warning,game,mapping); return 0;
+                TikoBatch.Scan(args[1],slots,warning,game,mapping,autoJob); return 0;
             }
             if(args.Length==3 && args[0]=="--piece-details"){
                 var dir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private"));
@@ -280,6 +285,9 @@ internal static class Program
             Require(rows.Count>0,"No supported skeletal armour candidates in this container.");
             Require(!proof||matches==1,"Original female RBBB Steel Armour chest not found.");
             return 0;
-        } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
+        } catch(Exception e) {
+            if(args.Length>0&&args[0]=="--auto")Console.Error.WriteLine("JAC_ERROR="+e.Message);
+            Console.Error.WriteLine(e); return 1;
+        }
     }
 }
