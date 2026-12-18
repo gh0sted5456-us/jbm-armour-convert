@@ -18,7 +18,7 @@ if(!$selection.Count -or ($manifest.SelectedIds -and $selection.Count -ne $manif
 if($scan.modules -ne 18 -or $scan.wearables -ne 52 -or $manifest.Converted -ne $selection.Count -or $manifest.Meshes -ne $meshTotal -or $manifest.RuntimeUnits.Count -ne $modules.Count -or $manifest.InGameTested){throw 'Incomplete inventory'}
 foreach($slot in @{Torso=14;Legs=13;Head=23;Cape=2}.GetEnumerator()){
     $rows=@($scan.items|Where-Object slot -eq $slot.Key)
-    if($rows.Count -ne $slot.Value -or @($rows|Where-Object {$_.convert -ne ($_.slot -in 'Torso','Legs')}).Count){throw 'Slot filtering failed'}
+    if($rows.Count -ne $slot.Value -or @($rows|Where-Object {$_.convert -ne ($_.slot -in 'Torso','Legs' -or ($_.slot -eq 'Head' -and $_.module -ne 'TikoOSRS_Partyhats'))}).Count){throw 'Slot filtering failed'}
 }
 if($null -ne $scan.details){
     if(@($scan.items|Where-Object slotSource -ne 'Game item').Count){throw 'Unexpected slot evidence'}
@@ -35,6 +35,9 @@ if($null -ne $scan.details){
                $before.vertices -ne $after.vertices -or $before.lods -ne $after.lods -or $before.materials.Count -ne $after.materials.Count){
                 throw "Unexpected mesh comparison $link"
             }
+            $added=if(!$manifest.Jiggle -or $row.slot -eq 'Head'){0}elseif($row.slot -eq 'Torso'){3}else{5}
+            if($before.bones+$added -ne $after.bones){throw "Motion rig mismatch $link"}
+            if($row.slot -eq 'Head' -and !($after.morphs -match 'Neck|Chin|Trap|Hunchback')){throw "Missing headwear controls $link"}
             if($meshOnly -and ($before.mesh -cne $after.mesh -or (Compare-Object $before.materials $after.materials -SyncWindow 0))){
                 throw "Original mesh or materials changed $link"
             }
@@ -137,14 +140,14 @@ try{
         }
     }
     if($itemCount -ne $selection.Count -or !$target.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Missing converted items or report'}
-    foreach($piece in 'Ahrims','MetalArmour','DragonArmour','Bandos'){
+    foreach($piece in 'Ahrims','MetalArmour','DragonArmour','Bandos','HelmOfNeitiznot','SlayerHelmet'){
         if("TikoOSRS_$piece" -notin $modules){continue}
         foreach($client in 'Steam','GamePass'){
             foreach($suffix in '','-JBM'){
                 if($suffix -and !$manifest.CheckedWithJBM){continue}
                 $report=Get-Content -LiteralPath "$Job/$piece/$client$suffix.json" -Raw|ConvertFrom-Json
                 foreach($mesh in $report.results){
-                    if($mesh.error -ge .00018 -or $mesh.morphs -le 0 -or ($mesh.dest -like '*SK_F_MED_BODY*' -and $mesh.chest -le 0)){throw "Mesh readback failed $piece"}
+                    if($mesh.error -ge .00018 -or $mesh.morphs -le 0 -or (($mesh.motionVertices -gt 0) -ne ($manifest.Jiggle -and $mesh.dest -notlike '*_HEAD_*'))){throw "Mesh readback failed $piece"}
                 }
             }
         }

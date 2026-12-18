@@ -11,7 +11,7 @@ using static Program;
 static class TikoBatch {
     const string ZipHash="B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055";
     const string Original="/Game/Mods/TikoOSRS/";
-    static readonly string[] Modules=["Bandos","DragonArmour","MetalArmour","Ahrims","FighterTorso"];
+    static readonly string[] Modules=["Bandos","DragonArmour","MetalArmour","Ahrims","HelmOfNeitiznot","SlayerHelmet","FighterTorso"];
     record Item(string module,string id,string name,string slot,string slotSource,string clone,string female,string male,bool convert);
     static IEnumerable<Item> ReadItems(EquipmentSlots? index,string module,Stream stream) {
         using var doc=JsonDocument.Parse(stream,new JsonDocumentOptions {CommentHandling=JsonCommentHandling.Skip,AllowTrailingCommas=true});
@@ -26,7 +26,7 @@ static class TikoBatch {
             var match=EquipmentSlots.Resolve(index,row,Field("$Clone"),f,m,handle);
             string slot=match.Slot;
             yield return new(module,prop.Name,Field("Name") is {Length:>0} label?label:prop.Name.Split('.').Last(),slot,match.Source,Field("$Clone"),f,m,
-                match.Verified && slot is "Torso" or "Legs" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
+                match.Verified && slot is "Torso" or "Legs" or "Head" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
         }
     }
     public static void Scan(string path,EquipmentSlots? index,string? warning,string game,string mapping){
@@ -66,7 +66,7 @@ static class TikoBatch {
         }else{
             foreach(var entry in archive!.Entries.Where(e=>e.Name.Length!=0))Visit("ZIP/"+entry.FullName,entry.Length,entry.Open);
         }
-        bool supported=index!=null&&!folder&&rows.Count==52&&rows.Count(x=>x.convert)==27&&Hash(path)==ZipHash;
+        bool supported=index!=null&&!folder&&rows.Count==52&&rows.Count(x=>x.convert)==41&&Hash(path)==ZipHash;
         var details=new Dictionary<string,object>();
         bool unresolved=false;
         var known=rows.Select(x=>x.module).Distinct().Where(containers.Has).ToArray();
@@ -99,7 +99,7 @@ static class TikoBatch {
         Console.WriteLine(JsonSerializer.Serialize(new {supported,warning,details,modules=modules.Count,wearables=rows.Count,malformed,
             eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.slotSource,x.clone,x.female,x.male,
                 shared=supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
-                reason=x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot is "Head" or "Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
+                reason=x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot=="Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
                 convert=supported&&x.convert})}));
     }
 
@@ -121,13 +121,13 @@ static class TikoBatch {
     public static void Run(EquipmentSlots equipment,DefaultFileProvider src,DefaultFileProvider? runtime,USkeletalMesh vanilla,string input,string job,string stem,string label){
         string module=Path.GetFileName(stem),code=module["TikoOSRS_".Length..];
         int index=Array.IndexOf(Modules,code);
-        Require(index is >=0 and <4,"Unsupported batch module");
+        Require(index is >=0 and <6,"Unsupported batch module");
         string work=Path.Combine(job,code),tree=Path.Combine(work,"tree");
         string local=$"JBM/JACB{index:D2}/v1/",prefix="/Game/"+local;
         string Remap(string x)=>x.Replace(Original,prefix);
         using var items=File.OpenRead(Path.Combine(work,"items.jsonc"));
         var rows=ReadItems(equipment,module,items).Where(i=>i.convert).ToArray();
-        Require(rows.Length==new[]{2,2,18,4}[index],"Wrong item count");
+        Require(rows.Length==new[]{2,3,27,6,1,1}[index],"Wrong item count");
         var choices=JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(work,"selected.json")))!;
         rows=rows.Where(row=>choices.Contains(row.id,StringComparer.Ordinal)).ToArray();
         Require(rows.Length>0 && rows.Length==choices.Length,"Selection changed or unavailable");
@@ -142,7 +142,7 @@ static class TikoBatch {
             foreach(var item in rows){
                 string asset=(sex=='F'?item.female:item.male).Split('.')[0];
                 var (links,fields)=Read(src,asset);
-                string part=item.slot=="Torso"?"BODY":"LEGS";
+                string part=item.slot=="Torso"?"BODY":item.slot=="Head"?"HEAD":"LEGS";
                 var sourceWearable=(IoPackage)src.LoadPackage(Key(asset));
                 var meshData=((IPackage)sourceWearable).GetExports().Single();
                 string mesh=EquipmentSlots.SoftLink(meshData,"SoftSkeletalMesh");
@@ -150,8 +150,10 @@ static class TikoBatch {
                 Require(mesh.StartsWith(Original)&&mask.StartsWith(Original)&&links.Contains(mesh)&&links.Contains(mask),
                     "Unexpected mesh or mask reference for "+asset);
                 string dest=$"/Game/JBM/Providers/v1/{body}/Armor/JAC{code}/v1/"+Path.GetFileName(mesh);
-                string MapLink(string x)=>x==mesh?dest:x.StartsWith(Original)&&x.Contains("/MI_")?Remap(x):x;
-                foreach(var path in links.Where(x=>x.StartsWith(Original)&&x.Contains("/MI_")))materials.Add(path);
+                // Helmet hair cards and masked materials must retain their original parents.
+                string Material(string x)=>part=="HEAD"?x:Remap(x);
+                string MapLink(string x)=>x==mesh?dest:part!="HEAD"&&x.StartsWith(Original)&&x.Contains("/MI_")?Remap(x):x;
+                if(part!="HEAD")foreach(var path in links.Where(x=>x.StartsWith(Original)&&x.Contains("/MI_")))materials.Add(path);
                 var predicate=sourceWearable.ImportedPackages.Value.Single()!.Name;
                 if(runtime==null){
                     Fighter.Wearable(tree,Remap(asset),dest,links.Select(MapLink).ToArray(),fields,false,true,Path.GetFileName(predicate));
@@ -175,14 +177,15 @@ static class TikoBatch {
                 var xyz=Proof.Points(lod);var faces=Proof.Faces(lod);
                 var slots=Slots(original);
                 string rig=original.Skeleton!.ResolvedObject!.GetPathName().Split('.')[0];
-                Require(rig.EndsWith($"SKEL_{sex}_MED_{part}_IronArmour_01")&&slots.All(x=>x.StartsWith(Original)&&x.Contains("/MI_")),"Unknown rig or embedded body slot");
+                string family=part=="HEAD"&&code=="MetalArmour"?"SteelArmour_01":"IronArmour_01";
+                Require(rig==$"/Game/Art/Skeleton/Armour/{sex}_MED/{family}/SKEL_{sex}_MED_{part}_{family}"&&slots.All(x=>x.StartsWith(Original)&&x.Contains("/MI_")),"Unknown rig or embedded body slot");
                 var sections=new int[xyz.Length];
                 for(int i=0;i<lod.Sections!.Length;i++){
                     var section=lod.Sections[i];
                     Require(section.CorrespondClothAssetIndex<0,"Chaos section requires cloth-aware conversion");
                     Array.Fill(sections,i,(int)section.BaseVertexIndex,(int)section.NumVertices);
                 }
-                foreach(var path in slots)materials.Add(path);
+                if(part!="HEAD")foreach(var path in slots)materials.Add(path);
                 var deltas=new Dictionary<string,V[]>();
                 var fitted=xyz;
                 if(sex=='F'){
@@ -199,22 +202,24 @@ static class TikoBatch {
                 }
                 Require(deltas.Count>0,"No morph influence on "+mesh);
                 var (names,data)=Read(src,mesh);
-                V[]? chest=null;
-                if(sex=='F' && part=="BODY")(names,data,chest)=FighterRig.Extend(input,names,data,hits,lod);
+                ArmourMotion.Binding? motion=null;
+                if(ArmourMotion.Enabled&&part!="HEAD")
+                    (names,data,motion)=ArmourMotion.Extend(input,sex,part=="LEGS",names,data,hits,lod);
                 if(runtime==null){
-                    Fighter.Mesh(tree,dest,sex,names,data,xyz,faces,sections,deltas,false,slots.Select(Remap).ToArray(),rig);
+                    Fighter.Mesh(tree,dest,sex,names,data,xyz,faces,sections,deltas,false,slots.Select(Material).ToArray(),rig);
                     Console.WriteLine($"{original.Name}: {xyz.Length} vertices, {deltas.Count} morphs");
                 }else{
                     Imports(runtime,dest);
                     var actual=runtime.LoadPackageObject<USkeletalMesh>(Key(dest));
                     var result=actual.LODModels!.Single();
                     Require(Proof.Points(result).SequenceEqual(xyz)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
-                    Require(actual.Skeleton!.ResolvedObject!.GetPathName().Split('.')[0]==rig&&Slots(actual).SequenceEqual(slots.Select(Remap)),"Skeleton or materials changed");
+                    Require(actual.Skeleton!.ResolvedObject!.GetPathName().Split('.')[0]==rig&&Slots(actual).SequenceEqual(slots.Select(Material)),"Skeleton or materials changed");
                     var raw=runtime.Files[Key(dest)+".uasset"].Read();
                     Fighter.ValidateMorphOwners(raw,deltas.Count,dest);
                     int size=Fighter.SizeOffset(data);
                     Require(raw.AsSpan().IndexOf(data.AsSpan(147,size-147))>=0 && raw.AsSpan().IndexOf(data.AsSpan(size+4,data.Length-114-size-4))>=0,"Rig or render buffers changed");
-                    if(chest!=null)Require(FighterRig.Weights(actual).SequenceEqual(chest),"Chest bindings changed");
+                    motion?.Check(actual);
+                    Require(actual.ReferenceSkeleton.FinalRefBoneInfo.Length==original.ReferenceSkeleton.FinalRefBoneInfo.Length+(motion?.Names.Length??0),"Unexpected motion bones");
                     var ordered=actual.MorphTargets!.Select(x=>x.ResolvedObject!.Name.Text).ToArray();
                     Require(ordered.SequenceEqual(deltas.Keys),"Morph export list mismatch");
                     var gpu=result.MorphTargetVertexInfoBuffers!;
@@ -231,7 +236,7 @@ static class TikoBatch {
                     }
                     Require(error<.00018f,"GPU morph error "+error);
                     comparisons.Add(new {original=MeshReport.Describe(original),converted=MeshReport.Describe(actual)});
-                    results.Add(new {dest,vertices=xyz.Length,morphs=ordered.Length,chest=chest?.Count(v=>v!=V.Zero)??0,error});
+                    results.Add(new {dest,vertices=xyz.Length,morphs=ordered.Length,motionVertices=motion?.Vertices??0,chest=part=="BODY"?motion?.Vertices??0:0,error});
                 }
             }
         }

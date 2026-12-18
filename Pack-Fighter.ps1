@@ -15,7 +15,7 @@ if((Get-FileHash -LiteralPath $rt).Hash -ne 'A145F3557EC60B163ED1B78B2F380232D27
 . "$PSScriptRoot/Fighter-Source.ps1"
 $standalone=$Mode -eq 'Standalone'
 $moduleId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
-$version='0.3.1-private'
+$version='0.4.0-private'
 $id=[guid]::NewGuid().ToString('N')
 $job="$PWD/.work/Fighter/$id"
 $mod="$job/stage/$moduleId"
@@ -174,7 +174,7 @@ try{
 $unit=[ordered]@{
     Mode=$Mode;Id=$settings.id;Version=$settings.version;Preview=$true
     Paths=[ordered]@{Steam="Steam/Binaries/Win64/ue4ss/Mods/RuneSchema/mods/$moduleId";GamePass="Game Pass/Binaries/WinGDK/ue4ss/Mods/RuneSchema/mods/$moduleId"}
-    Files=$rows;CheckedPlatforms=$platforms;NoticeFingerprint=$review.fingerprint;Verification="Offline only. $packageCount packages. Tool readback on detected storefronts and optional JBM if selected. No in-game acceptance."
+    Files=$rows;Jiggle=($env:JAC_JIGGLE -ne '0');CheckedPlatforms=$platforms;NoticeFingerprint=$review.fingerprint;Verification="Offline only. $packageCount packages. Tool readback on detected storefronts and optional JBM if selected. No in-game acceptance."
 }
 [ordered]@{SchemaVersion=1;RuntimeUnits=@($unit);ZipSHA256=(Get-FileHash -LiteralPath $zipPath).Hash;SourceMemberSHA256=(Get-FileHash -LiteralPath $TrioMember).Hash} | ConvertTo-Json -Depth 10 | Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 if($standalone){Write-Output 'Remove TikoOSRS_FighterTorso and JACFighter before placing JACFighterStandalone in RuneSchema/mods.'}

@@ -47,7 +47,7 @@ function Write-MeshReplacement($Archive,[string]$Module,[string]$DonorToc,[strin
         $next=$after[$key]
         if(!$next -or $prev.Path -cne $next.Path -or $prev.Kind -cne $next.Kind){throw "Lost or remapped chunk $key"}
         if($prev.Hash -ceq $next.Hash){continue}
-        if($prev.Kind -cne 'ExportBundleData' -or $prev.Path -cnotmatch '^\.\./\.\./\.\./RSDragonwilds/Content/Mods/TikoOSRS/Armour/\w+/[FM]_MED/SK_[FM]_MED_(BODY|LEGS)_\w+\.uasset$'){
+        if($prev.Kind -cne 'ExportBundleData' -or $prev.Path -cnotmatch '^\.\./\.\./\.\./RSDragonwilds/Content/Mods/TikoOSRS/Armour/\w+/[FM]_MED/SK_[FM]_MED_(BODY|LEGS|HEAD)_\w+\.uasset$'){
             throw "Non-mesh change $($prev.Path)"
         }
         [ordered]@{Id=$key;Path=$prev.Path;Before=$prev.Hash;After=$next.Hash}

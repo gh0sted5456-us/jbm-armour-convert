@@ -40,7 +40,7 @@ try{
         foreach($name in 'Desktop/Convert.ps1','Fighter-Source.ps1','MeshOnly.ps1','Notices.ps1','Platforms.ps1',
             'Pack-Fighter.ps1','Pack-Batch.ps1','Pack-Steel.ps1','Tools/Test-ManagedPackageOwnership.ps1',
             'Tools/retoc/retoc.exe','Tools/retoc/LICENSE','license-jonesing4space.txt','Writer/templates.json',
-            'private/Female.npz','private/Male.npz','private/FemaleUV.bin','private/Female-Chest-v1.bin','private/Luminance.usmap'){
+            'private/Female.npz','private/Male.npz','private/FemaleUV.bin','private/Motion-v1.bin','private/Luminance.usmap'){
             Add-Payload $name $name
         }
         Add-Payload "$port/armour-index.json" 'private/armour-index.json'

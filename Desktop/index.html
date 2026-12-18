@@ -93,6 +93,12 @@ legend{padding:0;font-weight:600;font-size:13px;margin:0 0 7px;color:#deebf4}
 #body:has(#rbbb[hidden]) .option:first-child:after{content:"Original game body";font-size:12px;color:#c0d5dd;margin-left:auto}
 #keep{margin-top:10px;color:#a8dacc;display:flex;align-items:center;gap:6px;font-size:11.5px}
 #sourceField{border-top:1px solid var(--line);padding-top:13px}
+#motion{font-size:13px;font-weight:600;cursor:pointer;gap:10px}
+#motion small{display:block;font-size:11.5px;font-weight:400;color:#b9cdda}
+#motion input{appearance:none;width:36px;height:21px;flex:none;border-radius:15px;background:#42566a;box-shadow:inset 0 0 0 1px #ffffff28;cursor:pointer;padding:3px}
+#motion input:before{content:"";display:block;border-radius:50%;width:15px;height:15px;background:white;transition:transform .14s}
+#motion input:checked{background:#58d6b3}
+#motion input:checked:before{background:#0d2531;transform:translateX(15px)}
 #sourceField .line{margin-bottom:7px;font-size:13px;font-weight:600;gap:6px}
 #sourceField small{font-weight:400}
 #urlError,.bad,#sheetError{color:#ffbaa6}
@@ -145,7 +151,7 @@ body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;bac
  input[type=checkbox]:indeterminate:before{content:"";width:8px;height:2px;background:#0c3337}
 }
 @media(min-height:820px){main{padding-top:22px;padding-bottom:20px}header{margin-bottom:25px}#settings{padding:28px;gap:22px}.option{padding-block:15px}}
-@media(max-height:710px),(max-width:920px){
+@media(max-height:780px),(max-width:920px){
  main{padding:8px 20px 11px}header{margin-bottom:13px}header>svg{height:41px;width:41px}h1{font-size:24px}
  #settings{padding:14px 16px;gap:11px}.option{padding:8px 11px}
  #body .option{padding-block:8px}.layout{gap:15px;grid-template-columns:minmax(0,1.55fr) minmax(302px,1fr)}
@@ -289,6 +295,7 @@ body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;bac
 </div>
 <div id="keep" hidden><svg aria-hidden="true"><use href="#i-shield"/></svg>Original materials and textures preserved</div>
 </fieldset>
+<label id="motion" class="line" for="jiggle"><span>Armour jiggle<small id="motionHint">Chest and leg motion</small></span><input id="jiggle" class="push" type="checkbox" role="switch" checked></label>
 <div id="sourceField">
 <label class="line" for="source">Original mod page <small>Optional</small></label>
 <div class="control"><svg><use href="#i-link"/></svg><input type="url" id="source" spellcheck="false" autocomplete="off" maxlength="2048" placeholder="Nexus Mods or CurseForge URL"></div>
@@ -416,6 +423,10 @@ function renderDetails(){
  }
  props("Morphs","morphs",a=>a.length);
  props("Vertices · LOD 0","vertices",v=>v?.toLocaleString());
+ if(before&&after&&before.bones!=null&&after.bones!=null&&item.body==="Vanilla"&&r.slot!=="Head"){
+  const extra=after.bones-before.bones;
+  field("Jiggle","—",extra===5?"Thighs, hips and belly":extra===3?"Chest and belly":"Rigid");
+ }
  props("Bones","bones");props("LODs","lods");props("Material slots","materials",a=>a.length);
  props("Material paths","materials",a=>a.join("\n")||"—");
  props("Morph targets","morphs",a=>a.join("\n")||"—");
@@ -467,6 +478,9 @@ function draw(refresh=true){
  radio("AddOn").disabled=item?.body==="RBBB";radio("Standalone").disabled=!!item&&!item.full;
  el("patchTitle").textContent=item?.body==="RBBB"?"Separate Steel proof":"Standalone patch";
  el("patchHint").textContent=item?.body==="RBBB"?"Creates new mesh paths.":"Keep original mesh paths.";
+ el("motion").hidden=item?.body==="RBBB"||inspectOnly;
+ el("jiggle").disabled=busy;
+ el("motionHint").textContent=el("jiggle").checked?"Chest and leg motion":"Rigid armour · shape morphs stay on";
  el("keep").hidden=outputMode()!=="MeshOnly"||inspectOnly;
  const partial=outputMode()==="MeshOnly"&&sharedPartial();
  if(refresh)drawList();
@@ -531,10 +545,10 @@ el("all").onchange=()=>{for(const r of visible.filter(r=>r.convert))el("all").ch
 el("none").onclick=()=>{chosen.clear();changed(true)};
 for(const id of ["query","filter"])el(id).oninput=()=>{el("list").scrollTop=0;draw()};
 
-for(const id of ["source","body","mode"])el(id).oninput=()=>changed();
+for(const id of ["source","body","mode","jiggle"])el(id).oninput=()=>changed();
 for(const id of ["pick","folder","clear","license","remove-license"])el(id).onclick=()=>native(id);
 el("review").onclick=()=>el("sheet").showModal();el("close").onclick=()=>el("sheet").close();
-el("go").onclick=()=>native(done?"open":"convert/"+JSON.stringify([selected("body"),outputMode(),item.batch?[...chosen]:[],el("source").value.trim()]));
+el("go").onclick=()=>native(done?"open":"convert/"+JSON.stringify([selected("body"),outputMode(),item.batch?[...chosen]:[],el("source").value.trim(),el("jiggle").checked]));
 function smokeTest(){
  try{
   if(!el("rbbb").hidden||!el("go").disabled)throw Error("default state");
@@ -552,12 +566,14 @@ function smokeTest(){
   const patch=el("specs").querySelector(".overwrite");
   if(!patch?.textContent.includes("Overwritten")||patch.previousElementSibling.textContent!=="test")throw Error("same-path overwrite");
   const highlights=[...el("specs").querySelectorAll(".diff")];
-  if(highlights.length!==3||highlights.some(cell=>cell.textContent==="Iron"))throw Error("incorrect change highlights");
+  if(highlights.length!==4||highlights.some(cell=>cell.textContent==="Iron"))throw Error("incorrect change highlights");
   el("detailClose").click();changed(true);
   if(outputMode()!=="MeshOnly")throw Error("default same-path patch");
   el("list").querySelector("input").click();
   if(outputMode()!=="MeshOnly"||chosen.size!==1||!el("go").disabled)throw Error("partial mesh must block");
   el("all").click();if(outputMode()!=="MeshOnly")throw Error("shared reset");
+  el("jiggle").click();if(el("jiggle").checked||!el("motionHint").textContent.includes("Rigid"))throw Error("rigid switch");
+  el("jiggle").click();
   radio("AddOn").click();
   if(outputMode()!=="AddOn")throw Error("explicit add-on");
   el("none").click();if(!el("go").disabled)throw Error("empty");

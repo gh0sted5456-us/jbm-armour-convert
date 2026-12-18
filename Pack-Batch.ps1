@@ -21,7 +21,7 @@ $finalStage="$job/stage/RuneSchema/mods"
 $stage=if($meshOnly){"$job/donors/RuneSchema/mods"}else{$finalStage}
 $inputs="$job/inputs"
 $legacy="$job/legacy"
-$version='0.5.1-private'
+$version='0.6.0-private'
 $approved=(Get-FileHash ./license-jonesing4space.txt).Hash
 function Send-BatchProgress([int]$Percent,[string]$Stage){
     if($env:JAC_PROGRESS -eq '1'){[Console]::WriteLine("JAC_PROGRESS=$Percent|$Stage")}
@@ -294,8 +294,9 @@ $guide=@(
     $(if($meshOnly -or $standalone){'Remove only the original modules listed below and their previous JAC variants. Do not merge folders.'}else{'Keep the modules listed below installed. Additional items use separate save IDs.'})
     foreach($g in $groups){"  "+$g.Name}
     'Other modules are not part of this conversion.'
+    $(if($env:JAC_JIGGLE -eq '0'){'Rigid armour. Shape morphs remain available.'}else{'Chest and leg jiggle bindings included. Enable jiggle in JBM.'})
     'JBM is optional. Check the fit on a disposable character with and without JBM.'
-    'Headgear, capes and non-armour items have no new morphs. Mixed modules retain original content in Standalone.'
+    'Partyhats, capes and non-armour items have no new morphs. Mixed modules retain original content in Standalone.'
     $(if($meshOnly){'Original shaders are unchanged and may fall back to grey when morphs activate. Check materials in game.'}else{'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'})
     'All original armour by Tiko Developments. See each module for its notices.'
     ''
@@ -326,6 +327,6 @@ try{
     if($z.Entries.Count -ne $count -or !$z.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Unexpected archive layout'}
 }finally{$z.Dispose()}
 [IO.File]::Move($pending,$zipOut)
-[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;Jiggle=($env:JAC_JIGGLE -ne '0');CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Write-Output "Verified $converted armour definitions, $meshCount unique meshes in $($units.Count) modules."
 Write-Output $zipOut

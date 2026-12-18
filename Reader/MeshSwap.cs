@@ -73,10 +73,10 @@ static class MeshSwap {
             using var info=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(work,"assets.json")));
             pairs=info.RootElement.GetProperty("meshes").Deserialize<Dictionary<string,string>>()!;
         }
-        Require(pairs.Count>=2 && pairs.Count%2==0 && pairs.Count<=(code=="FighterTorso"?2:code=="Ahrims"?8:4),"Incomplete replacement map");
+        Require(pairs.Count>=2 && pairs.Count%2==0 && pairs.Count<=(code=="FighterTorso"?2:code=="Ahrims"?12:code=="MetalArmour"||code=="DragonArmour"?6:4),"Incomplete replacement map");
         var comparisons=new List<object>();
         foreach(var (key,value) in pairs){
-            Require(Regex.IsMatch(key,@"^/Game/Mods/TikoOSRS/Armour/\w+/[FM]_MED/SK_[FM]_MED_(BODY|LEGS)_\w+$") &&
+            Require(Regex.IsMatch(key,@"^/Game/Mods/TikoOSRS/Armour/\w+/[FM]_MED/SK_[FM]_MED_(BODY|LEGS|HEAD)_\w+$") &&
                 value.StartsWith("/Game/JBM/Providers/v1/"),"Invalid replacement path");
             string k="RSDragonwilds/Content/"+key[6..],d="RSDragonwilds/Content/"+value[6..];
             string chunk=chunks["../../../"+k+".uasset"];
@@ -106,7 +106,9 @@ static class MeshSwap {
             var targets=Targets(actual);
             Require(targets.Length>0&&targets.SequenceEqual(Targets(target))&&
                 lod.MorphTargetVertexInfoBuffers!.BatchesPerMorph.SequenceEqual(target.LODModels!.Single().MorphTargetVertexInfoBuffers!.BatchesPerMorph),"Morph mismatch");
-            if(key.Contains("SK_F_MED_BODY"))Require(FighterRig.Weights(actual).SequenceEqual(FighterRig.Weights(target)),"Chest binding mismatch");
+            var joints=target.ReferenceSkeleton.FinalRefBoneInfo.Select(b=>b.Name.Text).Where(n=>n.StartsWith("JBBB_")).ToArray();
+            Require(actual.ReferenceSkeleton.FinalRefBoneInfo.Select(b=>b.Name.Text).SequenceEqual(target.ReferenceSkeleton.FinalRefBoneInfo.Select(b=>b.Name.Text)),"Changed bone list");
+            if(joints.Length>0)Require(ArmourMotion.Weights(actual,joints).SequenceEqual(ArmourMotion.Weights(target,joints)),"Motion binding mismatch");
             foreach(var entry in pkg.ImportMap.Where(e=>e.IsPackageImport)){
                 var link=entry.AsPackageImportRef;
                 var dep=pkg.ImportedPackages.Value[link.ImportedPackageIndex];

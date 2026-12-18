@@ -59,7 +59,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         let selection=item.selection();
         let ids:Vec<_>=selection["batch"]["items"].as_array().into_iter().flatten()
             .filter(|r|r["convert"]==true).map(|r|r["id"].as_str().unwrap().to_owned()).collect();
-        let (zip,pairs)=convert(&root,&item,"Vanilla","MeshOnly",&ids,"",|_,_|{})?;
+        let (zip,pairs)=convert(&root,&item,"Vanilla","MeshOnly",&ids,"",!env::args_os().any(|arg|arg=="--rigid"),|_,_|{})?;
         fs::write(root.join(".work/self-test.json"),serde_json::to_vec(&json!({"zip":zip,"pairs":pairs,"selected":ids.len()}))?)?;
         return Ok(());
     }
@@ -211,13 +211,13 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _=>{
                         if let Some(request)=msg.strip_prefix("convert/"){
-                            let Ok((body,mode,ids,url))=serde_json::from_str::<(String,String,Vec<String>,String)>(request) else{error("Invalid conversion options.");return};
+                            let Ok((body,mode,ids,url,jiggle))=serde_json::from_str::<(String,String,Vec<String>,String,bool)>(request) else{error("Invalid conversion options.");return};
                             let Some(item)=input.clone() else{return};
                             if let Err(why)=item.check(&body,&mode){error(&why);return}
                             let (dir,events)=(root.clone(),proxy.clone());
                             output=None;busy=true;send(json!({"state":"busy"}));
                             thread::spawn(move||{
-                                let res=std::panic::catch_unwind(||convert(&dir,&item,&body,&mode,&ids,&url,|pct,label|{
+                                let res=std::panic::catch_unwind(||convert(&dir,&item,&body,&mode,&ids,&url,jiggle,|pct,label|{
                                     let _=events.send_event(Message::Progress(pct,label.to_owned()));
                                 }))
                                     .unwrap_or_else(|_|Err("The worker stopped. No ZIP was verified.".into()));

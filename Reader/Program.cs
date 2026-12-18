@@ -135,6 +135,14 @@ internal static class Program
                 }
                 return 0;
             }
+            if(args.Length==1&&args[0]=="--capture-motion"){
+                var project=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
+                var folder=Path.Combine(project,"private");
+                var (game,mapping)=GameFiles(folder,false);
+                using var p=Open(game,mapping,null,true,null,true);
+                ArmourMotion.Capture(p,folder);
+                return 0;
+            }
             if(args.Length==2&&args[0]=="--index-armour"){
                 var project=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
                 var (game,mapping)=GameFiles(Path.Combine(project,"private"),false);
@@ -177,7 +185,7 @@ internal static class Program
             if(args.Length>=4 && args[1]=="--swap"){
                 var stem=stems.Single();
                 string name=Path.GetFileName(stem);
-                Require(Guid.TryParseExact(args[2],"N",out _)&&Regex.IsMatch(name,"^TikoOSRS_(Ahrims|Bandos|DragonArmour|MetalArmour|FighterTorso)$"),"Invalid swap job");
+                Require(Guid.TryParseExact(args[2],"N",out _)&&Regex.IsMatch(name,"^TikoOSRS_(Ahrims|Bandos|DragonArmour|MetalArmour|FighterTorso|HelmOfNeitiznot|SlayerHelmet)$"),"Invalid swap job");
                 string code=name[9..],work=Path.Combine(root,".work","Batch",args[2],code);
                 using var source=Open(toc,map,stem);
                 using var donor=Open(toc,map,stem,false,Discover(args[3]).Single(),true);

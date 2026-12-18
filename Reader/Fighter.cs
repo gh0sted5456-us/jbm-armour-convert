@@ -158,7 +158,7 @@ static class Fighter {
     // The two body exports share UV islands, but differ in indexing and split seams.
     // Resolve mirrored UVs by position. JBM sets this fixed target only while active.
     internal static int SizeOffset(byte[] data) =>
-        Enumerable.Range(1500,7500).Single(i=>BitConverter.ToInt32(data,i)==data.Length-100-i);
+        Enumerable.Range(850,Math.Min(data.Length-854,8500)).Single(i=>BitConverter.ToInt32(data,i)==data.Length-100-i);
 
     internal static V[] Standard(V[] p,FStaticLODModel stock,string input,Reference reference,int count=3343){
         var (body,coords,_)=Gloves.ReadUv(input,reference);
@@ -246,7 +246,11 @@ static class Fighter {
             var (names,data)=Read(baseline.Files[src+".uasset"].Read(),65);
             var (links,fields)=Read(baseline.Files[wearable+".uasset"].Read(),6);
             V[]? chest=null;
-            if(sex=='F')(names,data,chest)=FighterRig.Extend(input,names,data,hits);
+            ArmourMotion.Binding? motion=null;
+            if(ArmourMotion.Enabled){
+                (names,data,motion)=ArmourMotion.Extend(input,sex,false,names,data,hits,lod,true);
+                if(sex=='F')chest=motion.Chest();
+            }
             int sizeField=7425+data.Length-309878;
             if(!check){
                 Mesh(tree,path,sex,names,data,p,faces,sections,deltas,standalone);
@@ -279,10 +283,12 @@ static class Fighter {
             ValidateMorphOwners(zen,deltas.Count,path);
             Require(zen.AsSpan().IndexOf(data.AsSpan(Insert,sizeField-Insert))>=0 &&
                 zen.AsSpan().IndexOf(data.AsSpan(sizeField+4,309764-7425-4))>=0,"Source rig or render buffers changed");
+            motion?.Check(sk);
+            Require(sk.ReferenceSkeleton.FinalRefBoneInfo.Length==(motion==null?63:66),"Unexpected motion rig");
             if(chest!=null){
                 var actualWeights=FighterRig.Weights(sk);
                 Require(actualWeights.SequenceEqual(chest),"Chest weight readback failed");
-                Require(sk.ReferenceSkeleton.FinalRefBoneInfo.Length==65,"Missing chest joints");
+
             }
             var ordered=sk.MorphTargets!.Select(x=>x.ResolvedObject!.Name.Text).ToArray();
             Require(ordered.Length==(sex=='F'?64:56),"Unexpected active morph count");
@@ -309,7 +315,7 @@ static class Fighter {
             Console.WriteLine($"Identical neutral geometry, max compression error {worst} cm");
             var fit=FighterFit.Measure(provider,sex,p,faces,decoded,label.EndsWith("-JBM"),standalone,chest);
             comparisons.Add(new {original=MeshReport.Describe(source),converted=MeshReport.Describe(sk)});
-            reports.Add(new {body,fit,path,da,neutralGeometryIdentical=true,chestVertices=chest?.Count(v=>v!=V.Zero)??0,slots=Slots(sk),vertices=p.Length,triangles=faces.Length,
+            reports.Add(new {body,fit,path,da,neutralGeometryIdentical=true,motionVertices=motion?.Vertices??0,chestVertices=chest?.Count(v=>v!=V.Zero)??0,slots=Slots(sk),vertices=p.Length,triangles=faces.Length,
                 maxErrorCm=worst,morphs=deltas.ToDictionary(x=>x.Key,x=>x.Value.Max(v=>v.Length()))});
         }
         if(check){

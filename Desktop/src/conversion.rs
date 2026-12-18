@@ -221,6 +221,7 @@ pub fn convert(
     mode: &str,
     ids: &[String],
     url: &str,
+    jiggle: bool,
     mut progress: impl FnMut(u8, &str),
 ) -> Result<(PathBuf, Value), String> {
     input.check(body, mode)?;
@@ -270,6 +271,7 @@ pub fn convert(
         )
         .env("JAC_BODY", body)
         .env("JAC_MODE", mode)
+        .env("JAC_JIGGLE", if jiggle { "1" } else { "0" })
         .env("JAC_SOURCE_URL", url)
         .env("JAC_SELECTION", json!(ids).to_string())
         .env(
@@ -426,9 +428,9 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
         {
             return Err("Could not verify the Fighter Torso 1.0.0 Iron Armour bindings.".into());
         }
-        let profile = root.join("private/Female-Chest-v1.bin");
+        let profile = root.join("private/Motion-v1.bin");
         if hash(&profile).ok().as_deref()
-            != Some("56D005A55C7A064E23C631D4164BA1CAC2F1273DC5AAC3ED5B9D40B75D43A357")
+            != Some("CE1DFC41B2A59CFEE8D6DEC9292C284C9208261F6E226D6DE93882104AF706D6")
         {
             return Err(
                 "Iron Armour detected. The matching local JBM rig profile is missing or changed."
@@ -480,7 +482,7 @@ mod checks {
         let item = inspect(&root, path).unwrap();
         if item.piece == Piece::Batch {
             assert_eq!(item.batch["items"].as_array().unwrap().len(), 52);
-            assert_eq!(item.batch["eligible"], 27);
+            assert_eq!(item.batch["eligible"], 41);
             assert!(item.check("Vanilla", "Standalone").is_ok());
             assert!(item.check("Vanilla", "MeshOnly").is_ok());
             assert!(item.check("RBBB", "AddOn").is_err());
@@ -500,6 +502,7 @@ mod checks {
             "MeshOnly",
             &ids,
             "",
+            true,
             |pct, label| {
                 assert!(pct >= last && !label.is_empty());
                 last = pct;
@@ -515,7 +518,7 @@ mod checks {
         }
         assert_eq!(
             pairs.as_array().unwrap().len(),
-            if item.piece == Piece::Batch { 22 } else { 2 }
+            if item.piece == Piece::Batch { 34 } else { 2 }
         );
         println!("{}", zip.display());
     }
