@@ -1,10 +1,10 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const FIGHTER: &str = "TikoOSRS_FighterTorso";
 const STEEL: &str = "RSHCRBBB3_P";
@@ -22,6 +22,7 @@ pub struct Input {
     pub full: bool,
     license: Option<PathBuf>,
     review: Value,
+    details: Value,
     batch: Value,
 }
 
@@ -33,7 +34,7 @@ impl Input {
             Piece::Fighter => ("Fighter Torso", "Vanilla"),
             Piece::Steel => ("Steel Armour chest", "RBBB"),
         };
-        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full,"batch":self.batch,"files":self.review["files"]})
+        json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full,"batch":self.batch,"details":self.details,"files":self.review["files"]})
     }
     pub fn set_license(&mut self, root: &Path, license: Option<PathBuf>) -> Result<(), String> {
         let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
@@ -123,6 +124,7 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
                 full: true,
                 license: None,
                 review: Value::Null,
+                details: Value::Null,
                 batch,
             });
         }
@@ -158,6 +160,7 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
             full: true,
             license: None,
             review: Value::Null,
+            details: Value::Null,
             batch: Value::Null,
         });
     }
@@ -188,7 +191,7 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
     let piece =
         match hash(&path.with_extension("utoc"))?.as_str() {
             "B9F5000785F7712B2DCF876FA945EAB70218A59D5FE2B1AE62CFB0E1246E45E8" => Piece::Fighter,
-            "2B0B9686F3F9E027F66FE7939C50646433A04ABC28A0CA110B8FBA847CD87639" => Piece::Steel,
+            "3BA6145311CD9BFA6FC1E088B3E3580B8C73ECA3ACF29EA9481F3F7B30297B91" => Piece::Steel,
             _ => return Err(
                 "This build supports the original Fighter Torso 1.0.0 and RBBB 3 Steel chest only."
                     .into(),
@@ -206,6 +209,7 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
         full,
         license: None,
         review: Value::Null,
+        details: Value::Null,
         batch: Value::Null,
     })
 }
@@ -217,7 +221,8 @@ pub fn convert(
     mode: &str,
     ids: &[String],
     url: &str,
-) -> Result<PathBuf, String> {
+    mut progress: impl FnMut(u8, &str),
+) -> Result<(PathBuf, Value), String> {
     input.check(body, mode)?;
     if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Use a full mod page URL without spaces.".into());
@@ -243,7 +248,7 @@ pub fn convert(
     {
         return Err("PowerShell 7 moved. Run Build.ps1 again.".into());
     }
-    let response = Command::new(runner)
+    let mut child = Command::new(runner)
         .creation_flags(HIDE)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
         .arg(root.join("Desktop/Convert.ps1"))
@@ -273,29 +278,62 @@ pub fn convert(
         )
         .env_remove("JBM_GAME_TOC")
         .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
         .map_err(|_| "Could not start the local converter.")?;
-    let out = String::from_utf8_lossy(&response.stdout);
-    let err = String::from_utf8_lossy(&response.stderr);
-    if !response.status.success() {
+    let stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.take(1024 * 1024).read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let mut output = None;
+    for line in io::BufReader::new(child.stdout.take().unwrap())
+        .split(b'\n')
+        .map_while(Result::ok)
+    {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        if let Some(path) = text.strip_prefix("JAC_OUTPUT=") {
+            output = Some(PathBuf::from(path));
+        }
+        if let Some((n, label)) = text
+            .strip_prefix("JAC_PROGRESS=")
+            .and_then(|s| s.split_once('|'))
+        {
+            if let Ok(percent @ 1..=99) = n.parse::<u8>() {
+                progress(percent, label);
+            }
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|_| "Could not check converter status.")?;
+    let err = errors.join().unwrap_or_default();
+    if !status.success() {
         let msg = err
             .lines()
             .find_map(|s| s.strip_prefix("JAC_ERROR="))
             .unwrap_or("Conversion failed. Check the original mod and local tools.");
         return Err(msg.chars().take(156).collect());
     }
-    let zip = out
-        .lines()
-        .find_map(|s| s.strip_prefix("JAC_OUTPUT="))
-        .map(PathBuf::from)
-        .ok_or("No verified ZIP was returned.")?;
+    let zip = output.ok_or("No verified ZIP was returned.")?;
     if !zip.is_file()
         || !zip.starts_with(root.join(".work"))
         || zip.extension().is_none_or(|e| e != "zip")
     {
         return Err("Unexpected output location.".into());
     }
-    Ok(zip)
+    let bytes =
+        fs::read(zip.with_file_name("comparison.json")).map_err(|_| "Missing mesh comparison.")?;
+    let comparison: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid mesh comparison.")?;
+    if !comparison.as_array().is_some_and(|pairs| !pairs.is_empty()) {
+        return Err("No converted meshes found.".into());
+    }
+    Ok((zip, comparison))
 }
 
 #[cfg(test)]
@@ -309,6 +347,7 @@ mod tests {
             full: false,
             license: None,
             review: Value::Null,
+            details: Value::Null,
             batch: Value::Null,
         };
         assert!(file.check("Vanilla", "AddOn").is_ok());
@@ -390,6 +429,24 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
             );
         }
     }
+    if item.piece != Piece::Batch {
+        let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
+            .creation_flags(HIDE)
+            .arg("--piece-details")
+            .arg(&item.path)
+            .arg(if item.piece == Piece::Steel {
+                "Steel"
+            } else {
+                "Fighter"
+            })
+            .output()
+            .map_err(|_| "Cannot start the mesh reader.")?;
+        if !result.status.success() {
+            return Err("Could not verify the original mesh and skeleton. Check the source trio and game mapping.".into());
+        }
+        item.details =
+            serde_json::from_slice(&result.stdout).map_err(|_| "Invalid mesh details.")?;
+    }
     item.set_license(root, None)?;
     Ok(item)
 }
@@ -428,7 +485,17 @@ mod checks {
             .filter(|r| r["convert"] == true)
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
-        let zip = convert(&root, &item, "Vanilla", "AddOn", &ids, "").unwrap();
+        let mut last = 0;
+        let (zip, pairs) = convert(&root, &item, "Vanilla", "AddOn", &ids, "", |pct, label| {
+            assert!(pct >= last && !label.is_empty());
+            last = pct;
+        })
+        .unwrap();
+        assert_eq!(last, 96);
+        assert_eq!(
+            pairs.as_array().unwrap().len(),
+            if item.piece == Piece::Batch { 22 } else { 2 }
+        );
         println!("{}", zip.display());
     }
 }

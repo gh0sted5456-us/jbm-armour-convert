@@ -73,6 +73,7 @@ static class MeshSwap {
             pairs=info.RootElement.GetProperty("meshes").Deserialize<Dictionary<string,string>>()!;
         }
         Require(pairs.Count>=2 && pairs.Count%2==0 && pairs.Count<=(code=="FighterTorso"?2:code=="Ahrims"?8:4),"Incomplete replacement map");
+        var comparisons=new List<object>();
         foreach(var (key,value) in pairs){
             Require(Regex.IsMatch(key,@"^/Game/Mods/TikoOSRS/Armour/\w+/[FM]_MED/SK_[FM]_MED_(BODY|LEGS)_\w+$") &&
                 value.StartsWith("/Game/JBM/Providers/v1/"),"Invalid replacement path");
@@ -92,6 +93,7 @@ static class MeshSwap {
             var old=src.LoadPackageObject<USkeletalMesh>(k);
             var actual=output.LoadPackageObject<USkeletalMesh>(k);
             var target=donor.LoadPackageObject<USkeletalMesh>(d);
+            comparisons.Add(new {original=MeshReport.Describe(old),converted=MeshReport.Describe(actual)});
             var pkg=(IoPackage)output.LoadPackage(k);
             Require(pkg.Name==key && actual.Name==old.Name && actual.Skeleton!.ResolvedObject!.GetPathName()==old.Skeleton!.ResolvedObject!.GetPathName(),"Wrong mesh identity or skeleton");
             string[] Slots(USkeletalMesh mesh)=>mesh.SkeletalMaterials.Select(m=>m.MaterialInterface!.ResolvedObject!.GetPathName()).ToArray();
@@ -110,6 +112,7 @@ static class MeshSwap {
                 Require(dep!=null&&dep.ExportMap.Any(x=>x.PublicExportHash==pkg.ImportedPublicExportHashes![link.ImportedPublicExportHashIndex]),"Import failed "+key);
             }
         }
+        if(output!=null)MeshReport.Save(work,comparisons,"replacement.json");
         Console.WriteLine($"{code} — {pairs.Count} mesh replacements "+(output==null?"prepared":"verified"));
     }
 }

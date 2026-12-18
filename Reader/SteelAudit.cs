@@ -65,6 +65,7 @@ static class SteelAudit {
         Console.WriteLine($"{packages.Count} packages, {imports} resolved dependencies, {links} public exports");
         string item=properties[SteelPackage.Item];
         Require(item.Contains(SteelPackage.Persistence)&&item.Contains(SteelPackage.Internal)&&item.Contains("Steel Body (JACS)"),"Item identity");
+        var comparisons=new List<object>();
         foreach(var sex in new[]{"Female","Male"}){
             string da="DA_JBM_JACS_SteelArmour_Body_"+sex;
             string meshName="SK_JBM_JACS_"+sex[0]+"_SteelArmour_Body";
@@ -75,6 +76,7 @@ static class SteelAudit {
             Require(slots.SequenceEqual(Enumerable.Range(0,7).Select(i=>"MI_JBM_JACS_34_0"+i)),"Material slots");
             foreach(string slot in slots)Require(properties[slot].Contains("M_JBM_JACS"),"Material parent");
             Require(mesh.LODModels!.Length==4,"Missing LODs");
+            comparisons.Add(new {sex,converted=MeshReport.Describe(mesh)});
             if(sex=="Male")continue;
             string[] names=mesh.MorphTargets!.Select(x=>x.ResolvedObject!.Name.Text).ToArray();
             Require(names.Order().SequenceEqual(proof.names.Order()),"Active morphs");
@@ -132,5 +134,6 @@ static class SteelAudit {
                 maxMorphErrorCm=worst,gameLaunched=false,installed=false};
             File.WriteAllText(Path.Combine(job,label+".json"),System.Text.Json.JsonSerializer.Serialize(report,new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         }
+        if(label=="Steam")MeshReport.Save(job,comparisons);
     }
 }

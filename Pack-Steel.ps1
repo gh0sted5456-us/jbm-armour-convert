@@ -18,6 +18,7 @@ $job="$PWD/.work/Steel/$id"
 $mod="$job/stage/JACSteel"
 $toc="$mod/paks/JACSteel/JACSteel_P.utoc"
 Write-Output $job
+if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=32|Writing morph targets')}
 & $exe --write-steel $Proof $id
 if($LASTEXITCODE){throw 'Writer failed'}
 & $rt to-zen --version UE5_6 "$job/tree" $toc
@@ -25,6 +26,7 @@ if($LASTEXITCODE){throw 'IoStore conversion failed'}
 & $rt verify $toc
 if($LASTEXITCODE){throw 'IoStore integrity failed'}
 & ./Tools/Test-ManagedPackageOwnership.ps1 -ModRoot $mod -Output "$job/ownership.json"
+if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=68|Scanning converted meshes on both builds')}
 foreach($platform in 'Steam','GamePass'){
  foreach($jbm in $false,$true){
   if($jbm -and !$WithInstalledMods){continue}

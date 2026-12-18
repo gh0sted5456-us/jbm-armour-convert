@@ -20,6 +20,27 @@ foreach($slot in @{Torso=14;Legs=13;Head=23;Cape=2}.GetEnumerator()){
     $rows=@($scan.items|Where-Object slot -eq $slot.Key)
     if($rows.Count -ne $slot.Value -or @($rows|Where-Object {$_.convert -ne ($_.slot -in 'Torso','Legs')}).Count){throw 'Slot filtering failed'}
 }
+if($null -ne $scan.details){
+    if(@($scan.items|Where-Object slotSource -ne 'Game item').Count){throw 'Unexpected slot evidence'}
+    $pairs=@(Get-Content "$Job/comparison.json" -Raw|ConvertFrom-Json)
+    if($pairs.Count -ne $meshTotal){throw 'Incorrect number of comparisons'}
+    foreach($row in $scan.items){
+        foreach($link in $row.female,$row.male){
+            $before=$scan.details.$link
+            if(!$before.mesh -or !$before.skeleton){throw "Missing original link $link"}
+            if($row.id -cnotin $selection.id){continue}
+            $matchesForLink=@($pairs|Where-Object {$_.original.mesh -ceq $before.mesh})
+            $after=$matchesForLink[0].converted
+            if($matchesForLink.Count -ne 1 -or $before.skeleton -cne $after.skeleton -or !$after.morphs.Count -or
+               $before.vertices -ne $after.vertices -or $before.lods -ne $after.lods -or $before.materials.Count -ne $after.materials.Count){
+                throw "Unexpected mesh comparison $link"
+            }
+            if($meshOnly -and ($before.mesh -cne $after.mesh -or (Compare-Object $before.materials $after.materials -SyncWindow 0))){
+                throw "Original mesh or materials changed $link"
+            }
+        }
+    }
+}
 function Get-EntryHash($Entry){
     $s=$Entry.Open()
     try{[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($s))}finally{$s.Dispose()}

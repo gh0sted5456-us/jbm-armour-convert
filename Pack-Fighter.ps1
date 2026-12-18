@@ -38,6 +38,7 @@ if([IO.Path]::GetExtension($TrioMember) -eq '.zip'){
 $modeFlags=@()
 if($standalone){$modeFlags+='--standalone'}
 Write-Output $job
+if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=32|Writing morph targets')}
 & $exe $TrioMember --fighter $id @modeFlags
 if($LASTEXITCODE){throw 'Writer failed'}
 Export-FighterMaterials $job $TrioMember $rt $standalone
@@ -111,6 +112,7 @@ if($standalone){
     } | ConvertTo-Json -Depth 6 | Set-Content "$assets/10-items.jsonc" -Encoding utf8NoBOM
 }
 & ./Tools/Test-ManagedPackageOwnership.ps1 -ModRoot $mod -Output "$job/ownership.json"
+if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=68|Scanning converted meshes on both builds')}
 foreach($platform in 'Steam','GamePass'){
  foreach($jbm in $false,$true){
   if($jbm -and !$WithInstalledMods){continue}

@@ -22,7 +22,12 @@ $inputs="$job/inputs"
 $legacy="$job/legacy"
 $version='0.5.0-private'
 $approved=(Get-FileHash ./license-jonesing4space.txt).Hash
+function Send-BatchProgress([int]$Percent,[string]$Stage){
+    if($env:JAC_PROGRESS -eq '1'){[Console]::WriteLine("JAC_PROGRESS=$Percent|$Stage")}
+}
+Send-BatchProgress 6 'Reading equipment slots and mesh links'
 $scan=& $exe --scan-zip $ZipPath|ConvertFrom-Json
+if($scan.warning){throw $scan.warning}
 if($LASTEXITCODE -or !$scan.supported){throw 'Unsupported batch. Use the complete, unmodified TikoMods 1.0.0 ZIP.'}
 $sourceHash=(Get-FileHash -LiteralPath $ZipPath).Hash
 if($sourceHash -cne 'B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055'){throw 'Archive changed'}
@@ -75,10 +80,14 @@ function Write-ArmourMaterials([string]$Work,[string]$Legacy){
 
 $archive=[IO.Compression.ZipFile]::OpenRead($ZipPath)
 try{
+    $finished=0
+    Send-BatchProgress 14 'Checking sources and preparing modules'
     # Dedicated Fighter recipe remains identical for a folder or a batch.
     if($hasFighter){
+    Send-BatchProgress 16 'Converting Fighter Torso'
     $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $donorMode -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
     $fighterJob=$fighter[0]
+    $finished++
     $fighterId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
     Copy-Item -LiteralPath "$fighterJob/stage/$fighterId" -Destination "$stage/$fighterId" -Recurse
     }
@@ -109,6 +118,8 @@ try{
     foreach($group in $others){
         $module=$group.Name
         $piece=$module.Substring(9)
+        Send-BatchProgress (17+58*$finished/$groups.Count) "Converting $piece"
+        $finished++
         $work="$job/$piece"
         $alias="JAC$piece"
         $id=if($standalone){$module}else{$alias}
@@ -169,6 +180,7 @@ try{
         $metadata|ConvertTo-Json -Depth 30|Set-Content "$mod/mod.json" -Encoding utf8NoBOM
         $items|ConvertTo-Json -Depth 30|Set-Content "$mod/assets/10-items.jsonc" -Encoding utf8NoBOM
         }
+        Send-BatchProgress (12+58*$finished/$groups.Count) "Checking $piece on both game builds"
         foreach($platform in 'Steam','GamePass'){
             foreach($jbm in $false,$true){
                 if($jbm -and !$WithInstalledMods){continue}
@@ -181,7 +193,10 @@ try{
         }
     }
     if($meshOnly){
+        $replaced=0
         foreach($group in $groups){
+            Send-BatchProgress (75+12*$replaced/$groups.Count) "Replacing meshes in $($group.Name.Substring(9))"
+            $replaced++
             $alias=if($group.Name -eq 'TikoOSRS_FighterTorso'){$fighterId}else{"JAC"+$group.Name.Substring(9)}
             Write-MeshReplacement $archive $group.Name "$stage/$alias/paks/$alias/$($alias)_P.utoc" $finalStage
         }
@@ -224,6 +239,24 @@ foreach($group in $others){
         $allPaths[$p.id]=$p.path
     }
 }
+Send-BatchProgress 88 'Comparing original and cooked meshes'
+$pairs=@(foreach($group in $groups){
+    $code=$group.Name.Substring(9)
+    $report=if($meshOnly){"$job/$code/replacement.json"}elseif($code -eq 'FighterTorso'){"$fighterJob/comparison.json"}else{"$job/$code/comparison.json"}
+    Get-Content -LiteralPath $report -Raw|ConvertFrom-Json
+})
+if($pairs.Count -ne $meshCount){throw 'Incomplete comparison scan.'}
+foreach($row in $selection){
+    foreach($asset in $row.female,$row.male){
+        $original=$scan.details.$asset
+        $match=@($pairs|Where-Object {$_.original.mesh -ceq $original.mesh})
+        if(!$original.mesh -or $match.Count -ne 1 -or $match[0].original.skeleton -cne $original.skeleton -or !$match[0].converted.morphs.Count){
+            throw "Mesh comparison failed for $asset"
+        }
+    }
+}
+ConvertTo-Json -InputObject $pairs -Depth 12 |Set-Content "$job/comparison.json" -Encoding utf8NoBOM
+Send-BatchProgress 92 'Verifying notices and packing ZIP'
 $guide=@(
     "TikoMods 1.0.0 — JBM $Mode | Private test only. Do not redistribute."
     "Close Dragonwilds first. Extract the RuneSchema folder into ue4ss/Mods."

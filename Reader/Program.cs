@@ -38,7 +38,7 @@ internal static class Program
         static string Stem(string f) => Path.ChangeExtension(f,null)!;
     }
 
-    static DefaultFileProvider Open(string toc, string map, string? mod=null,bool jbm=false,string? extra=null,bool fighterOnly=false) {
+    internal static DefaultFileProvider Open(string toc, string map, string? mod=null,bool jbm=false,string? extra=null,bool fighterOnly=false,Action<DefaultFileProvider>? register=null) {
         var provider = new DefaultFileProvider(Path.GetDirectoryName(toc)!,SearchOption.TopDirectoryOnly,
             new VersionContainer(EGame.GAME_UE5_6), StringComparer.OrdinalIgnoreCase);
         provider.MappingsContainer = new FileUsmapTypeMappingsProvider(map);
@@ -57,10 +57,27 @@ internal static class Program
                     provider.RegisterVfs(companion);
         }
         if(extra!=null)provider.RegisterVfs(extra+".utoc");
+        register?.Invoke(provider);
         provider.Mount();
         if(mod!=null) Require(provider.MountedVfs.Any(x=>Path.GetFileName(x.Name).Equals(Path.GetFileName(mod)+".utoc",StringComparison.OrdinalIgnoreCase)),
             "Could not mount selected IoStore. Check encryption, compression and companion files.");
         return provider;
+    }
+
+    static (string toc,string map) GameFiles(string input,bool gdk) {
+        var toc=Environment.GetEnvironmentVariable("JBM_GAME_TOC")??(gdk?
+            @"D:\XboxGames\RuneScape- Dragonwilds\Content\RSDragonwilds\Content\Paks\RSDragonwilds-WinGDK.utoc":
+            @"D:\Program Files (x86)\Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc");
+        var map=Path.Combine(input,"Luminance.usmap");
+        Require(File.Exists(toc)&&Hash(toc)==(gdk?"E83A5C4C0E37E7E0D8214513C8A6D247EFB8733B564AD01D946345EA3B67032F":"B72F11255E9B79244450AEBE1273EA17F992B42A14E56211BBAD7DCF168107F1"),
+            "Missing or unsupported game build. Check JBM_GAME_TOC and the selected storefront.");
+        Require(File.Exists(map)&&Hash(map)=="847629738B7B35D713E2FAABF3B6A6042D631BF3F23F1E840FF537D1E843A408",
+            "Missing or mismatched build mapping. Supply the verified private/Luminance.usmap.");
+        var oodle=Environment.GetEnvironmentVariable("JBM_OODLE")??@"D:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll";
+        Require(File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
+        Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
+        OodleHelper.Initialize(oodle);
+        return (toc,map);
     }
 
     static int Main(string[] args) {
@@ -80,8 +97,39 @@ internal static class Program
                 RigAudit.Identify(args[0]);
                 return 0;
             }
-            if(args.Length==2 && args[0]=="--scan-zip"){
-                TikoBatch.Scan(args[1]); return 0;
+            if(args[0]=="--scan-zip" && (args.Length==2 || args.Length==3 && args[2]=="--gamepass")){
+                var dir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private"));
+                EquipmentSlots? slots=null;
+                string? warning=null;
+                string game="",mapping="";
+                try {
+                    (game,mapping)=GameFiles(dir,args.Length==3);
+                    using var baseGame=Open(game,mapping);
+                    slots=new EquipmentSlots(baseGame);
+                } catch(Exception e) {
+                    warning="Game slot lookup unavailable. "+e.Message;
+                }
+                TikoBatch.Scan(args[1],slots,warning,game,mapping); return 0;
+            }
+            if(args.Length==3 && args[0]=="--piece-details"){
+                var dir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private"));
+                var (game,mapping)=GameFiles(dir,false);
+                bool steel=args[2]=="Steel";
+                if(!steel&&Path.GetExtension(args[1]).Equals(".zip",StringComparison.OrdinalIgnoreCase)){
+                    RigAudit.Identify(args[1],true);
+                    using var zip=System.IO.Compression.ZipFile.OpenRead(args[1]);
+                    var containers=new MeshReport.Containers();
+                    foreach(var entry in zip.Entries)containers.Visit(entry.FullName,entry.Length,entry.Open);
+                    using var pinned=Open(game,mapping,register:p=>Require(containers.Register(p,"TikoOSRS_FighterTorso"),"Unexpected Fighter input"));
+                    MeshReport.Single(pinned,args[1],false);
+                }else{
+                    string stem=Discover(args[1]).Single();
+                    if(!steel)Fighter.Pin(stem);
+                    else Proof.Pin(stem);
+                    using var provider=Open(game,mapping,stem);
+                    MeshReport.Single(provider,args[1],steel);
+                }
+                return 0;
             }
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
@@ -95,18 +143,7 @@ internal static class Program
             var tmp=Directory.CreateDirectory(Path.Combine(root,".work","tmp")).FullName;
             foreach(var key in new[]{"TEMP","TMP","TMPDIR"})Environment.SetEnvironmentVariable(key,tmp);
             var input=Path.Combine(root,"private");
-            var toc=Environment.GetEnvironmentVariable("JBM_GAME_TOC")??(gdk?
-                @"D:\XboxGames\RuneScape- Dragonwilds\Content\RSDragonwilds\Content\Paks\RSDragonwilds-WinGDK.utoc":
-                @"D:\Program Files (x86)\Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc");
-            var map=Path.Combine(input,"Luminance.usmap");
-            Require(File.Exists(toc)&&Hash(toc)==(gdk?"E83A5C4C0E37E7E0D8214513C8A6D247EFB8733B564AD01D946345EA3B67032F":"B72F11255E9B79244450AEBE1273EA17F992B42A14E56211BBAD7DCF168107F1"),
-                "Missing or unsupported game build. Check JBM_GAME_TOC and the selected storefront.");
-            Require(File.Exists(map)&&Hash(map)=="847629738B7B35D713E2FAABF3B6A6042D631BF3F23F1E840FF537D1E843A408",
-                "Missing or mismatched build mapping. Supply the verified private/Luminance.usmap.");
-            var oodle=Environment.GetEnvironmentVariable("JBM_OODLE")??@"D:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll";
-            Require(File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
-            Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
-            OodleHelper.Initialize(oodle);
+            var (toc,map)=GameFiles(input,gdk);
             if(args.Contains("--capture-fighter-weights")){
                 using var loaded=Open(toc,map,null,true,null,true);
                 FighterRig.Capture(loaded,input);
@@ -147,7 +184,7 @@ internal static class Program
                 var stem=stems.Single();
                 using var source=Open(toc,map,stem);
                 using var result=args.Length>=4?Open(toc,map,stem,args.Contains("--with-jbm"),Discover(args[3]).Single(),true):null;
-                TikoBatch.Run(source,result,body,input,batchRoot,stem,(gdk?"GamePass":"Steam")+(args.Contains("--with-jbm")?"-JBM":""));
+                TikoBatch.Run(new EquipmentSlots(stock),source,result,body,input,batchRoot,stem,(gdk?"GamePass":"Steam")+(args.Contains("--with-jbm")?"-JBM":""));
                 return 0;
             }
             if(fighter){
@@ -178,16 +215,19 @@ internal static class Program
             Directory.CreateDirectory(outDir);
             Console.WriteLine(outDir);
             Console.WriteLine(proof?"Checking the original female RBBB Steel chest...":"Scanning armour candidates...");
+            var equipment=new EquipmentSlots(stock);
             var matches=0;
             var rows=new List<object>();
             var errors=new List<string>();
             foreach (var stem in stems) {
                 using var p=Open(toc,map,stem);
                 var vfs=p.MountedVfs.Single(v=>Path.GetFileName(v.Name).Equals(Path.GetFileName(stem)+".utoc",StringComparison.OrdinalIgnoreCase));
-                var keys=vfs.Files.Keys.Where(k=>Regex.IsMatch(k, @"/Armou?r/(?:[^/]+/)+SK_[^/]+\.uasset$", RegexOptions.IgnoreCase)).Order();
+                var keys=vfs.Files.Keys.Where(k=>equipment.Mesh(k) is "Torso" or "Legs" || Regex.IsMatch(k, @"/Armou?r/(?:[^/]+/)+SK_[^/]+\.uasset$", RegexOptions.IgnoreCase)).Order();
                 foreach(var key in keys) {
                     var name=Path.GetFileNameWithoutExtension(key);
-                    if(!Regex.IsMatch(name,@"_(BODY|LEGS|PANTS|TOP|LOWERHALF|UPPERHALF)(_|$)",RegexOptions.IgnoreCase) ||
+                    string? slot=equipment.Mesh(key);
+                    if(slot is "Head" or "Cape" or "Conflict" or "Other")continue;
+                    if((slot==null && !Regex.IsMatch(name,@"_(BODY|LEGS|PANTS|TOP|LOWERHALF|UPPERHALF)(_|$)",RegexOptions.IgnoreCase)) ||
                         Regex.IsMatch(name,@"(nude|naked|bare|head|face|hair|feet|skin|bodybase)",RegexOptions.IgnoreCase)) continue;
                     try {
                         Require(p.Files[key]==vfs.Files[key],"Package shadowed by another container.");
@@ -200,7 +240,7 @@ internal static class Program
                         bool steel=key.EndsWith("/Armour/F_RB3/SteelArmour_01/SK_F_MED_BODY_SteelArmour_01.uasset",StringComparison.OrdinalIgnoreCase);
                         var sections=mesh.LODModels!.Select(l=>new {l.NumVertices,triangles=l.Indices!.Length/3,
                             sections=l.Sections.Select(s=>new {s.MaterialIndex,s.NumTriangles,s.NumVertices,s.MaxBoneInfluences}).ToArray()}).ToArray();
-                        rows.Add(new {container=Path.GetFileName(stem),key,slots,sections,cloth,mixed,
+                        rows.Add(new {container=Path.GetFileName(stem),key,slot,slotSource=slot==null?"Name hint":"Game mesh reference",slots,sections,cloth,mixed,
                             bones=mesh.ReferenceSkeleton.FinalRefBoneInfo.Length, skeleton=mesh.Skeleton?.ResolvedObject?.GetPathName(),
                             status=cloth?"unsupported cloth":mixed?"review embedded skin":steel?"Steel candidate":"inventory only"});
                         if(steel && proof) {
@@ -209,6 +249,7 @@ internal static class Program
                             Require(++matches==1,"Multiple Steel chest candidates. Select one trio.");
                             Console.WriteLine($"Steel {key} {sections[0].triangles} triangles");
                             Proof.Run(mesh,body,input,outDir,stem);
+                            File.WriteAllText(Path.Combine(outDir,"source-mesh.json"),JsonSerializer.Serialize(MeshReport.Describe(mesh)));
                             File.WriteAllText(Path.Combine(outDir,"notice-source.txt"),Path.GetFullPath(args[0]));
                         }
                     } catch(Exception e) { errors.Add(key+" — "+e.Message); }

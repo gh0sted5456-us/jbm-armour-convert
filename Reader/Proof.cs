@@ -97,10 +97,14 @@ static class Proof {
         for(int i=0;i<q.Length;i++)q[i]=V.Lerp(q[i],original[i],Math.Clamp((Math.Abs(original[i].X)-51)/5,0,1));
         return q;
     }
-    public static void Run(USkeletalMesh mesh,USkeletalMesh body,string input,string output,string stem) {
+    internal static (string[],string[]) Pin(string stem){
         string[] source={stem+".pak",stem+".utoc",stem+".ucas"};
         var hashes=source.Select(Hash).ToArray();
         Require(hashes.SequenceEqual(new[]{"75E7144577253917F6DA7312EF5E585B12FB728226A22B0938323751A6B555CD","3BA6145311CD9BFA6FC1E088B3E3580B8C73ECA3ACF29EA9481F3F7B30297B91","2B0B9686F3F9E027F66FE7939C50646433A04ABC28A0CA110B8FBA847CD87639"}),"Unrecognised RBBB revision. Steel proof requires the verified original trio.");
+        return (source,hashes);
+    }
+    public static void Run(USkeletalMesh mesh,USkeletalMesh body,string input,string output,string stem) {
+        var (source,hashes)=Pin(stem);
         var reference=new Reference(input);
         var l=mesh.LODModels![0];
         var original=Points(l);var tris=Faces(l);

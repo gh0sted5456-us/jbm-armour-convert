@@ -12,8 +12,8 @@ static class TikoBatch {
     const string ZipHash="B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055";
     const string Original="/Game/Mods/TikoOSRS/";
     static readonly string[] Modules=["Bandos","DragonArmour","MetalArmour","Ahrims","FighterTorso"];
-    record Item(string module,string id,string name,string slot,string female,string male,bool convert);
-    static IEnumerable<Item> ReadItems(string module,Stream stream) {
+    record Item(string module,string id,string name,string slot,string slotSource,string clone,string female,string male,bool convert);
+    static IEnumerable<Item> ReadItems(EquipmentSlots? index,string module,Stream stream) {
         using var doc=JsonDocument.Parse(stream,new JsonDocumentOptions {CommentHandling=JsonCommentHandling.Skip,AllowTrailingCommas=true});
         if(doc.RootElement.ValueKind!=JsonValueKind.Object)yield break;
         foreach(var prop in doc.RootElement.EnumerateObject()){
@@ -23,20 +23,24 @@ static class TikoBatch {
             string f=Field("FemaleMeshData"),m=Field("MaleMeshData");
             string handle=row.TryGetProperty("WearableEquipmentDataTableRowHandle",out var table)&&table.ValueKind==JsonValueKind.Object&&table.TryGetProperty("RowName",out var rn)?rn.ToString():"";
             if(f==""&&m==""&&handle==""&&!row.TryGetProperty("$WearableBridge",out _))continue;
-            string slot=handle.Contains("Armour_Body_")?"Torso":handle.Contains("Armour_Legs_")?"Legs":handle.Contains("Armour_Head_")?"Head":handle.StartsWith("Cape_")?"Cape":"Other";
-            yield return new(module,prop.Name,Field("Name") is {Length:>0} label?label:prop.Name.Split('.').Last(),slot,f,m,
-                slot is "Torso" or "Legs" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
+            var match=EquipmentSlots.Resolve(index,row,Field("$Clone"),f,m,handle);
+            string slot=match.Slot;
+            yield return new(module,prop.Name,Field("Name") is {Length:>0} label?label:prop.Name.Split('.').Last(),slot,match.Source,Field("$Clone"),f,m,
+                match.Verified && slot is "Torso" or "Legs" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
         }
     }
-    public static void Scan(string path){
+    public static void Scan(string path,EquipmentSlots? index,string? warning,string game,string mapping){
         var modules=new SortedSet<string>();
         var rows=new List<Item>();
         int budget=16*1024*1024,visited=0;
         int malformed=0;
         bool folder=Directory.Exists(path);
+        using var archive=folder?null:ZipFile.OpenRead(path);
+        var containers=new MeshReport.Containers();
         void Visit(string name,long length,Func<Stream> open){
             Require(++visited<=20000,"Too many files in this mod.");
             name=name.Replace('\\','/');
+            containers.Visit("/"+name,length,open);
             var hit=Regex.Match(name,@"(?:^|/)([^/]+)/(mod\.json|assets/.+\.jsonc?)$",RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
             if(!hit.Success)return;
             string module=hit.Groups[1].Value;
@@ -49,7 +53,7 @@ static class TikoBatch {
             stream.ReadExactly(bytes);
             Require(stream.ReadByte()==-1,"Definition size mismatch");
             try{
-                var found=ReadItems(module,new MemoryStream(bytes)).ToArray();
+                var found=ReadItems(index,module,new MemoryStream(bytes)).ToArray();
                 Require(rows.Count+found.Length<=3000,"Too many wearable definitions.");
                 rows.AddRange(found);
             }catch(JsonException){malformed++;}
@@ -60,15 +64,35 @@ static class TikoBatch {
             foreach(var f in dir.EnumerateFiles("*",opts))
                 Visit(dir.Name+"/"+Path.GetRelativePath(path,f.FullName),f.Length,f.OpenRead);
         }else{
-            using var archive=ZipFile.OpenRead(path);
-            foreach(var entry in archive.Entries.Where(e=>e.Name.Length!=0))Visit("ZIP/"+entry.FullName,entry.Length,entry.Open);
+            foreach(var entry in archive!.Entries.Where(e=>e.Name.Length!=0))Visit("ZIP/"+entry.FullName,entry.Length,entry.Open);
         }
-        bool supported=!folder&&rows.Count==52&&rows.Count(x=>x.convert)==27&&Hash(path)==ZipHash;
+        bool supported=index!=null&&!folder&&rows.Count==52&&rows.Count(x=>x.convert)==27&&Hash(path)==ZipHash;
+        var details=new Dictionary<string,object>();
+        bool unresolved=false;
+        var known=rows.Select(x=>x.module).Distinct().Where(containers.Has).ToArray();
+        var refs=rows.SelectMany(x=>new[]{x.female,x.male}).Where(s=>s.Length>0).Distinct().ToArray();
+        if(index!=null&&(known.Length>0||refs.Any(index.HasWearable))){
+            var mounted=new HashSet<string>();
+            using var provider=Open(game,mapping,register:p=>{
+                foreach(string module in known)if(containers.Register(p,module))mounted.Add(module);
+            });
+            var allowed=rows.Where(x=>mounted.Contains(x.module)).SelectMany(x=>new[]{x.female,x.male}).ToHashSet();
+            foreach(var asset in refs){
+                if(!index.HasWearable(asset)&&!(allowed.Contains(asset)&&asset.StartsWith(Original,StringComparison.Ordinal)
+                    &&asset.Length<512&&Regex.IsMatch(asset,@"^/[a-zA-Z0-9_/]+\.[a-zA-Z0-9_]+$")))continue;
+                try{details[asset]=MeshReport.Inspect(provider,asset);}
+                catch(Exception){unresolved=true;details[asset]=new{error="Cannot resolve this wearable's skeletal mesh."};}
+            }
+        }
+        if(supported&&(unresolved||refs.Any(asset=>!details.ContainsKey(asset)))){
+            warning="A required mesh reference could not be checked.";
+            supported=false;
+        }
         // The nine metal colourways share one physical mesh pair per slot in this pinned build.
-        Console.WriteLine(JsonSerializer.Serialize(new {supported,modules=modules.Count,wearables=rows.Count,malformed,
-            eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.female,x.male,
+        Console.WriteLine(JsonSerializer.Serialize(new {supported,warning,details,modules=modules.Count,wearables=rows.Count,malformed,
+            eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.slotSource,x.clone,x.female,x.male,
                 shared=supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
-                reason=x.slot is "Head" or "Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
+                reason=x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot is "Head" or "Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
                 convert=supported&&x.convert})}));
     }
 
@@ -87,7 +111,7 @@ static class TikoBatch {
             Require(dep!=null&&dep.ExportMap.Any(e=>e.PublicExportHash==hash),"Missing dependency in "+path);
         }
     }
-    public static void Run(DefaultFileProvider src,DefaultFileProvider? runtime,USkeletalMesh vanilla,string input,string job,string stem,string label){
+    public static void Run(EquipmentSlots equipment,DefaultFileProvider src,DefaultFileProvider? runtime,USkeletalMesh vanilla,string input,string job,string stem,string label){
         string module=Path.GetFileName(stem),code=module["TikoOSRS_".Length..];
         int index=Array.IndexOf(Modules,code);
         Require(index is >=0 and <4,"Unsupported batch module");
@@ -95,7 +119,7 @@ static class TikoBatch {
         string local=$"JBM/JACB{index:D2}/v1/",prefix="/Game/"+local;
         string Remap(string x)=>x.Replace(Original,prefix);
         using var items=File.OpenRead(Path.Combine(work,"items.jsonc"));
-        var rows=ReadItems(module,items).Where(i=>i.convert).ToArray();
+        var rows=ReadItems(equipment,module,items).Where(i=>i.convert).ToArray();
         Require(rows.Length==new[]{2,2,18,4}[index],"Wrong item count");
         var choices=JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(work,"selected.json")))!;
         rows=rows.Where(row=>choices.Contains(row.id,StringComparer.Ordinal)).ToArray();
@@ -103,6 +127,7 @@ static class TikoBatch {
         var meshes=new Dictionary<string,string>();
         var materials=new SortedSet<string>(StringComparer.Ordinal);
         var results=new List<object>();
+        var comparisons=new List<object>();
         foreach(var body in new[]{"Female","Male"}){
             char sex=body[0];
             var reference=new Reference(input,sex=='M');
@@ -111,12 +136,15 @@ static class TikoBatch {
                 string asset=(sex=='F'?item.female:item.male).Split('.')[0];
                 var (links,fields)=Read(src,asset);
                 string part=item.slot=="Torso"?"BODY":"LEGS";
-                string mesh=links.Single(x=>x.StartsWith(Original)&&x.Contains($"/SK_{sex}_MED_{part}_"));
-                string mask=links.Single(x=>x.StartsWith(Original)&&x.EndsWith("_BM"));
+                var sourceWearable=(IoPackage)src.LoadPackage(Key(asset));
+                var meshData=((IPackage)sourceWearable).GetExports().Single();
+                string mesh=EquipmentSlots.SoftLink(meshData,"SoftSkeletalMesh");
+                string mask=EquipmentSlots.SoftLink(meshData,"OpacityMask");
+                Require(mesh.StartsWith(Original)&&mask.StartsWith(Original)&&links.Contains(mesh)&&links.Contains(mask),
+                    "Unexpected mesh or mask reference for "+asset);
                 string dest=$"/Game/JBM/Providers/v1/{body}/Armor/JAC{code}/v1/"+Path.GetFileName(mesh);
                 string MapLink(string x)=>x==mesh?dest:x.StartsWith(Original)&&x.Contains("/MI_")?Remap(x):x;
                 foreach(var path in links.Where(x=>x.StartsWith(Original)&&x.Contains("/MI_")))materials.Add(path);
-                var sourceWearable=(IoPackage)src.LoadPackage(Key(asset));
                 var predicate=sourceWearable.ImportedPackages.Value.Single()!.Name;
                 if(runtime==null){
                     Fighter.Wearable(tree,Remap(asset),dest,links.Select(MapLink).ToArray(),fields,false,true,Path.GetFileName(predicate));
@@ -194,6 +222,7 @@ static class TikoBatch {
                         error=Math.Max(error,decoded.Zip(deltas[ordered[i]],V.Distance).Max());
                     }
                     Require(error<.00018f,"GPU morph error "+error);
+                    comparisons.Add(new {original=MeshReport.Describe(original),converted=MeshReport.Describe(actual)});
                     results.Add(new {dest,vertices=xyz.Length,morphs=ordered.Length,chest=chest?.Count(v=>v!=V.Zero)??0,error});
                 }
             }
@@ -221,6 +250,7 @@ static class TikoBatch {
                 Require(runtime.LoadPackage(Key(path)).GetExports().Single().Properties.Any(t=>t.Name.Text=="bUsedWithMorphTargets"),"Missing material usage");
             }
         }
+        if(runtime!=null&&label=="Steam")MeshReport.Save(work,comparisons);
         if(runtime==null)
             File.WriteAllText(Path.Combine(work,"assets.json"),JsonSerializer.Serialize(new{local,materials,parents,meshes}));
         else

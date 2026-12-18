@@ -17,7 +17,8 @@ enum Message {
     Highlight(bool),
     Inspected(Result<Input, String>),
     Ui(String),
-    Result(Result<PathBuf, String>),
+    Progress(u8,String),
+    Result(Result<(PathBuf,Value), String>),
 }
 fn smoke() -> bool {
     std::env::args_os()
@@ -117,11 +118,12 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             Event::WindowEvent{event:WindowEvent::CloseRequested,..}=>{
                 if busy { send(json!({"state":"wait"})); } else {*flow=ControlFlow::Exit;}
             }
+            Event::UserEvent(Message::Progress(percent,text))=>send(json!({"state":"progress","percent":percent,"text":text})),
             Event::UserEvent(Message::Result(res))=>{
                 busy=false;
                 match res{
-                    Ok(zip)=>{
-                        send(json!({"state":"done","text":zip.file_name().unwrap().to_string_lossy()}));
+                    Ok((zip,pairs))=>{
+                        send(json!({"state":"done","pairs":pairs,"text":zip.file_name().unwrap().to_string_lossy()}));
                         output=Some(zip);
                     },
                     Err(msg)=>error(&msg)
@@ -204,7 +206,9 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                             let (dir,events)=(root.clone(),proxy.clone());
                             output=None;busy=true;send(json!({"state":"busy"}));
                             thread::spawn(move||{
-                                let res=std::panic::catch_unwind(||convert(&dir,&item,&body,&mode,&ids,&url))
+                                let res=std::panic::catch_unwind(||convert(&dir,&item,&body,&mode,&ids,&url,|pct,label|{
+                                    let _=events.send_event(Message::Progress(pct,label.to_owned()));
+                                }))
                                     .unwrap_or_else(|_|Err("The worker stopped. No ZIP was verified.".into()));
                                 let _=events.send_event(Message::Result(res));
                             });

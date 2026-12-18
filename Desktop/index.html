@@ -88,6 +88,20 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 [hidden]{display:none!important}
 @media(max-height:665px),(max-width:870px){main{padding:15px 20px 11px}header{margin-bottom:13px}header>svg{height:40px;width:40px}h1{font-size:24px}#settings{gap:12px;padding:15px}.option{padding:9px 11px}#sourceField{padding-top:10px}#go{height:43px}.layout{gap:15px}.title{padding:15px}footer{margin-top:9px}.slot{font-size:11px}.row{gap:9px;padding-inline:15px}.bar{padding-inline:15px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+#detail{width:min(810px,94vw);max-height:91vh;overflow:hidden;padding:22px}
+#detail .line{margin:0 0 12px}#summary{color:var(--aqua);font-size:12px}
+#piece{flex:1;min-width:0;width:auto}#piece:disabled{opacity:1}
+#detail [aria-pressed=true]{color:var(--aqua);border-color:#79ddcb88;background:#32666159}
+#route{margin:0 0 12px}
+#specs{display:grid;grid-template-columns:104px minmax(0,1fr);font-size:12px;line-height:1.5;max-height:calc(90vh - 190px);overflow:auto;user-select:text}
+#specs.compare{grid-template-columns:104px repeat(2,minmax(0,1fr))}
+#specs div{border-top:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere;padding:8px 9px}
+#specs .key{color:var(--muted);padding-left:0}#specs .heading{font-weight:650}#specs .diff{color:var(--aqua);background:#61c4be0a}
+.row .inspect{font-size:12px;padding:5px 9px;color:#cce5f6}
+.row .sub,.itemName{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#meter{width:100%;height:5px;display:block;border:none;margin:0 0 9px;background:none}
+#meter::-webkit-progress-bar{background:#ffffff1f;border-radius:4px}
+#meter::-webkit-progress-value{background:var(--aqua);border-radius:4px;transition:width .2s}
 </style></head><body>
 <svg id="sky" viewBox="0 0 1100 780" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
 <defs>
@@ -163,8 +177,8 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 <section id="library" hidden>
 <div class="title"><span class="symbol"><svg><use href="#i-pack"/></svg></span><div><h2 id="title"></h2><span class="small" id="sub"></span></div><button id="clear" title="Remove mod" aria-label="Remove mod" class="push"><svg><use href="#i-x"/></svg></button></div>
 <div class="controls"><div class="search"><svg><use href="#i-search"/></svg><input id="query" type="search" placeholder="Find armour or a set" aria-label="Search armour"></div>
-<select id="filter" aria-label="Filter armour"><option value="">All pieces</option><option>Selected</option><option>Compatible</option><option>Torso</option><option>Legs</option><option>Head</option><option>Cape</option><option>Unsupported</option></select></div>
-<div class="bar"><label class="pick"><input id="all" type="checkbox"><span id="allText">Select all</span></label><button id="none">Clear</button><span id="count" class="push"></span></div>
+<select id="filter" aria-label="Filter armour"><option value="">All pieces</option><option>Selected</option><option>Compatible</option><option>Torso</option><option>Legs</option><option>Head</option><option>Cape</option><option>Other</option><option>Unsupported</option></select></div>
+<div class="bar"><label class="pick"><input id="all" type="checkbox"><span id="allText">Select all</span></label><button id="none">Clear</button><button id="compare" hidden>Compare</button><span id="count" class="push"></span></div>
 <div id="list" role="group" aria-label="Armour pieces"></div><p id="nothing" hidden>No matching armour found.</p>
 </section>
 </div>
@@ -186,12 +200,18 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 </div>
 <div style="margin-top:auto">
 <p id="message" role="status" aria-live="polite"></p>
+<progress id="meter" aria-label="Conversion progress" max="100" hidden></progress>
 <button id="go" disabled><span id="verb">Convert</span><svg><use href="#i-arrow"/></svg></button>
 </div>
 </div>
 </section>
 <footer><svg><use href="#i-shield"/></svg>Original files stay untouched<span class="push">JBM is optional for wearing converted armour.</span></footer>
 </main>
+<dialog id="detail" aria-labelledby="detailTitle">
+<div class="line"><h2 id="detailTitle"></h2><span id="summary" class="push"></span><button id="detailClose" aria-label="Close details">Done</button></div>
+<div class="line"><select id="piece" aria-label="Piece to inspect"></select><button id="showFemale">Female</button><button id="showMale">Male</button></div>
+<p id="route"></p><div id="specs" tabindex="0"></div>
+</dialog>
 <dialog id="sheet" aria-labelledby="noticeTitle">
 <h2 id="noticeTitle">Licenses &amp; attribution</h2>
 <p>Original notices are copied unchanged. You can add your own text license. Conversion grants no additional distribution rights.</p>
@@ -236,6 +256,62 @@ function notices(){
  for(const f of files){const line=document.createElement("div"),kind=document.createElement("small");
   kind.textContent=f.custom?"Your license":"Original";line.append(kind,document.createTextNode(f.name));list.append(line)}
 }
+let comparisons=[],shown=[],side="Female";
+function original(r,sex){
+ const link=r[sex.toLowerCase()];
+ return item.batch?.details?.[link]??item.details?.[sex];
+}
+function pairFor(r,sex){
+ if(!done||!chosen.has(r.id))return;
+ const src=original(r,sex);
+ return comparisons.find(p=>p.sex===sex||p.original?.mesh&&p.original.mesh===src?.mesh);
+}
+function showDetails(r){
+ const comparing=done&&chosen.has(r.id);
+ shown=comparing?rows.filter(x=>chosen.has(x.id)):[r];
+ el("detailTitle").textContent=comparing?"Conversion comparison":"Armour details";
+ el("piece").replaceChildren(...shown.map((x,i)=>new Option(x.name,i)));
+ el("piece").value=String(shown.indexOf(r));
+ el("piece").disabled=shown.length<2;
+ el("summary").textContent=comparing?shown.length+" selected · "+comparisons.length+" unique meshes checked":"Source inventory";
+ side="Female";renderDetails();
+ if(!el("detail").open)el("detail").showModal();
+}
+function renderDetails(){
+ const r=shown[Number(el("piece").value)];
+ const pair=pairFor(r,side),before=pair?.original||original(r,side),after=pair?.converted;
+ const out=el("specs");
+ out.replaceChildren();out.classList.toggle("compare",!!after);
+ for(const sex of ["Female","Male"]){
+  const b=el("show"+sex);
+  b.setAttribute("aria-pressed",side===sex);
+  b.disabled=!original(r,sex)&&!pairFor(r,sex)&&!r[sex.toLowerCase()];
+ }
+ el("route").textContent=[r.slot,r.slotSource||"Verified profile",r.module,r.shared?"Shared mesh":""].filter(Boolean).join(" · ");
+ const add=(s,cls="")=>{const t=document.createElement("div");t.textContent=s??"Unavailable";t.className=cls;out.append(t)};
+ function field(key,a,b){
+  add(key,"key");add(a);if(after)add(b,b===a?"":"diff");
+ }
+ if(!before&&!after||before?.error){
+  if(r.clone)field("Cloned item",r.clone);
+  field("Mesh data",r[side.toLowerCase()]);
+  field("Status",before?.error||"No verified cooked mesh for this item.");return
+ }
+ add("Asset","key");add(before?"Original":"No source mesh","heading");if(after)add("Converted","heading");
+ const props=(name,key,format=v=>v)=>field(name,before?format(before[key]):"—",after?format(after[key]):"—");
+ props("Mesh","mesh");props("Skeleton","skeleton");
+ props("Morphs","morphs",a=>a.length);
+ props("Vertices · LOD 0","vertices",v=>v?.toLocaleString());
+ props("Bones","bones");props("LODs","lods");props("Material slots","materials",a=>a.length);
+ props("Material paths","materials",a=>a.join("\n")||"—");
+ props("Morph targets","morphs",a=>a.join("\n")||"—");
+ if(r.clone)field("Cloned item",r.clone,"—");
+ if(r[side.toLowerCase()])field("Source record",r[side.toLowerCase()],"—");
+}
+el("piece").onchange=renderDetails;
+for(const sex of ["Female","Male"])el("show"+sex).onclick=()=>{side=sex;renderDetails()};
+el("detailClose").onclick=()=>el("detail").close();
+el("compare").onclick=()=>showDetails(rows.find(r=>chosen.has(r.id)));
 function drawList(){
  const filter=el("filter").value,q=el("query").value.trim().toLowerCase();
  visible=rows.filter(r=>(!filter||filter===r.slot||filter==="Selected"&&chosen.has(r.id)||filter==="Compatible"&&r.convert||filter==="Unsupported"&&!r.convert)
@@ -243,7 +319,7 @@ function drawList(){
  const list=el("list");list.replaceChildren();
  el("nothing").hidden=visible.length>0;
  for(const r of visible){
-  const row=document.createElement("label");
+  const row=document.createElement("div");
   row.className="row "+(r.convert?r.slot.toLowerCase():"skip");
   const icon=["Torso","Legs","Head","Cape"].includes(r.slot)?r.slot:"pack";
   row.innerHTML='<input type="checkbox"><span class="mark"><svg><use href="#i-'+icon+'"/></svg></span><div style="min-width:0"><div class="itemName"></div><div class="sub"></div></div><span class="slot"></span>';
@@ -253,13 +329,22 @@ function drawList(){
   box.onchange=()=>{box.checked?chosen.add(r.id):chosen.delete(r.id);changed(filter==="Selected")};
   row.querySelector(".itemName").textContent=r.name;
   row.querySelector(".sub").textContent=(r.module||"").replace(/^TikoOSRS_/,"").replace(/([a-z])([A-Z])/g,"$1 $2")+(r.shared?" · Shared mesh":"");
-  row.querySelector(".slot").textContent=r.convert?r.slot:(r.reason||"Unsupported");
-  row.title=r.convert?r.name+" · "+r.slot:r.slot+" · "+(r.reason||"Unsupported");
+  row.querySelector(".slot").textContent=r.convert?r.slot:r.reason==="Slot conflict"?"Conflict":r.slotSource==="Row hint"?r.slot+" ?":r.slot;
+  row.title=[r.name,r.slot,r.slotSource,r.reason].filter(Boolean).join(" · ");
+  const detail=document.createElement("button");
+  detail.className="inspect";detail.textContent=done&&chosen.has(r.id)?"Compare":"Details";
+  detail.setAttribute("aria-label",detail.textContent+" · "+r.name);
+  detail.disabled=busy;detail.onclick=()=>showDetails(r);row.append(detail);
+  row.onclick=e=>{if(!busy&&e.target!==box&&!detail.contains(e)){if(r.convert)box.click();else showDetails(r)}};
   list.append(row);
  }
 }
 function draw(refresh=true){
  const batch=item?.batch,inspectOnly=batch?.supported===false;
+ el("compare").hidden=!done;
+ el("meter").hidden=!busy&& !done;
+ if(scanning)el("meter").removeAttribute("value");
+ else if(done)el("meter").value=100;
  el("empty").hidden=!!item;el("library").hidden=!item;
  el("dropTitle").textContent=scanning?"Scanning armour…":"Drop your armour mod here";
  el("title").textContent=item?.name||"";el("title").title=item?.file||"";
@@ -287,7 +372,7 @@ function draw(refresh=true){
  else if(busy)message("Building and verifying the selected pieces. This can take a few minutes.");
  else if(done)message("ZIP verified. See the output folder for installation details.","ok");
  else if(!item)message("Drop an armour mod to see which pieces can use JBM morphs.");
- else if(inspectOnly)message("Inventory only. This source has no verified conversion profile."+(batch.malformed?" Some definitions could not be read.":""),"error");
+ else if(inspectOnly)message(batch.warning||"Inventory only. This source has no verified conversion profile."+(batch.malformed?" Some definitions could not be read.":""),"error");
  else if(!chosen.size)message("Select at least one compatible piece.");
  else if(selected("body")!==item.body)message("This armour requires the "+item.body+" source profile.","error");
  else if(item.body==="RBBB")message("Steel chest only. Creates a separate self-contained item.");
@@ -304,10 +389,13 @@ function update(data){
  if(data.state==="over")return;
  if(data.state==="wait"){message("Please wait for the current operation to finish.");return}
  if(data.state==="sources"){el("rbbb").hidden=!data.enabled;draw();if(data.installed)message("Source profile enabled.","ok");return}
+ if(data.state==="progress"){el("meter").value=data.percent;message(data.percent+"% · "+data.text);return}
+ if(data.state==="busy")el("meter").value=0;
+ comparisons=data.pairs||[];
  scanning=data.state==="scanning";busy=scanning||data.state==="busy";done=data.state==="done";
  el("sheetError").hidden=true;
  if(data.state==="clear"){
-  el("sheet").close();if(item)el("source").value="";item=null;rows=[];chosen.clear();
+  el("detail").close();el("sheet").close();if(item)el("source").value="";item=null;rows=[];chosen.clear();
   preferMesh=true;radio("Vanilla").checked=radio("AddOn").checked=el("meshOnly").checked=true;
   el("query").value=el("filter").value="";
  }
@@ -323,6 +411,7 @@ function update(data){
   }
  }
  draw();
+ if(done&&comparisons.length)showDetails(rows.find(r=>chosen.has(r.id)));
  if(data.state==="error"){message(data.text,"error");el("sheetError").hidden=false;el("sheetError").textContent=data.text}
 }
 el("all").onchange=()=>{for(const r of visible.filter(r=>r.convert))el("all").checked?chosen.add(r.id):chosen.delete(r.id);changed(true)};
@@ -339,6 +428,15 @@ function smokeTest(){
   const items=["One","Two","Hat"].map((name,i)=>({id:name,name,module:"Metal",slot:i===2?"Head":"Legs",shared:i===2?null:"legs",convert:i!==2}));
   update({state:"picked",name:"Collection",body:"Vanilla",full:true,batch:{supported:true,modules:1,wearables:3,eligible:2,items}});
   if(chosen.size!==2||el("list").children.length!==3||el("go").disabled)throw Error("inventory");
+  el("list").querySelector(".inspect").click();
+  if(!el("detail").open||chosen.size!==2)throw Error("inspect");
+  el("detailClose").click();
+  update({state:"busy"});update({state:"progress",percent:55,text:"Checking"});
+  if(el("meter").value!==55||el("meter").hidden)throw Error("progress");
+  const mesh={mesh:"test",skeleton:"Iron",materials:[],morphs:[],lods:1,vertices:2,bones:1};
+  update({state:"done",pairs:[{sex:"Female",original:mesh,converted:{...mesh,morphs:["JBM"]}}]});
+  if(!el("detail").open||!el("specs").textContent.includes("JBM"))throw Error("comparison");
+  el("detailClose").click();changed(true);
   radio("Standalone").click();
   if(outputMode()!=="MeshOnly")throw Error("mesh only");
   el("list").querySelector("input").click();

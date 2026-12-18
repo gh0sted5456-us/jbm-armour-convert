@@ -170,6 +170,7 @@ static class Fighter {
         var tree=Path.Combine(job,"tree");
         if(!check)FighterMaterials.WriteParent(input,tree);
         var reports=new List<object>();
+        var comparisons=new List<object>();
         if(check){
             foreach(var asset in new[]{
                 "RSDragonwilds/Content/"+Assets(standalone)+"Icons/T_Icon_TikoOSRS_FighterTorso",
@@ -189,6 +190,8 @@ static class Fighter {
             string wearable=key+"Items/MeshData/WEMD_FighterTorso_"+body;
             string path=$"/Game/JBM/Providers/v1/{body}/Armor/JACFighter/v1/SK_{sex}_MED_BODY_JACFighter";
             string da=ItemRoot+"/WEMD_JACFighter_"+body;
+            var meshData=baseline.LoadPackage(wearable).GetExports().Single();
+            Require(Key(EquipmentSlots.SoftLink(meshData,"SoftSkeletalMesh"))==src,"Unexpected Fighter mesh reference");
             var source=baseline.LoadPackageObject<USkeletalMesh>(src);
             var lod=source.LODModels!.Single();
             var p=Proof.Points(lod);
@@ -280,10 +283,12 @@ static class Fighter {
             Require(worst<.00018f,"Compressed morph error "+worst);
             Console.WriteLine($"Identical neutral geometry, max compression error {worst} cm");
             var fit=FighterFit.Measure(provider,sex,p,faces,decoded,label.EndsWith("-JBM"),standalone,chest);
+            comparisons.Add(new {original=MeshReport.Describe(source),converted=MeshReport.Describe(sk)});
             reports.Add(new {body,fit,path,da,neutralGeometryIdentical=true,chestVertices=chest?.Count(v=>v!=V.Zero)??0,slots=Slots(sk),vertices=p.Length,triangles=faces.Length,
                 maxErrorCm=worst,morphs=deltas.ToDictionary(x=>x.Key,x=>x.Value.Max(v=>v.Length()))});
         }
         if(check){
+            if(label=="Steam")MeshReport.Save(job,comparisons);
             bool morphUsageField=FighterMaterials.Check(provider,standalone,baseline);
             File.WriteAllText(Path.Combine(job,label+".json"),JsonConvert.SerializeObject(new {label,standalone,reports,morphUsageField,inGameTested=false},Formatting.Indented));
         }

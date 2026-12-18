@@ -9,7 +9,7 @@ static class RigAudit {
     const string Stem="TikoOSRS_FighterTorso";
     const string Toc="B9F5000785F7712B2DCF876FA945EAB70218A59D5FE2B1AE62CFB0E1246E45E8";
     const string Cas="7B907B769FB01CC6A6130A00FE48164C98A96C48F0A2064A2E0F4500FF39B3B3";
-    public static void Identify(string path){
+    public static void Identify(string path,bool quiet=false){
         byte[] data;
         if(Path.GetExtension(path).Equals(".zip",StringComparison.OrdinalIgnoreCase)){
             using var archive=ZipFile.OpenRead(path);
@@ -34,6 +34,6 @@ static class RigAudit {
             foreach(string prefix in new[]{"SKEL_","ABP_"})
                 Require(data.AsSpan().IndexOf(Encoding.ASCII.GetBytes(pathRoot+prefix+name))>=0,"Missing expected Iron Armour binding");
         }
-        Console.WriteLine("IronArmour_01");
+        if(!quiet)Console.WriteLine("IronArmour_01");
     }
 }
