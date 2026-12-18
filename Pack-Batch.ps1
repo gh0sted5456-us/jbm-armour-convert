@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone')][string]$Mode='AddOn',
+param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly')][string]$Mode='AddOn',
     [string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -10,10 +10,14 @@ $env:DOTNET_CLI_HOME=$env:USERPROFILE=$env:HOME="$PWD/.work/home"
 $exe="$PWD/Reader/bin/Release/net10.0/JbmArmour.exe"
 $rt="$PWD/Tools/retoc/retoc.exe"
 $ZipPath=(Resolve-Path -LiteralPath $ZipPath).Path
+$meshOnly=$Mode -eq 'MeshOnly'
 $standalone=$Mode -eq 'Standalone'
+$donorMode=if($meshOnly){'AddOn'}else{$Mode}
+. "$PSScriptRoot/MeshOnly.ps1"
 $jobid=[guid]::NewGuid().ToString('N')
 $job="$PWD/.work/Batch/$jobid"
-$stage="$job/stage/RuneSchema/mods"
+$finalStage="$job/stage/RuneSchema/mods"
+$stage=if($meshOnly){"$job/donors/RuneSchema/mods"}else{$finalStage}
 $inputs="$job/inputs"
 $legacy="$job/legacy"
 $version='0.4.0-private'
@@ -60,7 +64,7 @@ function Write-ArmourMaterials([string]$Work,[string]$Legacy){
 $archive=[IO.Compression.ZipFile]::OpenRead($ZipPath)
 try{
     # Dedicated Fighter recipe remains identical for a folder or a batch.
-    $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $Mode -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
+    $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $donorMode -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
     $fighterJob=$fighter[0]
     $fighterId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
     Copy-Item -LiteralPath "$fighterJob/stage/$fighterId" -Destination "$stage/$fighterId" -Recurse
@@ -99,8 +103,9 @@ try{
         & $rt to-zen --version UE5_6 "$work/tree" $toc|Out-Null
         if($LASTEXITCODE){throw "IoStore packing failed for $piece"}
         Copy-Item -LiteralPath ./license-jonesing4space.txt -Destination $mod
-        $null=Get-ConversionNotices $ZipPath $LicenseTxt $mod $Mode $NoticeFingerprint
+        if(!$meshOnly){$null=Get-ConversionNotices $ZipPath $LicenseTxt $mod $Mode $NoticeFingerprint}
         & ./Tools/Test-ManagedPackageOwnership.ps1 -ModRoot $mod -Output "$work/ownership.json"
+        if(!$meshOnly){
         $original=Get-Content "$work/items.jsonc" -Raw|ConvertFrom-Json -AsHashtable
         $items=[ordered]@{}
         if($standalone){
@@ -142,6 +147,7 @@ try{
         }
         $metadata|ConvertTo-Json -Depth 30|Set-Content "$mod/mod.json" -Encoding utf8NoBOM
         $items|ConvertTo-Json -Depth 30|Set-Content "$mod/assets/10-items.jsonc" -Encoding utf8NoBOM
+        }
         foreach($platform in 'Steam','GamePass'){
             foreach($jbm in $false,$true){
                 if($jbm -and !$WithInstalledMods){continue}
@@ -152,6 +158,13 @@ try{
                 if($LASTEXITCODE){throw "$piece failed $platform wearable verification with JBM=$jbm"}
             }
         }
+    }
+    if($meshOnly){
+        foreach($group in $groups){
+            $alias=if($group.Name -eq 'TikoOSRS_FighterTorso'){$fighterId}else{"JAC"+$group.Name.Substring(9)}
+            Write-MeshReplacement $archive $group.Name "$stage/$alias/paks/$alias/$($alias)_P.utoc" $finalStage
+        }
+        $stage=$finalStage
     }
 }finally{$archive.Dispose()}
 
@@ -170,7 +183,9 @@ $units=@(foreach($mod in Get-ChildItem -LiteralPath $stage -Directory){
     foreach($item in $items.Values){
         if(!$item.PersistenceID -or $persist.ContainsKey($item.PersistenceID)){throw 'Item identity collision'}
         $persist[$item.PersistenceID]=$true
-        if($item.FemaleMeshData -like '/Game/JBM/*' -and $item.MaleMeshData -like '/Game/JBM/*'){$converted++}
+        if($meshOnly){
+            if($item.FemaleMeshData -cin $scan.items.Where({$_.convert}).female -and $item.MaleMeshData -cin $scan.items.Where({$_.convert}).male){$converted++}
+        }elseif($item.FemaleMeshData -like '/Game/JBM/*' -and $item.MaleMeshData -like '/Game/JBM/*'){$converted++}
     }
     $rows=@(foreach($file in Get-ChildItem -LiteralPath $path -File -Recurse |Sort-Object FullName){
         [ordered]@{Path=[IO.Path]::GetRelativePath($path,$file.FullName).Replace('\','/');Bytes=$file.Length;SHA256=(Get-FileHash -LiteralPath $file.FullName).Hash}
@@ -191,10 +206,10 @@ foreach($group in $others){
 $guide=@(
     "TikoMods 1.0.0 — JBM $Mode | Private test only. Do not redistribute."
     "Close Dragonwilds first. Extract the RuneSchema folder into ue4ss/Mods."
-    $(if($standalone){'Remove the original TikoOSRS_FighterTorso, Bandos, DragonArmour, MetalArmour and Ahrims modules and their JAC add-ons first. Do not merge the folders. Keep other modules.'}else{'Keep TikoOSRS_FighterTorso, Bandos, DragonArmour, MetalArmour and Ahrims installed. Remove their standalone conversions first. Additional items use separate save IDs.'})
+    $(if($meshOnly){'Standalone mesh-only test. Remove TikoOSRS_Ahrims, TikoOSRS_Bandos, TikoOSRS_DragonArmour, TikoOSRS_FighterTorso and TikoOSRS_MetalArmour plus their JAC variants first. Do not merge folders.'}elseif($standalone){'Remove the original TikoOSRS_FighterTorso, Bandos, DragonArmour, MetalArmour and Ahrims modules and their JAC add-ons first. Do not merge the folders. Keep other modules.'}else{'Keep TikoOSRS_FighterTorso, Bandos, DragonArmour, MetalArmour and Ahrims installed. Remove their standalone conversions first. Additional items use separate save IDs.'})
     'JBM is optional. Check the fit on a disposable character with and without JBM.'
     'Headgear, capes and non-armour items have no new morphs. Mixed modules retain original content in Standalone.'
-    'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'
+    $(if($meshOnly){'Original shaders are unchanged and may fall back to grey when morphs activate. Check materials in game.'}else{'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'})
     'All original armour by Tiko Developments. See each module for its notices.'
     ''
     'Wearable inventory'

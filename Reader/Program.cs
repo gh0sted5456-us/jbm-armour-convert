@@ -88,7 +88,7 @@ internal static class Program
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
             bool standalone=args.Contains("--standalone");
             bool materials=args.Length>=2 && args[1]=="--check-fighter-materials";
-            if(!args.Contains("--batch")&&!audit&&!fighter&&!materials&&!args.Contains("--capture-fighter-weights"))Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
+            if(!args.Contains("--swap")&&!args.Contains("--batch")&&!audit&&!fighter&&!materials&&!args.Contains("--capture-fighter-weights"))Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
@@ -124,6 +124,17 @@ internal static class Program
                 Fighter.Pin(original);
                 using var pair=Open(toc,map,original,args.Contains("--with-jbm"),stems.Single(),true);
                 FighterMaterials.Check(pair);
+                return 0;
+            }
+            if(args.Length>=4 && args[1]=="--swap"){
+                var stem=stems.Single();
+                string name=Path.GetFileName(stem);
+                Require(Guid.TryParseExact(args[2],"N",out _)&&Regex.IsMatch(name,"^TikoOSRS_(Ahrims|Bandos|DragonArmour|MetalArmour|FighterTorso)$"),"Invalid swap job");
+                string code=name[9..],work=Path.Combine(root,".work","Batch",args[2],code);
+                using var source=Open(toc,map,stem);
+                using var donor=Open(toc,map,stem,false,Discover(args[3]).Single(),true);
+                using var result=args.Length>=5?Open(toc,map,Discover(args[4]).Single(),args.Contains("--with-jbm"),null,true):null;
+                MeshSwap.Run(work,code,source,donor,result);
                 return 0;
             }
             using var stock=Open(toc,map);

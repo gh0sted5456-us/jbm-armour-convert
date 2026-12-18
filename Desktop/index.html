@@ -85,6 +85,12 @@ dialog p{color:#c3cfd3;line-height:1.5;font-size:13px;margin:11px 0}
 #pieces div span{color:#92dcc9;font-size:12px;flex:none}
 #pieces .skip,#pieces .skip span{color:#a9b4bb}
 #dismiss{margin-left:auto;padding:8px 19px;background:var(--gold);color:#211c14;border-radius:7px;font-weight:600}
+#keep{min-height:0;margin:10px 0 0;padding:2px 0;border:0;background:none;gap:8px;font-size:13px;color:#e7edef}
+#keep input{appearance:auto;accent-color:var(--gold);display:block}
+#keep input::after{display:none}
+main:has(#keep:not([hidden])) #legal{margin-top:10px;padding-block:9px}
+main:has(#keep:not([hidden])) #drop{min-height:150px;padding-block:9px}
+main:has(#keep:not([hidden])) #drop .plate{height:40px}
 </style>
 </head>
 <body>
@@ -147,6 +153,7 @@ dialog p{color:#c3cfd3;line-height:1.5;font-size:13px;margin:11px 0}
 <label><input type="radio" name="mode" value="AddOn" checked><span><b>Add-on</b><small>Keep the original installed.</small></span></label>
 <label><input type="radio" name="mode" value="Standalone"><span><b>Standalone</b><small>Remove the original first.</small></span></label>
 </div></fieldset>
+<label id="keep" hidden><input type="checkbox" id="meshOnly" value="MeshOnly" checked>Replace meshes only · Keep original materials and item IDs</label>
 <div id="legal">
 <svg width="18" height="20" viewBox="0 0 18 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M3 1h8l5 5v13H3zM11 1v5h5M6 10h7M6 14h5"/></svg>
 <b>Licenses</b><span class="summary" id="summary">Original notices included automatically</span>
@@ -202,6 +209,8 @@ function draw(){
   radio("Standalone").disabled=!!item&&!item.full;
   el("clear").hidden=!item;
   const batch=item?.batch;
+  el("keep").hidden=!batch||mode!=="Standalone";
+  el("meshOnly").disabled=busy;
   el("rig").hidden=item?.body!=="Vanilla"||!!batch;
   el("inventory").hidden=!batch;
   el("inventory").textContent=batch?batch.eligible+" of "+batch.wearables+" wearables selected · View items":"";
@@ -226,6 +235,7 @@ function draw(){
   else if(!item)message(el("rbbb").hidden?"Wear it with or without JBM. Enable JBM for morphs.":"TikoMods armour collection, Fighter Torso or RBBB Steel chest.");
   else if(!body)message("Select the body the original armour was made for.");
   else if(body!==item.body)message(item.name+" was made for "+item.body+". Choose "+item.body+" to continue.","error");
+  else if(outputMode()==="MeshOnly")message("Original shaders may turn grey with morphs. Uncheck for the JBM shader.");
   else if(batch)message(mode==="Standalone"?"Replace only the five listed modules. Keep your other mods.":"Keep the original modules. Converted items have separate IDs.");
   else if(item.body==="RBBB")message("RBBB Steel chest only · Creates a separate self-contained item.");
   else if(!item.full)message("For Standalone, drop the complete Fighter Torso folder or ZIP.");
@@ -246,7 +256,7 @@ function update(data){
     el("sheet").close();
     el("collection").close();
     item=null;
-    for(const input of document.querySelectorAll("input"))input.checked=["Vanilla","AddOn"].includes(input.value);
+    for(const input of document.querySelectorAll("input"))input.checked=["Vanilla","AddOn","MeshOnly"].includes(input.value);
   }
   if(data.state==="picked"){
     item=data;
@@ -267,7 +277,10 @@ el("review").onclick=()=>el("sheet").showModal();
 el("close").onclick=()=>el("sheet").close();
 for(const action of ["pick","folder","clear","license","remove-license"])el(action).onclick=()=>native(action);
 document.addEventListener("change",()=>{done=false;draw()});
-el("go").onclick=()=>native(done?"open":"convert/"+selected("body")+"/"+selected("mode"));
+function outputMode(){
+  return item?.batch&&selected("mode")==="Standalone"&&el("meshOnly").checked?"MeshOnly":selected("mode");
+}
+el("go").onclick=()=>native(done?"open":"convert/"+selected("body")+"/"+outputMode());
 draw();
 native("ready");
 </script>

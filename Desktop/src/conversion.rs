@@ -60,7 +60,7 @@ impl Input {
     }
     pub fn check(&self, body: &str, mode: &str) -> Result<(), String> {
         match (self.piece, body, mode) {
-            (Piece::Batch, "Vanilla", "AddOn" | "Standalone")
+            (Piece::Batch, "Vanilla", "AddOn" | "Standalone" | "MeshOnly")
                 if self.batch["supported"] == true =>
             {
                 Ok(())
@@ -280,6 +280,7 @@ mod tests {
             batch: Value::Null,
         };
         assert!(file.check("Vanilla", "AddOn").is_ok());
+        assert!(file.check("Vanilla", "MeshOnly").is_err());
         assert!(file.check("Vanilla", "Standalone").is_err());
         file.full = true;
         assert!(file.check("Vanilla", "Standalone").is_ok());
@@ -382,6 +383,7 @@ mod checks {
             assert_eq!(item.batch["items"].as_array().unwrap().len(), 52);
             assert_eq!(item.batch["eligible"], 27);
             assert!(item.check("Vanilla", "Standalone").is_ok());
+            assert!(item.check("Vanilla", "MeshOnly").is_ok());
             assert!(item.check("RBBB", "AddOn").is_err());
         }
         let zip = convert(&root, &item, "Vanilla", "AddOn").unwrap();

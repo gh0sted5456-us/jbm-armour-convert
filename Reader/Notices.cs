@@ -140,7 +140,7 @@ static class Notices {
             var mod = Path.GetFullPath(args[3]);
             var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
             var rel = Path.GetRelativePath(Path.Combine(project,".work"),mod).Replace('\\','/');
-            Require(Regex.IsMatch(rel,@"^(?:Fighter/[a-f0-9]{32}/stage/JACFighter(?:Standalone)?|Steel/[a-f0-9]{32}/stage/JACSteel|Batch/[a-f0-9]{32}/stage/RuneSchema/mods/(?:JAC|TikoOSRS_)(?:Bandos|DragonArmour|MetalArmour|Ahrims))$")
+            Require(Regex.IsMatch(rel,@"^(?:Fighter/[a-f0-9]{32}/stage/JACFighter(?:Standalone)?|Steel/[a-f0-9]{32}/stage/JACSteel|Batch/[a-f0-9]{32}/stage/RuneSchema/mods/(?:JAC|TikoOSRS_)(?:Bandos|DragonArmour|MetalArmour|Ahrims|FighterTorso))$")
                 && Directory.Exists(mod) && args[4] is "Standalone" or "AddOn", "Invalid notice destination.");
             void Save(string path, byte[] bytes) {
                 var target = Path.Combine(mod,path);

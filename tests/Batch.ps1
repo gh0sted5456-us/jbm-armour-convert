@@ -8,7 +8,9 @@ $env:LOCALAPPDATA=$env:APPDATA="$root/.work/app"
 $manifest=Get-Content -LiteralPath "$Job/manifest.json" -Raw|ConvertFrom-Json
 $scan=$manifest.Inventory
 $mode=$manifest.RuntimeUnits[0].Mode
-$standalone=$mode -ceq 'Standalone'
+$meshOnly=$mode -ceq 'MeshOnly'
+$standalone=$meshOnly -or $mode -ceq 'Standalone'
+$changed=0
 if($scan.modules -ne 18 -or $scan.wearables -ne 52 -or $manifest.Converted -ne 27 -or $manifest.Meshes -ne 22 -or $manifest.RuntimeUnits.Count -ne 5 -or $manifest.InGameTested){throw 'Incomplete inventory'}
 foreach($slot in @{Torso=14;Legs=13;Head=23;Cape=2}.GetEnumerator()){
     $rows=@($scan.items|Where-Object slot -eq $slot.Key)
@@ -52,9 +54,22 @@ try{
             if($standalone){
                 if($originals[$row.InternalName] -cne $row.PersistenceID){throw 'Standalone identity changed'}
             }elseif($originals.ContainsKey($row.InternalName) -or $row.PersistenceID -cin $originals.Values){throw 'Add-on identity collision'}
-            if($row.FemaleMeshData -like '/Game/JBM/*' -and $row.MaleMeshData -like '/Game/JBM/*'){$itemCount++}
+            if($meshOnly){
+                if($row.FemaleMeshData -cin $scan.items.Where({$_.convert}).female -and $row.MaleMeshData -cin $scan.items.Where({$_.convert}).male){$itemCount++}
+            }elseif($row.FemaleMeshData -like '/Game/JBM/*' -and $row.MaleMeshData -like '/Game/JBM/*'){$itemCount++}
         }
-        if($standalone -and $unit.Id -ne 'JACFighterStandalone'){
+        if($meshOnly){
+            $piece=$unit.Id.Substring(9)
+            $swap=Get-Content -LiteralPath "$Job/$piece/swap.json" -Raw|ConvertFrom-Json
+            if($swap.Source -cne $unit.Id -or $swap.ChunkCount -ne $swap.Unchanged+$swap.Changed.Count){throw 'Wrong swap inventory'}
+            $changed+=$swap.Changed.Count
+            foreach($entry in $source.Entries|Where-Object {$_.FullName.StartsWith($prefix) -and $_.Name -notmatch '\.(ucas|utoc)$'}){
+                if((Get-EntryHash $entry) -ne (Get-EntryHash $target.GetEntry($entry.FullName))){throw "Changed original file $($entry.FullName)"}
+            }
+            foreach($file in $unit.Files){
+                if($file.Path -notmatch '^(?:JBM-CONVERSION.txt|license-jonesing4space.txt|Notices/)' -and !$source.GetEntry($prefix+$file.Path)){throw 'New runtime asset in mesh-only output'}
+            }
+        }elseif($standalone -and $unit.Id -ne 'JACFighterStandalone'){
             $old=Read-BatchJson $source.GetEntry($prefix+'assets/10-items.jsonc')
             if($old.Count -ne $items.Count){throw 'Mixed module lost items'}
             foreach($key in $old.Keys){

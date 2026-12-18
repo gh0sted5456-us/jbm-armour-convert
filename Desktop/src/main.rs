@@ -171,6 +171,12 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                             el('inventory').click();
                             ok=ok&&el('collection').open&&el('pieces').children.length===3&&el('go').textContent==='Convert 2 items';
                             el('dismiss').click();
+                            radio('Standalone').click();
+                            ok=ok&&outputMode()==='MeshOnly'&&!el('keep').hidden&&document.body.scrollHeight<=innerHeight+1;
+                            el('meshOnly').click();
+                            ok=ok&&outputMode()==='Standalone';
+                            radio('AddOn').click();
+                            ok=ok&&outputMode()==='AddOn'&&el('keep').hidden;
                             update({state:'clear'});update({state:'sources',enabled:true});
                             update({state:'picked',body:'RBBB',full:true,name:'Steel Armour chest',file:'Steel.utoc'});
                             ok=ok&&!el('rbbb').hidden&&radio('RBBB').checked&&radio('AddOn').disabled&&!el('go').disabled;

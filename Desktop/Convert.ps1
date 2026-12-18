@@ -6,7 +6,8 @@ $inputFile=$env:JAC_INPUT
 $body=$env:JAC_BODY
 $mode=$env:JAC_MODE
 if((Get-Item -LiteralPath $root).PSDrive.Name -ne 'F'){throw 'Open the converter from F:.'}
-if($mode -cnotin 'AddOn','Standalone'){throw 'Select an output mode.'}
+if($mode -ceq 'MeshOnly' -and $env:JAC_BATCH -cne '1'){throw 'Mesh replacement requires a verified ZIP.'}
+if($mode -cnotin 'AddOn','Standalone','MeshOnly'){throw 'Select an output mode.'}
 $exe=Join-Path $root 'Reader/bin/Release/net10.0/JbmArmour.exe'
 if(!(Test-Path -LiteralPath $exe)){throw 'Reader missing. Run Build.ps1 first.'}
 $ErrorView='ConciseView'
