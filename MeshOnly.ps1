@@ -52,7 +52,7 @@ function Write-MeshReplacement($Archive,[string]$Module,[string]$DonorToc,[strin
         }
         [ordered]@{Id=$key;Path=$prev.Path;Before=$prev.Hash;After=$next.Hash}
     })
-    $expected=switch($piece){'FighterTorso'{2};'Ahrims'{8};default{4}}
+    $expected=if($piece -eq 'FighterTorso'){2}else{(Get-Content "$work/assets.json" -Raw|ConvertFrom-Json -AsHashtable).meshes.Count}
     if($changed.Count -ne $expected){throw "Unexpected changed chunk count for $Module"}
     foreach($client in 'Steam','GamePass'){
         foreach($jbm in $false,$true){

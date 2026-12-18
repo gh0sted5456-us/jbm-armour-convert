@@ -15,6 +15,7 @@ use wry::{DragDropEvent, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 enum Message {
     Drop(Vec<PathBuf>),
     Highlight(bool),
+    Inspected(Result<Input, String>),
     Ui(String),
     Result(Result<PathBuf, String>),
 }
@@ -64,8 +65,8 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             Some(tao::dpi::PhysicalSize::new(64, 64)),
         )?))
         .with_visible(!smoke())
-        .with_inner_size(LogicalSize::new(560., 665.))
-        .with_min_inner_size(LogicalSize::new(450., 520.))
+        .with_inner_size(LogicalSize::new(976., 704.))
+        .with_min_inner_size(LogicalSize::new(790., 600.))
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
     let drag = event_loop.create_proxy();
@@ -147,41 +148,23 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return
                 }
-                match inspect(&root,file){
-                    Ok(item)=>{send(item.selection());input=Some(item);},
-                    Err(msg)=>error(&msg)
-                }
+                busy=true;send(json!({"state":"scanning"}));
+                let (dir,events)=(root.clone(),proxy.clone());
+                thread::spawn(move||{
+                    let res=std::panic::catch_unwind(||inspect(&dir,file)).unwrap_or_else(|_|Err("The scanner stopped. Check the input.".into()));
+                    let _=events.send_event(Message::Inspected(res));
+                });
+            }
+            Event::UserEvent(Message::Inspected(res))=>{
+                busy=false;
+                match res{Ok(item)=>{send(item.selection());input=Some(item);},Err(msg)=>error(&msg)}
             }
             Event::UserEvent(Message::Ui(msg)) if !busy=>{
                 match msg.as_str(){
                     "ui-pass" if smoke()=>*flow=ControlFlow::Exit,
                     why if smoke() && why.starts_with("ui-fail")=>{let _=fs::write(root.join(".work/desktop/ui-error.txt"),why);std::process::exit(9)},
                     "ready" if smoke()=>{
-                        let _=web.evaluate_script(r#"(()=>{
-                            let ok=el('rbbb').hidden&&selected('body')==='Vanilla'&&el('go').disabled;
-                            let report=[ok,document.body.scrollHeight,innerHeight];update({state:'picked',body:'Vanilla',full:true,name:'Fighter Torso',file:'TikoMods.zip',files:[{name:'LICENSE.md',custom:false},{name:'Author.txt',custom:true}]});
-                            ok=ok&&!el('go').disabled&&!el('rig').hidden;
-                            el("review").click();
-                            ok=ok&&el("sheet").open&&el("docs").children.length===2&&!el("remove-license").hidden;
-                            el("sheet").close();
-                            report.push(ok);radio('Standalone').click();
-                            ok=ok&&selected('mode')==='Standalone'&&document.body.scrollHeight<=innerHeight+1;
-                            report.push(ok,document.body.scrollHeight,innerHeight);update({state:'clear'});
-                            update({state:'picked',name:'TikoMods armour collection',body:'Vanilla',full:true,batch:{eligible:2,wearables:3,modules:2,items:[{name:'Legs',slot:'Legs',module:'Metal',convert:true},{name:'Plate',slot:'Torso',module:'Metal',convert:true},{name:'Helm',slot:'Head',module:'Metal',convert:false}]}});
-                            el('inventory').click();
-                            ok=ok&&el('collection').open&&el('pieces').children.length===3&&el('go').textContent==='Convert 2 items';
-                            el('dismiss').click();
-                            radio('Standalone').click();
-                            ok=ok&&outputMode()==='MeshOnly'&&!el('keep').hidden&&document.body.scrollHeight<=innerHeight+1;
-                            el('meshOnly').click();
-                            ok=ok&&outputMode()==='Standalone';
-                            radio('AddOn').click();
-                            ok=ok&&outputMode()==='AddOn'&&el('keep').hidden;
-                            update({state:'clear'});update({state:'sources',enabled:true});
-                            update({state:'picked',body:'RBBB',full:true,name:'Steel Armour chest',file:'Steel.utoc'});
-                            ok=ok&&!el('rbbb').hidden&&radio('RBBB').checked&&radio('AddOn').disabled&&!el('go').disabled;
-                            native(ok?'ui-pass':'ui-fail '+JSON.stringify([...report,el('rbbb').hidden,radio('RBBB').checked,radio('AddOn').disabled,el('go').disabled]));
-                        })()"#);
+                        let _=web.evaluate_script("smokeTest()");
                     },
                     "ready"=>{
                         send(json!({"state":"sources","enabled":conversion::enabled(&root)}));
@@ -214,13 +197,14 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     _=>{
-                        if let Some((body,mode))=msg.strip_prefix("convert/").and_then(|s|s.split_once('/')){
+                        if let Some(request)=msg.strip_prefix("convert/"){
+                            let Ok((body,mode,ids,url))=serde_json::from_str::<(String,String,Vec<String>,String)>(request) else{error("Invalid conversion options.");return};
                             let Some(item)=input.clone() else{return};
-                            if let Err(why)=item.check(body,mode){error(&why);return}
-                            let (dir,body,mode,events)=(root.clone(),body.to_owned(),mode.to_owned(),proxy.clone());
+                            if let Err(why)=item.check(&body,&mode){error(&why);return}
+                            let (dir,events)=(root.clone(),proxy.clone());
                             output=None;busy=true;send(json!({"state":"busy"}));
                             thread::spawn(move||{
-                                let res=std::panic::catch_unwind(||convert(&dir,&item,&body,&mode))
+                                let res=std::panic::catch_unwind(||convert(&dir,&item,&body,&mode,&ids,&url))
                                     .unwrap_or_else(|_|Err("The worker stopped. No ZIP was verified.".into()));
                                 let _=events.send_event(Message::Result(res));
                             });

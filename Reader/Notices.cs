@@ -113,6 +113,11 @@ static class Notices {
     }
     public static void Run(string[] args) {
         Require(args.Length is 3 or 6, "Invalid notice request.");
+        var url=(Environment.GetEnvironmentVariable("JAC_SOURCE_URL")??"").Trim();
+        Require(url.Length==0 || (url.Length<=2048 && !url.Any(c=>char.IsWhiteSpace(c)||char.IsControl(c)||c=='\\')
+            && Uri.TryCreate(url,UriKind.Absolute,out var page) && page.Scheme=="https" && page.IsDefaultPort && page.UserInfo.Length==0
+            && Regex.IsMatch(url,@"^https://(?:www\.)?(?:nexusmods\.com/(?:games/)?[a-z0-9_-]+/mods/\d+|curseforge\.com/[a-z0-9_-]+/(?:mods|projects|game-mods)/[a-z0-9_-]+)/?(?:[?#].*)?\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant)),
+            "Enter a full HTTPS Nexus Mods or CurseForge mod page URL.");
         var scan = new Scan();
         if (args[1] != "-") {
             var source = Path.GetFullPath(args[1]);
@@ -166,6 +171,8 @@ static class Notices {
                 "An added modder notice applies only to material its author has authority to license.", "",
                 "Included documents"
             };
+            lines.Insert(3,"JBM — https://www.nexusmods.com/games/runescapedragonwilds/mods/993");
+            if (url.Length>0) lines.Insert(3,"Original mod — "+url);
             if (!docs.Any(d=>!d.Custom)) lines.Add("No source notice was detected. Check the original distribution and author permissions.");
             for (var i=0; i<files.Length; i++) {
                 Save(files[i].path,docs[i].Bytes);

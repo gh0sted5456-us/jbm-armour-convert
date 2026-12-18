@@ -72,7 +72,7 @@ static class MeshSwap {
             using var info=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(work,"assets.json")));
             pairs=info.RootElement.GetProperty("meshes").Deserialize<Dictionary<string,string>>()!;
         }
-        Require(pairs.Count==(code=="FighterTorso"?2:code=="Ahrims"?8:4),"Incomplete replacement map");
+        Require(pairs.Count>=2 && pairs.Count%2==0 && pairs.Count<=(code=="FighterTorso"?2:code=="Ahrims"?8:4),"Incomplete replacement map");
         foreach(var (key,value) in pairs){
             Require(Regex.IsMatch(key,@"^/Game/Mods/TikoOSRS/Armour/\w+/[FM]_MED/SK_[FM]_MED_(BODY|LEGS)_\w+$") &&
                 value.StartsWith("/Game/JBM/Providers/v1/"),"Invalid replacement path");

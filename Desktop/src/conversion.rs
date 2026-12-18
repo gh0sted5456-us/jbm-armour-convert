@@ -28,6 +28,7 @@ pub struct Input {
 impl Input {
     pub fn selection(&self) -> Value {
         let (name, body) = match self.piece {
+            Piece::Batch if self.batch["supported"] != true => ("Wearable inventory", "Vanilla"),
             Piece::Batch => ("TikoMods armour collection", "Vanilla"),
             Piece::Fighter => ("Fighter Torso", "Vanilla"),
             Piece::Steel => ("Steel Armour chest", "RBBB"),
@@ -94,7 +95,14 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
     if !path.exists() {
         return Err("This item is no longer available. Drop it again.".into());
     }
-    if path.is_file() && ext == "zip" {
+    let scan_folder = path.is_dir()
+        && !path
+            .join(format!("paks/{FIGHTER}/{FIGHTER}.utoc"))
+            .is_file()
+        && ["assets", "RuneSchema", "mods"]
+            .iter()
+            .any(|name| path.join(name).is_dir());
+    if (path.is_file() && ext == "zip") || scan_folder {
         let scan = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
             .creation_flags(HIDE)
             .arg("--scan-zip")
@@ -106,7 +114,9 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
         }
         let batch: Value =
             serde_json::from_slice(&scan.stdout).map_err(|_| "Invalid ZIP inventory.")?;
-        if batch["supported"] == true {
+        let fighter_only =
+            !scan_folder && batch["wearables"] == 1 && batch["items"][0]["module"] == FIGHTER;
+        if !fighter_only && batch["wearables"].as_u64().unwrap_or(0) > 0 {
             return Ok(Input {
                 path,
                 piece: Piece::Batch,
@@ -116,11 +126,11 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
                 batch,
             });
         }
-        if batch["modules"].as_u64().unwrap_or(0) > 1 {
-            return Err(format!(
-                "Found {} wearables in {} modules. Batch conversion supports the original TikoMods 1.0.0 ZIP. No files written.",
-                batch["wearables"], batch["modules"]
-            ));
+        if !fighter_only {
+            return Err(
+                "No RuneSchema wearable definitions found. For RBBB, drop the extracted container."
+                    .into(),
+            );
         }
         let file = File::open(&path).map_err(|_| "Unable to open this ZIP.")?;
         let archive = zip::ZipArchive::new(file)
@@ -200,8 +210,28 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
     })
 }
 
-pub fn convert(root: &Path, input: &Input, body: &str, mode: &str) -> Result<PathBuf, String> {
+pub fn convert(
+    root: &Path,
+    input: &Input,
+    body: &str,
+    mode: &str,
+    ids: &[String],
+    url: &str,
+) -> Result<PathBuf, String> {
     input.check(body, mode)?;
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Use a full mod page URL without spaces.".into());
+    }
+    if input.piece == Piece::Batch {
+        let items = input.batch["items"].as_array().ok_or("Missing inventory")?;
+        let found = items
+            .iter()
+            .filter(|r| r["convert"] == true && ids.iter().any(|s| r["id"] == s.as_str()))
+            .count();
+        if ids.is_empty() || ids.len() > items.len() || found != ids.len() {
+            return Err("Select available armour pieces.".into());
+        }
+    }
     let pwsh = fs::read_to_string(root.join(".work/pwsh.txt"))
         .map_err(|_| "Run Build.ps1 to register PowerShell 7.")?;
     let runner = Path::new(pwsh.trim());
@@ -229,6 +259,8 @@ pub fn convert(root: &Path, input: &Input, body: &str, mode: &str) -> Result<Pat
         )
         .env("JAC_BODY", body)
         .env("JAC_MODE", mode)
+        .env("JAC_SOURCE_URL", url)
+        .env("JAC_SELECTION", json!(ids).to_string())
         .env(
             "JAC_NOTICE_HASH",
             input.review["fingerprint"]
@@ -327,6 +359,9 @@ pub fn import(root: &Path, file: &Path) -> Result<(), String> {
 }
 pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
     let mut item = detect(root, path)?;
+    if item.piece == Piece::Batch && item.batch["supported"] != true {
+        return Ok(item);
+    }
     if item.piece == Piece::Steel {
         if !enabled(root) {
             return Err(
@@ -386,7 +421,14 @@ mod checks {
             assert!(item.check("Vanilla", "MeshOnly").is_ok());
             assert!(item.check("RBBB", "AddOn").is_err());
         }
-        let zip = convert(&root, &item, "Vanilla", "AddOn").unwrap();
+        let ids: Vec<String> = item.batch["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["convert"] == true)
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        let zip = convert(&root, &item, "Vanilla", "AddOn", &ids, "").unwrap();
         println!("{}", zip.display());
     }
 }

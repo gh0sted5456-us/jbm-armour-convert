@@ -1,5 +1,5 @@
 param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly')][string]$Mode='AddOn',
-    [string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
+    [string[]]$SelectedIds,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if((Get-Item .).PSDrive.Name -ne 'F' -or $env:JBM_GAME_TOC){throw 'Use the F: checkout and the pinned game builds.'}
@@ -20,13 +20,25 @@ $finalStage="$job/stage/RuneSchema/mods"
 $stage=if($meshOnly){"$job/donors/RuneSchema/mods"}else{$finalStage}
 $inputs="$job/inputs"
 $legacy="$job/legacy"
-$version='0.4.0-private'
+$version='0.5.0-private'
 $approved=(Get-FileHash ./license-jonesing4space.txt).Hash
 $scan=& $exe --scan-zip $ZipPath|ConvertFrom-Json
 if($LASTEXITCODE -or !$scan.supported){throw 'Unsupported batch. Use the complete, unmodified TikoMods 1.0.0 ZIP.'}
 $sourceHash=(Get-FileHash -LiteralPath $ZipPath).Hash
 if($sourceHash -cne 'B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055'){throw 'Archive changed'}
-$groups=@($scan.items |Where-Object convert |Group-Object module)
+$available=@($scan.items |Where-Object convert)
+if(!$PSBoundParameters.ContainsKey('SelectedIds')){$SelectedIds=$available.id}
+$selection=@($available|Where-Object {$_.id -cin $SelectedIds})
+if(!$selection.Count -or $selection.Count -ne $SelectedIds.Count){throw 'Select valid armour items without duplicates.'}
+if($meshOnly){
+    foreach($set in $available|Where-Object shared|Group-Object shared){
+        $count=@($set.Group|Where-Object {$_.id -cin $SelectedIds}).Count
+        if($count -and $count -ne $set.Count){throw 'These colour variants share one mesh. Uncheck Replace meshes only to convert them separately.'}
+    }
+}
+$groups=@($selection|Group-Object module)
+$hasFighter=$groups.Name -ccontains 'TikoOSRS_FighterTorso'
+if((Get-FileHash -LiteralPath $rt).Hash -ne 'A145F3557EC60B163ED1B78B2F380232D2753FA30350C8013C98E171DB3AE7E7'){throw 'Unexpected retoc version'}
 $review=Get-ConversionNotices $ZipPath $LicenseTxt
 if($NoticeFingerprint -and $NoticeFingerprint -cne $review.fingerprint){throw 'Notices changed. Drop the ZIP again.'}
 $NoticeFingerprint=$review.fingerprint
@@ -64,27 +76,36 @@ function Write-ArmourMaterials([string]$Work,[string]$Legacy){
 $archive=[IO.Compression.ZipFile]::OpenRead($ZipPath)
 try{
     # Dedicated Fighter recipe remains identical for a folder or a batch.
+    if($hasFighter){
     $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $donorMode -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
     $fighterJob=$fighter[0]
     $fighterId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
     Copy-Item -LiteralPath "$fighterJob/stage/$fighterId" -Destination "$stage/$fighterId" -Recurse
+    }
     $others=@($groups|Where-Object Name -ne 'TikoOSRS_FighterTorso')
     foreach($group in $others){
         $module=$group.Name
         $piece=$module.Substring(9)
         Copy-ZipEntry $archive "RuneSchema/mods/$module/assets/10-items.jsonc" "$job/$piece/items.jsonc"
+        ConvertTo-Json -InputObject @($group.Group.id) -Compress | Set-Content -LiteralPath "$job/$piece/selected.json" -Encoding utf8NoBOM
         foreach($ext in 'pak','ucas','utoc'){
             Copy-ZipEntry $archive "RuneSchema/mods/$module/paks/$module/$module.$ext" "$inputs/$module.$ext"
         }
     }
+    if($others.Count){
+    $globalHashes=@{
+        utoc='0E40448D03A7236775C0393BFB76C9FD5862EC8735C402E1AC05102AF68A2A16'
+        ucas='BD4D13B6B426C31710873F9E02CA85C28DA4D4F092695225D611ACDF4C7A16EA'
+    }
     $paks='D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
     foreach($ext in 'utoc','ucas'){
         $global="$paks/global.$ext"
-        if((Get-FileHash -LiteralPath $global).Hash -ne (Get-FileHash -LiteralPath "$fighterJob/retoc-input/global.$ext").Hash){throw 'Global table changed'}
+        if((Get-FileHash -LiteralPath $global).Hash -ne $globalHashes[$ext]){throw 'Global table changed'}
         Copy-Item -LiteralPath $global -Destination $inputs
     }
     & $rt to-legacy $inputs $legacy --version UE5_6 --no-script-objects --no-shaders -f '/MI_'|Out-Null
     if($LASTEXITCODE){throw 'Could not read material instances.'}
+    }
     foreach($group in $others){
         $module=$group.Name
         $piece=$module.Substring(9)
@@ -184,7 +205,7 @@ $units=@(foreach($mod in Get-ChildItem -LiteralPath $stage -Directory){
         if(!$item.PersistenceID -or $persist.ContainsKey($item.PersistenceID)){throw 'Item identity collision'}
         $persist[$item.PersistenceID]=$true
         if($meshOnly){
-            if($item.FemaleMeshData -cin $scan.items.Where({$_.convert}).female -and $item.MaleMeshData -cin $scan.items.Where({$_.convert}).male){$converted++}
+            if($item.FemaleMeshData -cin $selection.female -and $item.MaleMeshData -cin $selection.male){$converted++}
         }elseif($item.FemaleMeshData -like '/Game/JBM/*' -and $item.MaleMeshData -like '/Game/JBM/*'){$converted++}
     }
     $rows=@(foreach($file in Get-ChildItem -LiteralPath $path -File -Recurse |Sort-Object FullName){
@@ -192,9 +213,9 @@ $units=@(foreach($mod in Get-ChildItem -LiteralPath $stage -Directory){
     })
     [ordered]@{Id=$id;Version=$meta.version;Mode=$Mode;Preview=$true;Files=$rows;Paths=@{Steam="Steam/Binaries/Win64/ue4ss/Mods/RuneSchema/mods/$id";GamePass="Game Pass/Binaries/WinGDK/ue4ss/Mods/RuneSchema/mods/$id"}}
 })
-if($units.Count -ne $groups.Count -or $converted -ne $scan.eligible){throw 'Incomplete batch'}
+if($units.Count -ne $groups.Count -or $converted -ne $selection.Count){throw 'Incomplete batch'}
 $allPaths=@{}
-$meshCount=2
+$meshCount=if($hasFighter){2}else{0}
 foreach($group in $others){
     $work="$job/$($group.Name.Substring(9))"
     $meshCount+=(Get-Content "$work/GamePass.json" -Raw|ConvertFrom-Json).results.Count
@@ -206,14 +227,16 @@ foreach($group in $others){
 $guide=@(
     "TikoMods 1.0.0 — JBM $Mode | Private test only. Do not redistribute."
     "Close Dragonwilds first. Extract the RuneSchema folder into ue4ss/Mods."
-    $(if($meshOnly){'Standalone mesh-only test. Remove TikoOSRS_Ahrims, TikoOSRS_Bandos, TikoOSRS_DragonArmour, TikoOSRS_FighterTorso and TikoOSRS_MetalArmour plus their JAC variants first. Do not merge folders.'}elseif($standalone){'Remove the original TikoOSRS_FighterTorso, Bandos, DragonArmour, MetalArmour and Ahrims modules and their JAC add-ons first. Do not merge the folders. Keep other modules.'}else{'Keep TikoOSRS_FighterTorso, Bandos, DragonArmour, MetalArmour and Ahrims installed. Remove their standalone conversions first. Additional items use separate save IDs.'})
+    $(if($meshOnly -or $standalone){'Remove only the original modules listed below and their previous JAC variants. Do not merge folders.'}else{'Keep the modules listed below installed. Additional items use separate save IDs.'})
+    foreach($g in $groups){"  "+$g.Name}
+    'Other modules are not part of this conversion.'
     'JBM is optional. Check the fit on a disposable character with and without JBM.'
     'Headgear, capes and non-armour items have no new morphs. Mixed modules retain original content in Standalone.'
     $(if($meshOnly){'Original shaders are unchanged and may fall back to grey when morphs activate. Check materials in game.'}else{'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'})
     'All original armour by Tiko Developments. See each module for its notices.'
     ''
     'Wearable inventory'
-    foreach($i in $scan.items){$status=if($i.convert){'Converted'}else{'Unchanged'};"$status | $($i.slot) | $($i.name) | $($i.module)"}
+    foreach($i in $scan.items){$status=if($i.id -cin $SelectedIds){'Converted'}else{'Unchanged'};"$status | $($i.slot) | $($i.name) | $($i.module)"}
 )
 $guide|Set-Content "$job/INSTALL-AND-REPORT.txt" -Encoding utf8NoBOM
 $zipOut="$job/JAC-TikoMods-$Mode-$version.zip"
@@ -239,6 +262,6 @@ try{
     if($z.Entries.Count -ne $count -or !$z.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Unexpected archive layout'}
 }finally{$z.Dispose()}
 [IO.File]::Move($pending,$zipOut)
-[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$sourceHash;Inventory=$scan;Converted=$converted;Meshes=$meshCount;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Write-Output "Verified $converted armour definitions, $meshCount unique meshes in $($units.Count) modules."
 Write-Output $zipOut

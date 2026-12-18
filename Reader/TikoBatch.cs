@@ -15,6 +15,7 @@ static class TikoBatch {
     record Item(string module,string id,string name,string slot,string female,string male,bool convert);
     static IEnumerable<Item> ReadItems(string module,Stream stream) {
         using var doc=JsonDocument.Parse(stream,new JsonDocumentOptions {CommentHandling=JsonCommentHandling.Skip,AllowTrailingCommas=true});
+        if(doc.RootElement.ValueKind!=JsonValueKind.Object)yield break;
         foreach(var prop in doc.RootElement.EnumerateObject()){
             var row=prop.Value;
             if(row.ValueKind!=JsonValueKind.Object)continue;
@@ -23,30 +24,52 @@ static class TikoBatch {
             string handle=row.TryGetProperty("WearableEquipmentDataTableRowHandle",out var table)&&table.ValueKind==JsonValueKind.Object&&table.TryGetProperty("RowName",out var rn)?rn.ToString():"";
             if(f==""&&m==""&&handle==""&&!row.TryGetProperty("$WearableBridge",out _))continue;
             string slot=handle.Contains("Armour_Body_")?"Torso":handle.Contains("Armour_Legs_")?"Legs":handle.Contains("Armour_Head_")?"Head":handle.StartsWith("Cape_")?"Cape":"Other";
-            yield return new(module,prop.Name,Field("Name"),slot,f,m,
+            yield return new(module,prop.Name,Field("Name") is {Length:>0} label?label:prop.Name.Split('.').Last(),slot,f,m,
                 slot is "Torso" or "Legs" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
         }
     }
     public static void Scan(string path){
-        using var archive=ZipFile.OpenRead(path);
         var modules=new SortedSet<string>();
         var rows=new List<Item>();
-        int budget=16*1024*1024;
-        Require(archive.Entries.Count<20000,"Too many entries in this ZIP.");
-        foreach(var e in archive.Entries){
-            var hit=Regex.Match(e.FullName.Replace('\\','/'),@"(?:^|/)RuneSchema/mods/([^/]+)/(mod\.json|assets/.+\.jsonc?)$",RegexOptions.IgnoreCase);
-            if(!hit.Success)continue;
+        int budget=16*1024*1024,visited=0;
+        int malformed=0;
+        bool folder=Directory.Exists(path);
+        void Visit(string name,long length,Func<Stream> open){
+            Require(++visited<=20000,"Too many files in this mod.");
+            name=name.Replace('\\','/');
+            var hit=Regex.Match(name,@"(?:^|/)([^/]+)/(mod\.json|assets/.+\.jsonc?)$",RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
+            if(!hit.Success)return;
             string module=hit.Groups[1].Value;
             modules.Add(module);
-            if(hit.Groups[2].Value.Equals("mod.json",StringComparison.OrdinalIgnoreCase))continue;
-            Require(e.Length<=budget,"Oversized asset definitions.");
-            budget-=(int)e.Length;
-            using var stream=e.Open();
-            rows.AddRange(ReadItems(module,stream));
+            if(hit.Groups[2].Value.Equals("mod.json",StringComparison.OrdinalIgnoreCase))return;
+            Require(length<=budget,"Oversized asset definitions.");
+            budget-=(int)length;
+            using var stream=open();
+            var bytes=new byte[(int)length];
+            stream.ReadExactly(bytes);
+            Require(stream.ReadByte()==-1,"Definition size mismatch");
+            try{
+                var found=ReadItems(module,new MemoryStream(bytes)).ToArray();
+                Require(rows.Count+found.Length<=3000,"Too many wearable definitions.");
+                rows.AddRange(found);
+            }catch(JsonException){malformed++;}
         }
-        bool supported=rows.Count==52&&rows.Count(x=>x.convert)==27&&Hash(path)==ZipHash;
-        Console.WriteLine(JsonSerializer.Serialize(new {supported,modules=modules.Count,wearables=rows.Count,
-            eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.female,x.male,convert=supported&&x.convert})}));
+        if(folder){
+            var dir=new DirectoryInfo(path);
+            var opts=new EnumerationOptions{RecurseSubdirectories=true,MaxRecursionDepth=9,AttributesToSkip=FileAttributes.ReparsePoint,IgnoreInaccessible=false};
+            foreach(var f in dir.EnumerateFiles("*",opts))
+                Visit(dir.Name+"/"+Path.GetRelativePath(path,f.FullName),f.Length,f.OpenRead);
+        }else{
+            using var archive=ZipFile.OpenRead(path);
+            foreach(var entry in archive.Entries.Where(e=>e.Name.Length!=0))Visit("ZIP/"+entry.FullName,entry.Length,entry.Open);
+        }
+        bool supported=!folder&&rows.Count==52&&rows.Count(x=>x.convert)==27&&Hash(path)==ZipHash;
+        // The nine metal colourways share one physical mesh pair per slot in this pinned build.
+        Console.WriteLine(JsonSerializer.Serialize(new {supported,modules=modules.Count,wearables=rows.Count,malformed,
+            eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.female,x.male,
+                shared=supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
+                reason=x.slot is "Head" or "Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
+                convert=supported&&x.convert})}));
     }
 
     static string Key(string path)=>"RSDragonwilds/Content/"+path[6..];
@@ -74,6 +97,9 @@ static class TikoBatch {
         using var items=File.OpenRead(Path.Combine(work,"items.jsonc"));
         var rows=ReadItems(module,items).Where(i=>i.convert).ToArray();
         Require(rows.Length==new[]{2,2,18,4}[index],"Wrong item count");
+        var choices=JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(work,"selected.json")))!;
+        rows=rows.Where(row=>choices.Contains(row.id,StringComparer.Ordinal)).ToArray();
+        Require(rows.Length>0 && rows.Length==choices.Length,"Selection changed or unavailable");
         var meshes=new Dictionary<string,string>();
         var materials=new SortedSet<string>(StringComparer.Ordinal);
         var results=new List<object>();

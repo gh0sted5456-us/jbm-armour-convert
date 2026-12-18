@@ -11,7 +11,11 @@ $mode=$manifest.RuntimeUnits[0].Mode
 $meshOnly=$mode -ceq 'MeshOnly'
 $standalone=$meshOnly -or $mode -ceq 'Standalone'
 $changed=0
-if($scan.modules -ne 18 -or $scan.wearables -ne 52 -or $manifest.Converted -ne 27 -or $manifest.Meshes -ne 22 -or $manifest.RuntimeUnits.Count -ne 5 -or $manifest.InGameTested){throw 'Incomplete inventory'}
+$selection=@($scan.items|Where-Object {$_.convert -and (!$manifest.SelectedIds -or $_.id -cin $manifest.SelectedIds)})
+$modules=@($selection.module|Sort-Object -Unique)
+$meshTotal=2*@($selection |ForEach-Object {if($_.module -eq 'TikoOSRS_MetalArmour'){$_.slot}else{$_.id}}|Sort-Object -Unique).Count
+if(!$selection.Count -or ($manifest.SelectedIds -and $selection.Count -ne $manifest.SelectedIds.Count)){throw 'Invalid selection'}
+if($scan.modules -ne 18 -or $scan.wearables -ne 52 -or $manifest.Converted -ne $selection.Count -or $manifest.Meshes -ne $meshTotal -or $manifest.RuntimeUnits.Count -ne $modules.Count -or $manifest.InGameTested){throw 'Incomplete inventory'}
 foreach($slot in @{Torso=14;Legs=13;Head=23;Cape=2}.GetEnumerator()){
     $rows=@($scan.items|Where-Object slot -eq $slot.Key)
     if($rows.Count -ne $slot.Value -or @($rows|Where-Object {$_.convert -ne ($_.slot -in 'Torso','Legs')}).Count){throw 'Slot filtering failed'}
@@ -47,6 +51,10 @@ try{
         foreach($row in $unit.Files){
             if((Get-EntryHash $target.GetEntry($prefix+$row.Path)) -ne $row.SHA256){throw "Bad runtime file $($row.Path)"}
         }
+        if($manifest.SelectedIds){
+            $textReader=[IO.StreamReader]::new($target.GetEntry($prefix+'JBM-CONVERSION.txt').Open())
+            try{if(!$textReader.ReadToEnd().Contains('https://www.nexusmods.com/games/runescapedragonwilds/mods/993')){throw 'Missing JBM link'}}finally{$textReader.Dispose()}
+        }
         $items=Read-BatchJson $target.GetEntry($prefix+'assets/10-items.jsonc')
         foreach($row in $items.Values){
             if($ids.ContainsKey($row.PersistenceID)){throw 'Duplicate item'}
@@ -54,8 +62,11 @@ try{
             if($standalone){
                 if($originals[$row.InternalName] -cne $row.PersistenceID){throw 'Standalone identity changed'}
             }elseif($originals.ContainsKey($row.InternalName) -or $row.PersistenceID -cin $originals.Values){throw 'Add-on identity collision'}
+            $originalId=$row.InternalName -replace '^jac_','tikoosrs_'
+            $selected=@($selection|Where-Object {$_.id.EndsWith(".$originalId")}).Count -gt 0
+            if(!$meshOnly -and (($row.FemaleMeshData -like '/Game/JBM/*') -ne $selected -or ($row.MaleMeshData -like '/Game/JBM/*') -ne $selected)){throw "Unexpected converted item $originalId"}
             if($meshOnly){
-                if($row.FemaleMeshData -cin $scan.items.Where({$_.convert}).female -and $row.MaleMeshData -cin $scan.items.Where({$_.convert}).male){$itemCount++}
+                if($row.FemaleMeshData -cin $selection.female -and $row.MaleMeshData -cin $selection.male){$itemCount++}
             }elseif($row.FemaleMeshData -like '/Game/JBM/*' -and $row.MaleMeshData -like '/Game/JBM/*'){$itemCount++}
         }
         if($meshOnly){
@@ -85,8 +96,9 @@ try{
             }
         }
     }
-    if($itemCount -ne 27 -or !$target.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Missing converted items or report'}
+    if($itemCount -ne $selection.Count -or !$target.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Missing converted items or report'}
     foreach($piece in 'Ahrims','MetalArmour','DragonArmour','Bandos'){
+        if("TikoOSRS_$piece" -notin $modules){continue}
         foreach($client in 'Steam','GamePass'){
             foreach($suffix in '','-JBM'){
                 if($suffix -and !$manifest.CheckedWithJBM){continue}
@@ -97,5 +109,5 @@ try{
             }
         }
     }
-    "PASS $mode - $itemCount armour items, $($ids.Count) total item IDs, five verified runtime roots."
+    "PASS $mode - $itemCount armour items, $($ids.Count) total item IDs, $($modules.Count) verified runtime roots."
 }finally{$target.Dispose();$source.Dispose()}
