@@ -96,7 +96,10 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 #specs{display:grid;grid-template-columns:104px minmax(0,1fr);font-size:12px;line-height:1.5;max-height:calc(90vh - 190px);overflow:auto;user-select:text}
 #specs.compare{grid-template-columns:104px repeat(2,minmax(0,1fr))}
 #specs div{border-top:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere;padding:8px 9px}
-#specs .key{color:var(--muted);padding-left:0}#specs .heading{font-weight:650}#specs .diff{color:var(--aqua);background:#61c4be0a}
+#specs .key{color:var(--muted);padding-left:0}#specs .heading{font-weight:650}
+#specs .diff{color:#c6ffdc;background:linear-gradient(95deg,#35df8538,#35df850a);box-shadow:inset 2px 0 #60e89c99}
+#specs .overwrite{background:linear-gradient(95deg,#2bdd8054,#2bdd8012);box-shadow:inset 3px 0 #6ef6a9}
+#specs .rewriteLabel{display:block;width:fit-content;margin-top:5px;color:#90ffc0;font-weight:650;font-size:11px;letter-spacing:.02em}
 .row .inspect{font-size:12px;padding:5px 9px;color:#cce5f6}
 .row .sub,.itemName{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #meter{width:100%;height:5px;display:block;border:none;margin:0 0 9px;background:none}
@@ -288,9 +291,15 @@ function renderDetails(){
   b.disabled=!original(r,sex)&&!pairFor(r,sex)&&!r[sex.toLowerCase()];
  }
  el("route").textContent=[r.slot,r.slotSource||"Verified profile",r.module,r.shared?"Shared mesh":""].filter(Boolean).join(" · ");
- const add=(s,cls="")=>{const t=document.createElement("div");t.textContent=s??"Unavailable";t.className=cls;out.append(t)};
- function field(key,a,b){
-  add(key,"key");add(a);if(after)add(b,b===a?"":"diff");
+ const add=(s,cls="")=>{const t=document.createElement("div");t.textContent=s??"Unavailable";t.className=cls;out.append(t);return t};
+ function field(key,a,b,overwritten=false){
+  add(key,"key");add(a);
+  if(!after)return;
+  const cell=add(b??"—",overwritten?"diff overwrite":b!==undefined&&b!==a?"diff":"");
+  if(overwritten){
+   const tag=document.createElement("span");
+   tag.className="rewriteLabel";tag.textContent="✓ Overwritten at original path";cell.append(tag);
+  }
  }
  if(!before&&!after||before?.error){
   if(r.clone)field("Cloned item",r.clone);
@@ -299,14 +308,16 @@ function renderDetails(){
  }
  add("Asset","key");add(before?"Original":"No source mesh","heading");if(after)add("Converted","heading");
  const props=(name,key,format=v=>v)=>field(name,before?format(before[key]):"—",after?format(after[key]):"—");
- props("Mesh","mesh");props("Skeleton","skeleton");
+ // A verified mesh-only pair represents a rewritten chunk even when its path is identical.
+ field("Mesh",before?.mesh??"—",after?.mesh,!!after&&outputMode()==="MeshOnly"&&after.mesh===before?.mesh);
+ props("Skeleton","skeleton");
  props("Morphs","morphs",a=>a.length);
  props("Vertices · LOD 0","vertices",v=>v?.toLocaleString());
  props("Bones","bones");props("LODs","lods");props("Material slots","materials",a=>a.length);
  props("Material paths","materials",a=>a.join("\n")||"—");
  props("Morph targets","morphs",a=>a.join("\n")||"—");
- if(r.clone)field("Cloned item",r.clone,"—");
- if(r[side.toLowerCase()])field("Source record",r[side.toLowerCase()],"—");
+ if(r.clone)field("Cloned item",r.clone);
+ if(r[side.toLowerCase()])field("Source record",r[side.toLowerCase()]);
 }
 el("piece").onchange=renderDetails;
 for(const sex of ["Female","Male"])el("show"+sex).onclick=()=>{side=sex;renderDetails()};
@@ -435,6 +446,10 @@ function smokeTest(){
   const mesh={mesh:"test",skeleton:"Iron",materials:[],morphs:[],lods:1,vertices:2,bones:1};
   update({state:"done",pairs:[{sex:"Female",original:mesh,converted:{...mesh,morphs:["JBM"]}}]});
   if(!el("detail").open||!el("specs").textContent.includes("JBM"))throw Error("comparison");
+  const patch=el("specs").querySelector(".overwrite");
+  if(!patch?.textContent.includes("Overwritten")||patch.previousElementSibling.textContent!=="test")throw Error("same-path overwrite");
+  const highlights=[...el("specs").querySelectorAll(".diff")];
+  if(highlights.length!==3||highlights.some(cell=>cell.textContent==="Iron"))throw Error("incorrect change highlights");
   el("detailClose").click();changed(true);
   if(outputMode()!=="MeshOnly")throw Error("default same-path patch");
   el("list").querySelector("input").click();
