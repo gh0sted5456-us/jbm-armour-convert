@@ -64,13 +64,13 @@ static class Fighter {
         slots??=[materials+"MI_FighterTorso_Torso",materials+"MI_FighterTorso_BGloves"];
         skeletonPath??=$"/Game/Art/Skeleton/Armour/{sex}_MED/IronArmour_01/SKEL_{sex}_MED_BODY_IronArmour_01";
         int Read(int i)=>BitConverter.ToInt32(data,i);
-        int SizeField=SizeOffset(data),Compressed=data.Length-114;
-        Require(Read(Compressed)==0 && BitConverter.ToSingle(data,132)==20 && Read(229)==slots.Length &&
-            Convert.ToHexString(data,0,8)=="0002060205020C03","Unknown Tiko inline LOD layout");
+        var layout=new InlineLayout(data);
+        int SizeField=layout.Size,Compressed=data.Length-114;
+        Require(Read(Compressed)==0 && BitConverter.ToSingle(data,layout.Tolerance)==20 && Read(layout.Materials)==slots.Length,"Unexpected inline LOD fields");
         var pkg=new CookedPackage(path,names);
         var unique=slots.Distinct().Order(StringComparer.Ordinal).ToArray();
         int engine=-(unique.Length*2+3),template=engine-1,skeleton=engine-2;
-        Require(Read(8)==skeleton,"Unexpected skeletal import count");
+        Require(Read(layout.Header)==skeleton,"Unexpected skeletal import count");
         pkg.Import(Core,"Class",engine,"SkeletalMesh");
         for(int i=0;i<unique.Length;i++)
             pkg.Import(Engine,"MaterialInstanceConstant",-(2+unique.Length+i),Path.GetFileName(unique[i]));
@@ -82,7 +82,7 @@ static class Fighter {
         pkg.Import(Core,"Class",engine,"MorphTarget");
         pkg.Import(Engine,"MorphTarget",engine,"Default__MorphTarget");
         var dependencies=slots.Select(s=>-2-Array.IndexOf(unique,s)).ToArray();
-        for(int i=0;i<slots.Length;i++)Require(Read(233+44*i)==dependencies[i],"Material index mismatch "+slots[i]);
+        for(int i=0;i<slots.Length;i++)Require(Read(layout.Materials+4+44*i)==dependencies[i],"Material index mismatch "+slots[i]);
 
         V[] Normals(V[] q){
             var result=new V[q.Length];
@@ -116,20 +116,20 @@ static class Fighter {
         using var bytes=new MemoryStream();
         using var w=new BinaryWriter(bytes);
         // Unversioned fragments for Skeleton, LODInfo, vertex colors, MorphTargets and SamplingInfo.
-        w.Write(Convert.FromHexString("00020602050208020303"));
-        w.Write(data,8,132-8);
+        w.Write(layout.WithMorphs);
+        w.Write(data,layout.Header,layout.Tolerance-layout.Header);
         w.Write(1f); // MorphTargetPositionErrorTolerance matches MorphStream precision
-        w.Write(data,136,Insert-136);
+        w.Write(data,layout.Tolerance+4,layout.Insert-layout.Tolerance-4);
         var refs=Enumerable.Range(1,deltas.Count).ToArray();
         w.Write(refs.Length);
         foreach(int i in refs)w.Write(i);
-        w.Write(data,Insert,Compressed-Insert);
+        w.Write(data,layout.Insert,Compressed-layout.Insert);
         w.Write(1);
         int start=(int)bytes.Position;
         gpu.Write(w);
         int added=(int)bytes.Position-start;
         w.Write(data,Compressed+4,data.Length-Compressed-4);
-        bytes.Position=SizeField+6+refs.Length*4;
+        bytes.Position=SizeField+layout.WithMorphs.Length-layout.Header+4+refs.Length*4;
         w.Write(Read(SizeField)+added);
         pkg.Export(-1,template,0,Path.GetFileName(path),bytes.ToArray(),[skeleton,..refs,..dependencies.Distinct()],[],true);
         pkg.Save(tree,bulk+(int)bytes.Length-86);
@@ -157,8 +157,7 @@ static class Fighter {
 
     // The two body exports share UV islands, but differ in indexing and split seams.
     // Resolve mirrored UVs by position. JBM sets this fixed target only while active.
-    internal static int SizeOffset(byte[] data) =>
-        Enumerable.Range(850,Math.Min(data.Length-854,8500)).Single(i=>BitConverter.ToInt32(data,i)==data.Length-100-i);
+    internal static int SizeOffset(byte[] data) => new InlineLayout(data).Size;
 
     internal static V[] Standard(V[] p,FStaticLODModel stock,string input,Reference reference,int count=3343){
         var (body,coords,_)=Gloves.ReadUv(input,reference);

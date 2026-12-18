@@ -50,7 +50,7 @@ static class AutoPack {
             bool enabled=part.Slot!="Head"&&!rigid.Contains(id);
             Require(motion.TryAdd(part,enabled)||motion[part]==enabled,"Conflicting shared jiggle settings");
         }
-        Require(!index.Plans.Any(p=>!ids.Contains(p.Key)&&p.Value.Any(motion.ContainsKey)),"Select all colours sharing one mesh.");
+        Require(!index.Plans.Any(p=>!ids.Contains(p.Key)&&p.Value.Any(motion.ContainsKey)),"Select all items sharing one mesh.");
         var entries=archive.Entries.Where(e=>e.Name.Length!=0).ToDictionary(e=>Norm(e.FullName),CI);
         Require(entries.Values.Sum(e=>e.Length)<=1024L*1024*1024&&entries.All(e=>e.Key.Length<=512&&!e.Key.Any(char.IsControl)&&
             !e.Key.Contains(':')&&e.Key.Split('/').All(s=>s is not ("" or "." or "..")&&s==s.TrimEnd(' ','.'))&&
@@ -121,10 +121,12 @@ static class AutoPack {
                 reports.Add(AutoFit.Verify(src,check,part,fits[part],File.ReadAllBytes(Path.Combine(raw,"chunks",chunk))));
             writes.Add(stem+".utoc",result+".utoc");
             writes.Add(stem+".ucas",result+".ucas");
-            string prefix=stem[..(stem.LastIndexOf('/')+1)];
+            string prefix=TrioIndex.PackageRoot(stem);
             var marker=entries.Keys.Where(k=>k.EndsWith("/mod.json",StringComparison.OrdinalIgnoreCase)&&prefix.StartsWith(k[..^8],StringComparison.OrdinalIgnoreCase)).OrderByDescending(k=>k.Length).FirstOrDefault();
-            if(marker!=null)prefix=marker[..^8];
-            else if(entries.ContainsKey("mod.json"))prefix="";
+            if(!stem.Contains("/paks/",StringComparison.OrdinalIgnoreCase)){
+                if(marker!=null)prefix=marker[..^8];
+                else if(entries.ContainsKey("mod.json"))prefix="";
+            }
             foreach(string file in Directory.EnumerateFiles(docs,"*",SearchOption.AllDirectories)){
                 string name=prefix+Norm(Path.GetRelativePath(docs,file));
                 if(entries.TryGetValue(name,out var existing)){
@@ -134,8 +136,9 @@ static class AutoPack {
                 writes.TryAdd(name,file);
             }
         }
+        ArchiveInventory.Refresh(job,entries,writes);
         Progress(90,"Verifying ZIP members");
-        var output=Path.Combine(job,"JBM-Standalone-0.7.0.zip");
+        var output=Path.Combine(job,"JBM-Standalone-0.7.1.zip");
         var hashes=new Dictionary<string,string>(CI);
         using(var zip=ZipFile.Open(output+".partial",ZipArchiveMode.Create)){
             foreach(var name in entries.Keys.Concat(writes.Keys).Distinct(CI)){

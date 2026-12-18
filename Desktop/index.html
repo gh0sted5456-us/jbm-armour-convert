@@ -481,7 +481,7 @@ function drawList(){
   row.title=[r.name,r.slot,r.slotSource,r.reason].filter(Boolean).join(" · ");
   if(canMove(r)){
    const label=document.createElement("label");label.className="motion";
-   label.title=r.shared?"Jiggle affects all colours using this mesh.":"Turn off for rigid armour. Shape morphs stay on.";
+   label.title=r.shared?"Jiggle affects all items using this mesh.":"Turn off for rigid armour. Shape morphs stay on.";
    const toggle=document.createElement("input");toggle.type="checkbox";toggle.setAttribute("role","switch");
    toggle.setAttribute("aria-label","Jiggle · "+r.name);toggle.checked=!rigid.has(motionKey(r));toggle.disabled=busy;
    toggle.onchange=()=>{
@@ -543,7 +543,7 @@ function draw(refresh=true){
  else if(selected("body")!==item.body)message("This armour requires the "+item.body+" source profile.","error");
  else if(item.body==="RBBB")message("Steel chest only. Creates a separate self-contained item.");
  else if(!item.full&&outputMode()==="MeshOnly")message("Drop the full Fighter Torso folder to preserve its original module paths.");
- else if(partial)message("Shared mesh. Select all colours for that slot or clear them all.","error");
+ else if(partial)message("Shared mesh. Select all items using it or clear them all.","error");
  else if(batch?.automatic)message("Matched to JBM rigs. Standalone keeps the original ZIP layout. Turn off Jiggle for rigid pieces.");
  else if(outputMode()==="MeshOnly")message("Turn off Jiggle for rigid pieces. Shared colours use the same setting.");
  else message("Adds separate items for your selection. Keep the original installed.");

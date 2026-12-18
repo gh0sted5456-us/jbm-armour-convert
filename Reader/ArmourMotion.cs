@@ -81,15 +81,23 @@ static class ArmourMotion {
             if(body==sex&&channels.Contains(channel))fields.Add((parent,pose,samples));
         }
         int Read(int i)=>BitConverter.ToInt32(src,i);
-        int bones=233+44*Read(229),count=Read(bones),poses=bones+4+count*12,map=poses+4+count*80;
-        int active=map+count*12+22,sections=active+4+count*2;
-        int size=Fighter.SizeOffset(src),palette=sections+37;
-        Require(count==(legs?16:63)&&Read(poses)==count&&Read(map)==count&&Read(active)==count,"Unsupported Tiko skeleton");
-        var parents=fields.Select(f=>Enumerable.Range(0,count).Single(i=>names[Read(bones+4+12*i)]==f.parent)).ToArray();
+        var layout=new InlineLayout(src);
+        int bones=layout.Bones,count=layout.Count,poses=layout.Poses,map=layout.Map;
+        int active=layout.Active,sections=layout.Sections,size=layout.Size;
+        Require(count+added<=ushort.MaxValue&&Read(sections)==lod.Sections!.Length,"Unsupported skeleton or section count");
+        var parents=fields.Select(f=>{
+            var indices=Enumerable.Range(0,count).Where(i=>names[Read(bones+4+12*i)]==f.parent&&Read(bones+8+12*i)==0).ToArray();
+            Require(indices.Length==1,"Missing or ambiguous motion parent "+f.parent);
+            return indices[0];
+        }).ToArray();
+        foreach(int offset in new[]{active,layout.Required}){
+            var set=Enumerable.Range(0,Read(offset)).Select(i=>(int)BitConverter.ToUInt16(src,offset+4+2*i)).ToHashSet();
+            Require(set.Count==Read(offset)&&set.Max()<count&&parents.All(set.Contains),"Motion parent unavailable in this LOD");
+        }
         var palettes=new List<int>();
         int[] limits=new int[hits.Length];
         for(int j=0;j<Read(sections);j++){
-            int n=Read(palette);
+            int palette=layout.Palettes[j],n=Read(palette);
             Require(n>0&&n+added<=255,"Bad palette");
             if(!fighter){
                 var s=lod.Sections![j];
@@ -101,12 +109,9 @@ static class ArmourMotion {
                 Array.Fill(limits,n,0,3343);
                 palettes.Add(palette);
             }
-            palette+=71+2*n;
         }
-        int required=palette-33;
-        Require(Read(required)>0&&Read(required)<=count&&required+4+2*Read(required)==size,"Invalid required bones");
-        int weight=src.AsSpan().IndexOf(BitConverter.GetBytes(hits.Length*8))+4;
-        Require(weight>size && weight+hits.Length*8<src.Length,"Missing four-influence weight buffer");
+        int required=layout.Required;
+        var (weight,width)=layout.Skin(src,hits.Length);
         var weights=new float[hits.Length*added];
         var data=(byte[])src.Clone();
         for(int i=0;i<hits.Length;i++){
@@ -115,9 +120,12 @@ static class ArmourMotion {
             var soft=fields.Select(f=>(int)MathF.Round(255*(
                 f.weights[hit.Face.A]*hit.Weights.X+f.weights[hit.Face.B]*hit.Weights.Y+f.weights[hit.Face.C]*hit.Weights.Z))).ToArray();
             if(soft.Sum()==0)continue;
-            int at=weight+i*8;
+            int at=weight+i*2*width;
             var list=new List<(int joint,int weight)>();
-            for(int k=0;k<4;k++)if(src[at+4+k]>0)list.Add((src[at+k],src[at+4+k]));
+            for(int k=0;k<width;k++)if(src[at+width+k]>0){
+                Require(src[at+k]<limits[i],"Source weight indexes a missing section bone");
+                list.Add((src[at+k],src[at+width+k]));
+            }
             Require(list.Sum(x=>x.weight)==255,"Bad source weights");
             // Copy the active skin contribution, retaining the relative blend of the
             // original joints for the remaining weight. The source favours spine_02.
@@ -131,14 +139,14 @@ static class ArmourMotion {
             list[0]=(list[0].joint,list[0].weight+remaining-total);
             for(int side=0;side<added;side++)list.Add((limits[i]+side,soft[side]));
             list=list.Where(x=>x.weight>0).OrderByDescending(x=>x.weight).ToList();
-            while(list.Count>4){
+            while(list.Count>width){
                 var removed=list[^1];list.RemoveAt(list.Count-1);
                 list[0]=(list[0].joint,list[0].weight+removed.weight);
             }
-            Array.Clear(data,at,8);
+            Array.Clear(data,at,2*width);
             for(int k=0;k<list.Count;k++){
                 var (index,value)=list[k];
-                data[at+k]=(byte)index;data[at+4+k]=checked((byte)value);
+                data[at+k]=(byte)index;data[at+width+k]=checked((byte)value);
                 if(index>=limits[i])weights[i*added+index-limits[i]]=value/255f;
             }
         }

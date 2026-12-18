@@ -11,7 +11,10 @@ using static Program;
 static class TikoBatch {
     const string Original="/Game/Mods/TikoOSRS/";
     static readonly string[] Modules=["Bandos","DragonArmour","MetalArmour","Ahrims","HelmOfNeitiznot","SlayerHelmet","FighterTorso"];
-    internal sealed record Item(string module,string id,string name,string slot,string slotSource,string clone,string female,string male,bool convert);
+    internal sealed record Item(string module,string id,string name,string slot,string slotSource,string clone,string female,string male,bool convert){
+        public string Internal {get;init;}="";
+        public string Persistent {get;init;}="";
+    }
     static IEnumerable<Item> ReadItems(EquipmentSlots? index,string module,Stream stream) {
         using var doc=JsonDocument.Parse(stream,new JsonDocumentOptions {CommentHandling=JsonCommentHandling.Skip,AllowTrailingCommas=true});
         if(doc.RootElement.ValueKind!=JsonValueKind.Object)yield break;
@@ -25,7 +28,9 @@ static class TikoBatch {
             var match=EquipmentSlots.Resolve(index,row,Field("$Clone"),f,m,handle);
             string slot=match.Slot;
             yield return new(module,prop.Name,Field("Name") is {Length:>0} label?label:prop.Name.Split('.').Last(),slot,match.Source,Field("$Clone"),f,m,
-                match.Verified && slot is "Torso" or "Legs" or "Head" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n));
+                match.Verified && slot is "Torso" or "Legs" or "Head" && f.StartsWith(Original)&&m.StartsWith(Original)&&Modules.Any(n=>module=="TikoOSRS_"+n)){
+                    Internal=Field("InternalName"),Persistent=Field("PersistenceID")
+                };
         }
     }
     public static void Scan(string path,EquipmentSlots? index,string? warning,string game,string mapping,string? autoJob=null){

@@ -29,11 +29,11 @@ static class AutoFit {
         new MeshSwap.Zen(raw).Validate();
         var (_,data)=Fighter.Read(raw,BitConverter.ToInt32(raw,60)-2);
         var unique=slots.Distinct().Order(StringComparer.Ordinal).ToArray();
-        Require(data.Length>854&&Convert.ToHexString(data,0,8)=="0002060205020C03"
-            &&BitConverter.ToSingle(data,132)==20&&BitConverter.ToInt32(data,229)==slots.Length
-            &&BitConverter.ToInt32(data,8)==-(2*unique.Length+5)&&BitConverter.ToInt32(data,data.Length-114)==0,"Different inline mesh layout");
-        for(int i=0;i<slots.Length;i++)Require(BitConverter.ToInt32(data,233+44*i)==-2-Array.IndexOf(unique,slots[i]),"Unsupported material imports");
-        _=Fighter.SizeOffset(data);
+        var layout=new InlineLayout(data);
+        Require(BitConverter.ToSingle(data,layout.Tolerance)==20&&BitConverter.ToInt32(data,layout.Materials)==slots.Length
+            &&BitConverter.ToInt32(data,layout.Header)==-(2*unique.Length+5)&&BitConverter.ToInt32(data,data.Length-114)==0,"Different inline mesh layout");
+        Require(layout.Count==mesh.ReferenceSkeleton.FinalRefBoneInfo.Length&&layout.Palettes.Length==lod.Sections!.Length,"Skeleton or section count mismatch");
+        for(int i=0;i<slots.Length;i++)Require(BitConverter.ToInt32(data,layout.Materials+4+44*i)==-2-Array.IndexOf(unique,slots[i]),"Unsupported material imports");
     }
     static byte[] PositionHash(int[] values)=>System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(values.AsSpan()));
     static byte[] Quantized(V[] offsets){
@@ -84,7 +84,7 @@ static class AutoFit {
             ArmourMotion.Binding? motion=null;
             if(moving){
                 try{(names,data,motion)=ArmourMotion.Extend(input,sex,piece.Slot=="Legs",names,data,hits,lod);}
-                catch(Exception){throw new InvalidDataException("Turn off Jiggle for "+original.Name+". Its weights need a different motion layout.");}
+                catch(Exception ex){throw new InvalidDataException("Jiggle unavailable for "+original.Name+". "+ex.Message,ex);}
             }
             string dest=$"/Game/JBM/AutoFit/Part{number:D4}/"+original.Name;
             Fighter.Mesh(tree,dest,sex,names,data,xyz,faces,sections,deltas,false,Slots(original),original.Skeleton!.ResolvedObject!.GetPathName().Split('.')[0]);
@@ -102,7 +102,15 @@ static class AutoFit {
         var lod=actual.LODModels!.Single();
         Require(Proof.Points(lod).SequenceEqual(Proof.Points(old.LODModels!.Single()))&&Proof.Faces(lod).SequenceEqual(Proof.Faces(old.LODModels!.Single())),"Neutral mesh changed");
         Require(actual.ReferenceSkeleton.FinalRefBoneInfo.Length==old.ReferenceSkeleton.FinalRefBoneInfo.Length+(fit.Motion?.Names.Length??0),"Motion bone count changed");
-        fit.Motion?.Check(actual);
+        var originalBones=old.ReferenceSkeleton.FinalRefBoneInfo;
+        var bones=actual.ReferenceSkeleton.FinalRefBoneInfo;
+        Require(originalBones.Select(b=>(b.Name.Text,b.ParentIndex)).SequenceEqual(
+            bones.Take(originalBones.Length).Select(b=>(b.Name.Text,b.ParentIndex))),"Source bone hierarchy changed");
+        if(fit.Motion is {} motion){
+            Require(bones.Skip(originalBones.Length).Select(b=>b.Name.Text).SequenceEqual(motion.Names)&&
+                bones.Skip(originalBones.Length).All(b=>b.ParentIndex>=0&&b.ParentIndex<originalBones.Length),"Motion hierarchy changed");
+            motion.Check(actual);
+        }
         var gpu=lod.MorphTargetVertexInfoBuffers!;
         Require(actual.MorphTargets!.Select(m=>m.ResolvedObject!.Name.Text).SequenceEqual(fit.Morphs)&&gpu.BatchesPerMorph.Length==fit.Morphs.Length&&gpu.BatchesPerMorph.All(n=>n>0),"Invalid morph batches");
         Require(gpu.PositionPrecision==MorphStream.Precision,"Unexpected morph precision");
@@ -127,6 +135,6 @@ static class AutoFit {
             var dep=pkg.ImportedPackages.Value[link.ImportedPackageIndex];
             Require(dep!=null&&dep.ExportMap.Any(x=>x.PublicExportHash==pkg.ImportedPublicExportHashes![link.ImportedPublicExportHashIndex]),"Missing dependency for "+actual.Name);
         }
-        return new {original=MeshReport.Describe(old),converted=MeshReport.Describe(actual)};
+        return new {original=MeshReport.Describe(old),converted=MeshReport.Describe(actual),motionVertices=fit.Motion?.Vertices??0};
     }
 }

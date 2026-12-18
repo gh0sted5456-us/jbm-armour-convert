@@ -32,7 +32,59 @@ sealed class TrioIndex {
         }
     }
     readonly Dictionary<string,Set> groups=new(StringComparer.OrdinalIgnoreCase);
+    // Read only literal item data, never evaluate or load mod scripts.
+    readonly Dictionary<(string item,string persistent),HashSet<(string slot,string suffix)>> bindings=new();
+    int scriptBudget=4*1024*1024;
+    void ReadBindings(long length,Func<Stream> open){
+        if(length<=0||length>scriptBudget||length>1024*1024)return;
+        scriptBudget-=(int)length;
+        using var input=open();
+        var bytes=new byte[(int)length];
+        input.ReadExactly(bytes);
+        foreach(string line in System.Text.Encoding.UTF8.GetString(bytes).Split('\n')){
+            if(line.Length>4096||!line.TrimStart().StartsWith('{')||!line.Contains('}'))continue;
+            var values=new Dictionary<string,string>();
+            foreach(Match m in Regex.Matches(line[..line.IndexOf('}')],"""(?:[{,]\s*)(internal|id|slot|owned)\s*=\s*['"]([A-Za-z0-9_-]+)['"]""",RegexOptions.NonBacktracking))
+                values[m.Groups[1].Value]=m.Groups[2].Value;
+            if(values.Count!=4)continue;
+            var key=(values["internal"],values["id"]);
+            if(!bindings.TryGetValue(key,out var refs))bindings[key]=refs=new();
+            refs.Add((values["slot"]=="Body"?"Torso":values["slot"],values["owned"]));
+        }
+    }
+    public static string PackageRoot(string stem){
+        int marker=stem.LastIndexOf("/paks/",StringComparison.OrdinalIgnoreCase);
+        return marker>=0?stem[..(marker+1)]:stem[..(stem.LastIndexOf('/')+1)];
+    }
+    void Reconcile(TikoBatch.Item[] definitions,List<TikoBatch.Item> rows,List<(string id,AutoFit.Piece[] parts)> found){
+        var singles=found.Where(f=>f.parts.Length==1&&f.id.StartsWith("mesh-")).ToArray();
+        var merged=new HashSet<string>();
+        foreach(var item in definitions){
+            if(item.female!=""||item.male!=""||item.slotSource is not ("Game item" or "Item slot")||
+                !bindings.TryGetValue((item.Internal,item.Persistent),out var refs)||refs.Count!=1)continue;
+            var (slot,suffix)=refs.Single();
+            if(slot!=item.slot)continue;
+            var matches=singles.Where(f=>{
+                var part=f.parts[0];
+                return part.Slot==slot&&Path.GetFileName(PackageRoot(part.Stem).TrimEnd('/'))==item.module
+                    &&part.Path.EndsWith("_"+suffix,StringComparison.Ordinal);
+            }).OrderBy(f=>f.parts[0].Sex).ToArray();
+            if(matches.Length!=2)continue;
+            var a=matches[0];var b=matches[1];
+            var first=a.parts[0];var second=b.parts[0];
+            if(first.Sex!='F'||second.Sex!='M'||first.Stem!=second.Stem)continue;
+            int index=rows.IndexOf(item);
+            if(index<0)continue;
+            rows[index]=item with {female=a.id,male=b.id,slotSource="Item and script binding"};
+            if(Reasons.TryGetValue(a.id,out var why)||Reasons.TryGetValue(b.id,out why))Reasons[item.id]=why;
+            found.Add((item.id,[first,second]));
+            merged.Add(a.id);merged.Add(b.id);
+        }
+        rows.RemoveAll(r=>merged.Contains(r.id));
+        found.RemoveAll(f=>merged.Contains(f.id));
+    }
     public void Visit(string name,long length,Func<Stream> open){
+        if(name.EndsWith(".lua",StringComparison.OrdinalIgnoreCase)){ReadBindings(length,open);return;}
         string ext=Path.GetExtension(name);
         if(!Extensions.Contains(ext,StringComparer.OrdinalIgnoreCase))return;
         if(name.Length>1024||name.Contains(':')||name.Split('/').Any(s=>s is "" or "." or ".."))return;
@@ -131,7 +183,7 @@ sealed class TrioIndex {
                             var bytes=p.Files[key].Read();
                             if(bytes.Length<144)continue;
                             int offset=BitConverter.ToInt32(bytes,4);
-                            if(offset<144||offset>bytes.Length-8||BitConverter.ToUInt64(bytes,offset)!=0x030c020502060200UL)continue;
+                            if(offset<144||offset>bytes.Length-8||!InlineLayout.Recognized(bytes.AsSpan(offset)))continue;
                         }
                         var mesh=p.LoadPackage(key[..^7]).GetExports().OfType<USkeletalMesh>().SingleOrDefault();
                         if(mesh?.LODModels is not {Length:>0})continue;
@@ -145,12 +197,12 @@ sealed class TrioIndex {
                             AutoFit.Check(mesh,p.Files[key].Read());
                         }catch(Exception ex){issues[path]=ex is InvalidDataException?ex.Message:"Unsupported mesh layout";}
                         parts[path]=part;
-                        if(targets.Contains(path)||definitions.Any(d=>d.module==module))continue;
+                        if(targets.Contains(path)||definitions.Any(d=>d.module==module&&(d.female!=""||d.male!="")))continue;
                         string id="mesh-"+Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(set.Key+"|"+path)))[..24];
                         details[id]=report;
                         rows.Add(new(module,id,name,part.Slot,stock==null?"Armour rig":"Game mesh","",sex=='M'?"":id,sex=='M'?id:"",false));
                         if(issues.TryGetValue(path,out var why))Reasons[id]=why;
-                        else found.Add((id,[part]));
+                        found.Add((id,[part]));
                     }catch(Exception){continue;}
                 }
                 foreach(var row in definitions){
@@ -175,6 +227,7 @@ sealed class TrioIndex {
                 set.Inspection=parts.Count==0?"No readable armour meshes":$"{parts.Count} armour meshes";
             }catch(Exception){set.Inspection="Cannot read this IoStore container";}
         }
+        Reconcile(definitions,rows,found);
         if(!automatic)return;
         var conflicts=found.SelectMany(f=>f.parts).GroupBy(p=>p.Path,StringComparer.OrdinalIgnoreCase)
             .Where(g=>g.Select(p=>p.Stem).Distinct().Count()>1).Select(g=>g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);

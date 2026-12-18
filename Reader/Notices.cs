@@ -56,8 +56,9 @@ static class Notices {
             using var zip = ZipFile.OpenRead(path);
             Require(zip.Entries.Count<=20000,"Too many archive members.");
             var roots=zip.Entries.Select(e=>e.FullName.Replace('\\','/'))
-                .Where(s=>s.EndsWith("/mod.json",StringComparison.OrdinalIgnoreCase))
-                .Select(s=>s[..^8]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .Select(s=>s.EndsWith("/mod.json",StringComparison.OrdinalIgnoreCase)?s[..^8]:
+                    s.EndsWith(".utoc",StringComparison.OrdinalIgnoreCase)?TrioIndex.PackageRoot(s):"")
+                .Where(s=>s.Length>0).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var e in zip.Entries) {
                 Visit();
                 if (e.Name.Length == 0) continue;
