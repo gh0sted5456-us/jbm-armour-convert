@@ -15,7 +15,7 @@ if((Get-FileHash -LiteralPath $rt).Hash -ne 'A145F3557EC60B163ED1B78B2F380232D27
 . "$PSScriptRoot/Fighter-Source.ps1"
 $standalone=$Mode -eq 'Standalone'
 $moduleId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
-$version='0.3.0-private'
+$version='0.3.1-private'
 $id=[guid]::NewGuid().ToString('N')
 $job="$PWD/.work/Fighter/$id"
 $mod="$job/stage/$moduleId"

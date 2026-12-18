@@ -21,7 +21,7 @@ $finalStage="$job/stage/RuneSchema/mods"
 $stage=if($meshOnly){"$job/donors/RuneSchema/mods"}else{$finalStage}
 $inputs="$job/inputs"
 $legacy="$job/legacy"
-$version='0.5.0-private'
+$version='0.5.1-private'
 $approved=(Get-FileHash ./license-jonesing4space.txt).Hash
 function Send-BatchProgress([int]$Percent,[string]$Stage){
     if($env:JAC_PROGRESS -eq '1'){[Console]::WriteLine("JAC_PROGRESS=$Percent|$Stage")}

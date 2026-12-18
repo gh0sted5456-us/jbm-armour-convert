@@ -211,6 +211,7 @@ static class TikoBatch {
                     Require(Proof.Points(result).SequenceEqual(xyz)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
                     Require(actual.Skeleton!.ResolvedObject!.GetPathName().Split('.')[0]==rig&&Slots(actual).SequenceEqual(slots.Select(Remap)),"Skeleton or materials changed");
                     var raw=runtime.Files[Key(dest)+".uasset"].Read();
+                    Fighter.ValidateMorphOwners(raw,deltas.Count,dest);
                     int size=Fighter.SizeOffset(data);
                     Require(raw.AsSpan().IndexOf(data.AsSpan(147,size-147))>=0 && raw.AsSpan().IndexOf(data.AsSpan(size+4,data.Length-114-size-4))>=0,"Rig or render buffers changed");
                     if(chest!=null)Require(FighterRig.Weights(actual).SequenceEqual(chest),"Chest bindings changed");

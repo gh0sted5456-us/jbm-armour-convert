@@ -54,6 +54,7 @@ static class MeshSwap {
         stream.Position=b.At(9)+shift-16;
         w.Write(original,a.At(9)-16,16); // public export hash, flags, filter
         var result=stream.ToArray();new Zen(result).Validate();
+        Fighter.ValidateMorphOwners(result,(b.At(9)-b.At(8))/72-1,path);
         Require(result.AsSpan().IndexOf("/Game/JBM/"u8)<0,"Unexpected external JBM reference");
         return result;
     }

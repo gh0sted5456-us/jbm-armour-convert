@@ -94,6 +94,25 @@ try{
             $piece=$unit.Id.Substring(9)
             $swap=Get-Content -LiteralPath "$Job/$piece/swap.json" -Raw|ConvertFrom-Json
             if($swap.Source -cne $unit.Id -or $swap.ChunkCount -ne $swap.Unchanged+$swap.Changed.Count){throw 'Wrong swap inventory'}
+            # Inspect the actual Zen payload. An in-range index can still point to a
+            # sibling morph (the old fixed 63 also crashed every Rune leg package).
+            foreach($chunk in $swap.Changed){
+                if($chunk.Id -cnotmatch '^[a-f0-9]{16}00000001$'){throw 'Invalid mesh chunk ID'}
+                $bytes=[IO.File]::ReadAllBytes("$Job/$piece/raw/chunks/$($chunk.Id)")
+                $header=[BitConverter]::ToInt32($bytes,4)
+                $map=[BitConverter]::ToInt32($bytes,32)
+                $count=([BitConverter]::ToInt32($bytes,36)-$map)/72
+                if($count -lt 2 -or $count -gt 128 -or $count%1){throw "Unexpected export count for $($chunk.Path)"}
+                for($i=0;$i -lt $count-1;$i++){
+                    $entry=$map+72*$i
+                    $pos=$header+[BitConverter]::ToInt64($bytes,$entry)
+                    $outer=[BitConverter]::ToInt64($bytes,($entry+24))
+                    $base=[BitConverter]::ToInt32($bytes,($pos+2))
+                    if($outer -ne $count-1 -or $base -ne $outer+1){
+                        throw "Morph $i in $($chunk.Path) has BaseSkelMesh $base, expected $count"
+                    }
+                }
+            }
             $changed+=$swap.Changed.Count
             foreach($entry in $source.Entries|Where-Object {$_.FullName.StartsWith($prefix) -and $_.Name -notmatch '\.(ucas|utoc)$'}){
                 if((Get-EntryHash $entry) -ne (Get-EntryHash $target.GetEntry($entry.FullName))){throw "Changed original file $($entry.FullName)"}

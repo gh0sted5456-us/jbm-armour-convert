@@ -102,7 +102,11 @@ static class Fighter {
             var (count,affected)=gpu.Add(d,normals.Zip(baseNormals,V.Subtract).ToArray(),sections);
             using var meta=new MemoryStream();
             using var mw=new BinaryWriter(meta);
-            mw.Write(Convert.FromHexString("00033F00000000000000050001000000"));
+            // UMorphTarget.BaseSkelMesh is a one-based local FPackageIndex.
+            // The mesh follows the morph exports. Its index varies with active targets.
+            mw.Write((ushort)0x0300);
+            mw.Write(mesh);
+            mw.Write(Convert.FromHexString("00000000050001000000"));
             mw.Write(1);mw.Write(count);mw.Write(count);mw.Write(affected.Length);
             foreach(int s in affected)mw.Write(s);
             mw.Write(0);mw.Write(0);
@@ -129,6 +133,26 @@ static class Fighter {
         w.Write(Read(SizeField)+added);
         pkg.Export(-1,template,0,Path.GetFileName(path),bytes.ToArray(),[skeleton,..refs,..dependencies.Distinct()],[],true);
         pkg.Save(tree,bulk+(int)bytes.Length-86);
+    }
+
+    // For our UE 5.6 packages, the Zen export outer is zero-based while the
+    // serialized UObject reference is one-based. Checking only morph names and
+    // GPU buffers misses both invalid indices and references to sibling morphs.
+    internal static void ValidateMorphOwners(byte[] zen,int morphs,string path){
+        int header=BitConverter.ToInt32(zen,4),map=BitConverter.ToInt32(zen,32);
+        int end=BitConverter.ToInt32(zen,36);
+        Require(morphs>0&&map>0&&end<=header&&header<zen.Length&&
+            end-map==checked((morphs+1)*72),"Unexpected morph export layout "+path);
+        for(int i=0;i<morphs;i++){
+            int entry=map+i*72;
+            long offset=BitConverter.ToInt64(zen,entry),size=BitConverter.ToInt64(zen,entry+8);
+            Require(offset>=0&&size>=16&&offset<=zen.Length-header-size,"Invalid morph payload "+path);
+            int pos=header+(int)offset;
+            int owner=BitConverter.ToInt32(zen,pos+2);
+            Require(BitConverter.ToInt64(zen,entry+24)==morphs&&
+                BitConverter.ToUInt16(zen,pos)==0x0300&&owner==morphs+1,
+                $"Incorrect morph owner for {path} export {i}: BaseSkelMesh {owner}, expected {morphs+1}");
+        }
     }
 
     // The two body exports share UV islands, but differ in indexing and split seams.
@@ -252,6 +276,7 @@ static class Fighter {
             var result=sk.LODModels!.Single();
             Require(Proof.Points(result).SequenceEqual(p)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
             var zen=provider.Files[Key(path)+".uasset"].Read();
+            ValidateMorphOwners(zen,deltas.Count,path);
             Require(zen.AsSpan().IndexOf(data.AsSpan(Insert,sizeField-Insert))>=0 &&
                 zen.AsSpan().IndexOf(data.AsSpan(sizeField+4,309764-7425-4))>=0,"Source rig or render buffers changed");
             if(chest!=null){
