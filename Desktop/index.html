@@ -5,35 +5,47 @@
 <title>JBM Armour Converter</title>
 <style>
 :root{color-scheme:dark;--text:#f3f7fc;--muted:#b1c3d2;--aqua:#8be4d4;--line:#c7ebff26;--gold:#f2ce8c;--shadow:inset 0 1px #ffffff0d,0 16px 32px #010c191e}
-*{box-sizing:border-box}body{margin:0;color:var(--text);font:14px/1.45 "Segoe UI",sans-serif;background:#0a1728;user-select:none}
+*{box-sizing:border-box}
+/* Match the native caption in frame.rs at the top of the window. */
+body{margin:0;color:var(--text);font:14px/1.45 "Segoe UI",sans-serif;user-select:none;background:#0a1826;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif}
 #sky{position:fixed;inset:0;width:100%;height:100%;z-index:-2}
-main{height:100vh;min-height:590px;max-width:1320px;margin:auto;display:flex;flex-direction:column;padding:20px 28px 14px}
+main{height:100vh;min-height:590px;margin:auto;display:flex;flex-direction:column;padding:12px 29px 15px;max-width:1430px}
 header,.line,.actions,.title,.badge,.controls,.option,.bar,footer,.row,.doc,button,.search,.symbol,.slot,.pick,.cover,.mark,.inline{display:flex;align-items:center}
-header{gap:13px;margin-bottom:19px}header>svg{width:48px;height:48px;filter:drop-shadow(0 4px 7px #0004)}
-h1,h2,h3,p{margin:0}h1{font:600 27px/1.25 Georgia,serif;letter-spacing:-.65px;color:#fff7e9;text-shadow:0 2px 10px #0005}
-.kicker{font-size:10px;font-weight:700;letter-spacing:2.2px;text-transform:uppercase;color:var(--gold)}
-h2{font-size:19px;letter-spacing:-.45px;font-weight:600}h3{font-size:14px;font-weight:600}
-button,input,select{color:inherit;font:inherit}button,select,.option,.pick,label:has(input){cursor:pointer}
+header{margin-bottom:20px;gap:14px}
+header>svg{filter:drop-shadow(0 4px 7px #0004);width:49px;height:49px}
+h1,h2,h3,p{margin:0}
+h1{font:600 27px/1.25 Georgia,serif;color:#fff7e9;text-shadow:0 2px 10px #0005;font-size:28px;letter-spacing:-.55px}
+.kicker{font-size:10px;font-weight:700;text-transform:uppercase;color:var(--gold);letter-spacing:2.4px;margin-bottom:2px}
+h2{font-size:19px;letter-spacing:-.45px;font-weight:600}
+h3{font-size:14px;font-weight:600}
+button,input,select{color:inherit;font:inherit}
+button,select,.option,.pick,label:has(input){cursor:pointer}
 button,.search,select,.control,.symbol{border:1px solid var(--line);background:#11263a80;box-shadow:inset 0 1px #ffffff05;border-radius:10px}
 button{font-weight:600;font-size:13px;justify-content:center;gap:8px;padding:9px 14px;transition:background .15s,border .15s}
 button:hover:not(:disabled),select:hover,.option:hover{border-color:#9ce3d983;background:#a5c8e522}
 button:disabled,label:has(input:disabled){cursor:default;opacity:.55}
-input,select{min-width:0}input[type=checkbox],input[type=radio]{accent-color:var(--aqua);width:16px;height:16px;margin:0;flex:none}
+input,select{min-width:0}
+input[type=checkbox],input[type=radio]{accent-color:var(--aqua);width:16px;height:16px;margin:0;flex:none}
 input[type=search],input[type=url]{width:100%;border:0;background:none;outline:0;font-size:13px}
-input::placeholder{color:#9bafbf}input[type=url]{user-select:text}
+input::placeholder{color:#9bafbf}
+input[type=url]{user-select:text}
 button:focus-visible,select:focus-visible,input:focus-visible:not([type=search],[type=url]),.search:focus-within,.control:focus-within{outline:2px solid var(--aqua);outline-offset:2px}
 button svg,.control svg,.search svg,.row svg,footer svg,.badge svg{width:18px;height:18px;flex:none}
-.push{margin-left:auto}#review{background:#1325396b;backdrop-filter:blur(16px)}
-.layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(310px,1fr);gap:19px;min-height:0;flex:1}
-.glass,dialog{border:1px solid #d4f0ff35;box-shadow:var(--shadow);border-radius:21px;background:linear-gradient(130deg,#25394cd9,#0f2033d9 75%);backdrop-filter:blur(24px) saturate(135%)}
+.push{margin-left:auto}
+#review{backdrop-filter:blur(16px);background:#142b3c9c;color:#e2eff6;border-color:#b1d6df3b;padding:9px 15px}
+.layout{display:grid;min-height:0;flex:1;grid-template-columns:minmax(0,1.6fr) minmax(325px,1fr);gap:20px}
+.glass,dialog{border:1px solid #a6d6df40;border-radius:21px;backdrop-filter:blur(24px) saturate(135%);background:linear-gradient(146deg,#1b3549ed,#102336f5 75%);box-shadow:inset 0 1px #ffffff09,0 16px 40px #020d192e}
 #drop{position:relative;overflow:hidden;display:flex;flex-direction:column;min-height:0}
 #drop.over{border:2px solid var(--aqua);box-shadow:inset 0 0 35px #63f8e238}
-#drop:has(#library[hidden]){background:linear-gradient(#1e364d80,#10273bc9);backdrop-filter:blur(10px)}
-#empty{margin:15px;flex:1;border-radius:15px;border:1px dashed #c6e6f15e;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:15px;background:radial-gradient(ellipse at 50% 36%,#86dbc51e,transparent 66%)}
-.plate{width:82%;height:clamp(130px,26vh,210px);filter:drop-shadow(0 14px 14px #0414265c);margin-bottom:20px}
-#empty h2{font:600 24px/1.3 Georgia,serif;color:#fff6e6}#empty p{color:#d5e1ea;margin:9px 0 22px}
-.actions{gap:10px;justify-content:center}#pick{background:#b9ece2;color:#112c32;border-color:#cafff3}#pick:hover{background:#e0fcf5}
-#folder{background:#1024358c}
+#drop:has(#library[hidden]){backdrop-filter:blur(10px);background:#10243a;isolation:isolate}
+#empty{flex:1;border-radius:15px;border:1px dashed #a8e2d26b;display:flex;flex-direction:column;align-items:center;text-align:center;background:transparent;gap:0;margin:14px;position:relative;padding:0 15px 2%;justify-content:center}
+.plate{width:93%;height:clamp(151px,31vh,305px);filter:drop-shadow(0 13px 12px #020c16a1);margin-bottom:clamp(20px,4vh,46px);transition:transform .22s ease}
+#empty h2{font:600 24px/1.3 Georgia,serif;color:#fff6e6;font-size:clamp(21px,2.5vw,28px);text-shadow:0 2px 8px #051327}
+#empty p{color:#c4d5e2;margin:9px 0 24px;font-size:13px;letter-spacing:.18px}
+.actions{justify-content:center;gap:12px}
+#pick{background:linear-gradient(115deg,#b4f4e0,#88dcca);border-color:#cef9ed;color:#0e2c32;box-shadow:0 3px 14px #50cdbc1a}
+#pick:hover{background:#e0fcf5}
+#folder{background:#132d43;border-color:#a4d2e050}
 #library{height:100%;min-height:0;display:flex;flex-direction:column}
 .title{gap:12px;padding:19px 19px 15px}
 .symbol{background:#78dbc21a;color:var(--aqua);width:42px;height:42px;justify-content:center;flex:none}
@@ -44,49 +56,105 @@ button svg,.control svg,.search svg,.row svg,footer svg,.badge svg{width:18px;he
 #clear{padding:8px;background:none}
 .controls{gap:9px;padding:0 19px 14px}
 .search,.control{min-width:0;padding:9px 11px;gap:8px;color:var(--muted);background:#07152660}
-.search{flex:1}.control{display:flex;align-items:center}.search input,.control input{color:var(--text)}
-select{font-size:13px;padding:9px 10px;background:#1c3145}option{background:#15283a}
+.search{flex:1}
+.control{display:flex;align-items:center}
+.search input,.control input{color:var(--text)}
+select{font-size:13px;padding:9px 10px;background:#1c3145}
+option{background:#15283a}
 .bar{padding:10px 20px;gap:10px;background:#9bc8f30d;border-block:1px solid var(--line);font-size:13px}
-.pick,.inline{gap:9px}.pick{font-weight:600}.bar button{border:0;box-shadow:none;background:none;color:var(--aqua);padding:2px 5px}
+.pick,.inline{gap:9px}
+.pick{font-weight:600}
+.bar button{border:0;box-shadow:none;background:none;color:var(--aqua);padding:2px 5px}
 #list{overflow-y:auto;min-height:0;flex:1;scrollbar-width:thin;scrollbar-color:#7598aa69 transparent}
 .row{min-height:57px;padding:8px 18px 8px 20px;border-bottom:1px solid #e4f2ff14;gap:12px;cursor:pointer}
-.row:hover{background:#9ae6dc0e}.row:has(:checked){background:#60cfc707}
 .row:has(:disabled){opacity:.75}
 .row .mark{width:32px;height:32px;flex:none;border-radius:9px;justify-content:center;color:#a9dfd7;background:#7be3db12}
-.row.legs .mark{background:#f3c98812;color:#efd19d}.row.skip .mark{background:#afc4db0f;color:var(--muted)}
-.row svg{width:20px;height:20px}.itemName{font-weight:600;font-size:14px}.sub{font-size:12px;color:var(--muted)}
+.row.legs .mark{background:#f3c98812;color:#efd19d}
+.row.skip .mark{background:#afc4db0f;color:var(--muted)}
+.row svg{width:20px;height:20px}
+.itemName{font-weight:600;font-size:14px}
+.sub{font-size:12px;color:var(--muted)}
 .slot{margin-left:auto;color:#bad6e8;gap:7px;font-size:12px;white-space:nowrap}
 #count{color:var(--aqua);font-weight:600}
 #nothing{padding:40px 20px;text-align:center;color:var(--muted)}
-#settings{padding:20px 21px 18px;display:flex;min-height:0;flex-direction:column;gap:16px;overflow-y:auto;scrollbar-width:thin}
-.badge{gap:6px;font-weight:600;font-size:11px;color:var(--aqua);background:#6de8c611;padding:5px 9px;border-radius:20px}
+#settings{display:flex;min-height:0;flex-direction:column;overflow-y:auto;scrollbar-width:thin;background:linear-gradient(150deg,#1a3448ed,#102437f2 68%,#102133f7);gap:17px;padding:22px 23px 20px}
+.badge{gap:6px;font-weight:600;font-size:11px;color:var(--aqua);background:#6de8c611;border-radius:20px;padding:5px 10px;border:1px solid #77efd51a}
 .badge:before{content:"";width:6px;height:6px;border-radius:10px;background:currentColor;box-shadow:0 0 9px #90f6e0aa}
-fieldset{min-width:0;border:0;margin:0;padding:0}legend{padding:0;font-weight:600;font-size:13px;margin:0 0 7px;color:#deebf4}
+fieldset{min-width:0;border:0;margin:0;padding:0}
+legend{padding:0;font-weight:600;font-size:13px;margin:0 0 7px;color:#deebf4}
 .options{display:grid;gap:8px}
 #body .options{grid-auto-flow:column;grid-auto-columns:1fr}
-.option{background:#0719294f;padding:11px 13px;border-radius:12px;border:1px solid var(--line);gap:10px}
-.option:has(:checked){background:linear-gradient(112deg,#87eed61e,#55bdca09);border-color:#83dbc6a6;box-shadow:inset 0 1px #d6fff80b}
-.option b{font-size:14px;font-weight:600}.option:has(:checked) b{color:#a3ecdb}
-.option small{margin-top:1px}#body .option{padding-block:10px}
+.option{border-radius:12px;border:1px solid var(--line);background:#0a1c2d6b;gap:11px;padding:11px 14px;transition:border-color .15s,background .15s}
+.option:has(:checked){box-shadow:inset 0 1px #d6fff80b;background:linear-gradient(115deg,#53dbbd22,#57c8c20a);border-color:#7de4cc9c}
+.option b{font-size:14px;font-weight:650}
+.option:has(:checked) b{color:#a3ecdb}
+.option small{color:#bdd1df;margin-top:2px}
+#body .option{padding-block:10px}
 #body:has(#rbbb[hidden]) .option:first-child:after{content:"Original game body";font-size:12px;color:#c0d5dd;margin-left:auto}
-#keep{font-size:12px;color:#d2e0ed;margin-top:10px}
+#keep{margin-top:10px;color:#a8dacc;display:flex;align-items:center;gap:6px;font-size:11.5px}
 #sourceField{border-top:1px solid var(--line);padding-top:13px}
 #sourceField .line{margin-bottom:7px;font-size:13px;font-weight:600;gap:6px}
 #sourceField small{font-weight:400}
-#urlError,.bad,#sheetError{color:#ffbaa6}#urlError{margin-top:4px}
-#message{min-height:36px;font-size:12.5px;color:#bfd0dc;line-height:1.42;overflow-wrap:anywhere;margin:0 0 10px}
-#message.error{color:#ffbaa6}#message.ok{color:var(--aqua)}
+#urlError,.bad,#sheetError{color:#ffbaa6}
+#urlError{margin-top:4px}
+#message{min-height:36px;color:#bfd0dc;overflow-wrap:anywhere;margin:0 0 10px;font-size:13px;line-height:1.45;margin-bottom:12px}
+#message.error{color:#ffbaa6}
+#message.ok{color:var(--aqua)}
 #go{background:linear-gradient(110deg,#ffdea2,#e6b86f);border-color:#fddc9d;color:#292114;width:100%;font-size:15px;height:47px;font-weight:700;position:relative;overflow:hidden;border-radius:12px;box-shadow:0 5px 20px #be883610}
-#go:disabled{opacity:.52}#go:not(:disabled):hover{filter:brightness(1.09)}
-#go.running::after{content:"";position:absolute;inset:auto auto 0 0;width:38%;height:3px;background:#fff2ce;animation:progress 1.4s ease-in-out infinite}
-@keyframes progress{from{left:-40%}to{left:100%}}
-footer{margin-top:12px;color:#abc2d3;gap:6px;font-size:12px}footer svg{width:15px;height:15px;color:var(--aqua)}
-dialog{width:min(480px,92vw);background:#132739f5;color:inherit;padding:24px}dialog::backdrop{background:#040b17ab;backdrop-filter:blur(6px)}
-dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overflow:auto;border-block:1px solid var(--line);padding:12px 0;display:grid;gap:10px;word-break:break-word;user-select:text}
-#docs small{color:var(--aqua)}dialog .line{gap:9px;margin-top:17px}#close{color:#102835;background:var(--aqua)}
+#go:disabled{background:#233b4c;color:#a7bcca;border-color:#8ea9b730;opacity:1;box-shadow:none}
+#go:not(:disabled):hover{filter:brightness(1.09)}
+footer{margin-top:14px;gap:8px;font-size:12px;color:#abc1ce}
+footer svg{width:15px;height:15px;color:var(--aqua)}
+dialog{width:min(480px,92vw);background:#132739f5;color:inherit;padding:24px}
+dialog::backdrop{background:#040b17ab;backdrop-filter:blur(6px)}
+dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}
+#docs{max-height:29vh;overflow:auto;border-block:1px solid var(--line);padding:12px 0;display:grid;gap:10px;word-break:break-word;user-select:text}
+#docs small{color:var(--aqua)}
+dialog .line{gap:9px;margin-top:17px}
+#close{color:#102835;background:var(--aqua)}
 .url{font-size:12px;user-select:text;word-break:break-all;color:#b1efe3;margin-top:5px}
 [hidden]{display:none!important}
-@media(max-height:665px),(max-width:870px){main{padding:15px 20px 11px}header{margin-bottom:13px}header>svg{height:40px;width:40px}h1{font-size:24px}#settings{gap:12px;padding:15px}.option{padding:9px 11px}#sourceField{padding-top:10px}#go{height:43px}.layout{gap:15px}.title{padding:15px}footer{margin-top:9px}.slot{font-size:11px}.row{gap:9px;padding-inline:15px}.bar{padding-inline:15px}}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;background:linear-gradient(#0a1826 0,#0a1826e6 6%,#0b1d30a6 32%,#091622ad 68%,#091725 99%)}
+#review:hover,#folder:hover{background:#23485c}
+.valley{position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none;border-radius:inherit}
+.actions button{padding:11px 17px}
+#drop.over #empty{background:#144f545e;border:2px solid #87ffe2}
+#drop.over .plate{transform:translateY(-5px) scale(1.03)}
+#settings h2{font-size:20px}
+#keep svg{width:15px;height:15px;color:var(--aqua)}
+.control,.search{padding:10px 12px}
+#go:not(:disabled){box-shadow:inset 0 1px #fff8,0 4px 16px #ffb64510}
+#go:active:not(:disabled),button:active:not(:disabled){transform:translateY(1px)}
+#specs,#docs,#settings{scrollbar-width:thin;scrollbar-color:#7893a669 transparent}
+#detail,#sheet{background:#102436fa}
+#specs .heading{color:#e6f4fd}
+#specs .key{background:#112639}
+#specs.compare>div:nth-child(-n+3),#specs:not(.compare):has(.heading)>div:nth-child(-n+2){position:sticky;top:0;background:#173146;z-index:1}
+#list .inspect{color:#c4e8ed;background:#152f40}
+#list .inspect:hover{background:#24465b}
+#list .row:has(:checked){background:#58c7b20b}
+#list .row:hover{background:#a8deed14}
+@media(forced-colors:none){
+ input[type=radio],input[type=checkbox]{appearance:none;border:1px solid #a6c5d390;display:grid;place-content:center;background:#0a18265e}
+ input[type=radio]{border-radius:50%}
+ input[type=radio]:checked{border-color:#8be4d4}
+ input[type=radio]:checked:before{content:"";width:8px;height:8px;border-radius:50%;background:#8be4d4}
+ input[type=checkbox]{border-radius:4px}
+ input[type=checkbox]:checked,input[type=checkbox]:indeterminate{background:#8be4d4;border-color:#8be4d4}
+ input[type=checkbox]:checked:before{content:"";height:8px;width:4px;border:solid #0c3337;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
+ input[type=checkbox]:indeterminate:before{content:"";width:8px;height:2px;background:#0c3337}
+}
+@media(min-height:820px){main{padding-top:22px;padding-bottom:20px}header{margin-bottom:25px}#settings{padding:28px;gap:22px}.option{padding-block:15px}}
+@media(max-height:710px),(max-width:920px){
+ main{padding:8px 20px 11px}header{margin-bottom:13px}header>svg{height:41px;width:41px}h1{font-size:24px}
+ #settings{padding:14px 16px;gap:11px}.option{padding:8px 11px}
+ #body .option{padding-block:8px}.layout{gap:15px;grid-template-columns:minmax(0,1.55fr) minmax(302px,1fr)}
+ .actions button{padding:9px 13px}.plate{height:27vh}
+ #keep{margin-top:6px}#sourceField{padding-top:9px}#message{font-size:12px;min-height:32px;margin-bottom:8px}
+ #go{height:42px}footer{margin-top:9px}.control{padding:8px 10px}
+ .title{padding:15px}.slot,.row .inspect{font-size:11px}.row{gap:8px;padding-inline:13px}.bar{padding-inline:14px;gap:6px}
+}
+
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 #detail{width:min(810px,94vw);max-height:91vh;overflow:hidden;padding:22px}
 #detail .line{margin:0 0 12px}#summary{color:var(--aqua);font-size:12px}
@@ -143,9 +211,31 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 <button class="push" id="review"><svg><use href="#i-file"/></svg><span id="reviewText">Licenses</span></button></header>
 <section class="layout">
 <div id="drop" class="glass">
-<section id="empty"><svg class="plate" viewBox="0 0 200 112" fill="none" aria-hidden="true">
+<section id="empty"><svg class="valley" viewBox="0 0 620 550" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
 <defs>
-<linearGradient id="steel" x2="0.7" y2="1"><stop stop-color="#c6d8df"/><stop offset=".48" stop-color="#698493"/><stop offset="1" stop-color="#314554"/></linearGradient>
+ <linearGradient id="horizon" x2="0" y2="1"><stop stop-color="#0d2135"/><stop offset=".35" stop-color="#1a4a60"/><stop offset=".59" stop-color="#60979b"/><stop offset=".78" stop-color="#18384b"/><stop offset="1" stop-color="#0b1c2e"/></linearGradient>
+ <radialGradient id="halo"><stop stop-color="#92edd5" stop-opacity=".58"/><stop offset="1" stop-color="#75e7d8" stop-opacity="0"/></radialGradient>
+ <linearGradient id="mist" x2="0" y2="1"><stop offset=".28" stop-color="#0a1d31" stop-opacity="0"/><stop offset=".64" stop-color="#0a1d31" stop-opacity=".68"/><stop offset=".88" stop-color="#091b2e" stop-opacity=".97"/></linearGradient>
+ <linearGradient id="ribbon" x2=".2" y2="1"><stop stop-color="#63e7bf" stop-opacity="0"/><stop offset=".74" stop-color="#69eac9" stop-opacity=".24"/><stop offset="1" stop-color="#54dabe" stop-opacity="0"/></linearGradient>
+ <path id="spark" d="M0 -5 1 -1 4 0 1 1 0 5 -1 1 -4 0 -1 -1Z"/>
+</defs>
+<rect width="620" height="550" fill="url(#horizon)"/>
+<ellipse cx="310" cy="192" rx="232" ry="208" fill="url(#halo)"/>
+<path d="M-40 38Q174 193 340 34T692 -40V97C436 8 442 206 222 203Q80 206 -40 111Z" fill="url(#ribbon)"/>
+<path d="M-50 -78Q163 144 328 39T673 18V92C443 -7 366 203 188 136Q45 94 -50 22Z" fill="url(#ribbon)"/>
+<rect width="620" height="320" fill="url(#stars)"/>
+<g fill="#ffdf9c"><use href="#spark" x="89" y="123"/><use href="#spark" x="210" y="69"/><use href="#spark" x="466" y="105"/><use href="#spark" x="383" y="47"/><use href="#spark" x="520" y="158"/></g>
+<path fill="#467287" d="M0 165 43 212 59 202 118 268 169 223 192 256 248 307 317 275 379 296 457 213 514 263 620 158V550H0Z"/>
+<path fill="#23465e" d="M0 230 31 210 47 227 93 174 127 224 138 221 177 277 221 302 262 347 355 347 408 295 436 280 469 240 485 244 536 181 556 206 572 195 620 251V550H0Z"/>
+<path fill="#749ba7" d="M31 210 47 227 93 174 127 224 138 221 177 277 133 243 126 250 101 215 104 229 89 203 68 232 73 216 47 243ZM469 240 485 244 536 181 556 206 572 195 612 242 571 217 576 230 540 201 543 231 530 216 510 246 513 231 487 259Z"/>
+<path fill="#162e46" d="M0 220 70 266 98 253 164 298 226 320 336 387 401 334 517 270 562 248 620 210V550H0Z"/>
+<g id="treeline" fill="#0c2336"></g>
+<path d="M0 270Q160 375 310 417Q475 370 620 270V550H0Z" fill="#0c2336"/>
+<rect width="620" height="550" fill="url(#mist)"/>
+</svg>
+<svg class="plate" viewBox="0 0 200 112" fill="none" aria-hidden="true">
+<defs>
+<linearGradient id="steel" x2="0.7" y2="1"><stop stop-color="#eefaff"/><stop offset=".23" stop-color="#829fac"/><stop offset=".45" stop-color="#b2cbd3"/><stop offset=".64" stop-color="#708f9e"/><stop offset="1" stop-color="#314554"/></linearGradient>
 <linearGradient id="dark" x2="0.25" y2="1"><stop stop-color="#7492a0"/><stop offset="1" stop-color="#1c2b38"/></linearGradient>
 <linearGradient id="brass" x2="1" y2="0.4"><stop stop-color="#ffe3a0"/><stop offset=".52" stop-color="#b0874c"/><stop offset="1" stop-color="#f8d499"/></linearGradient>
 <g id="side" stroke-linejoin="round">
@@ -173,8 +263,11 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 <path d="m100 41 9 11-9 16-9-16Z" fill="url(#brass)" stroke="#473e30" stroke-width="1.5"/>
 <path d="m100 46 5 7-5 9-5-9Z" fill="#17434a"/><path d="m100 46 5 7-5 9Z" fill="#81ddd4"/>
 <path d="M100 69V98" stroke="#e5c886" stroke-width="2"/>
+<g fill="#ffe8aa"><circle cx="57" cy="26" r="1.3"/><circle cx="143" cy="26" r="1.3"/><circle cx="79" cy="56" r="1"/><circle cx="121" cy="56" r="1"/></g>
+<path d="M82 74l8 4m28-4-8 4M82 86l8 4m28-4-8 4" stroke="#efcc89" stroke-width="1"/>
+<path d="M100 46l5 7-5 9-5-9z" stroke="#adfff4" stroke-width=".65"/>
 </svg>
-<h2 id="dropTitle">Drop your armour mod here</h2><p>ZIP, PAK, UTOC, UCAS or a mod folder</p>
+<h2 id="dropTitle">Drop your armour mod here</h2><p>ZIP  ·  PAK  ·  UTOC  ·  UCAS  ·  Mod folder</p>
 <div class="actions"><button id="pick"><svg><use href="#i-file"/></svg>Browse files</button><button id="folder"><svg><use href="#i-folder"/></svg>Open folder</button></div>
 </section>
 <section id="library" hidden>
@@ -194,21 +287,21 @@ dialog p{font-size:13px;color:#c0d3e2;margin:12px 0}#docs{max-height:29vh;overfl
 <label class="option"><input type="radio" name="mode" value="Standalone" checked><span><b id="patchTitle">Standalone patch</b><small id="patchHint">Keep original mesh paths.</small></span></label>
 <label class="option"><input type="radio" name="mode" value="AddOn"><span><b>Add-on</b><small>New items and mesh paths.</small></span></label>
 </div>
-<div id="keep" hidden>Original materials and textures preserved</div>
+<div id="keep" hidden><svg aria-hidden="true"><use href="#i-shield"/></svg>Original materials and textures preserved</div>
 </fieldset>
 <div id="sourceField">
 <label class="line" for="source">Original mod page <small>Optional</small></label>
-<div class="control"><svg><use href="#i-link"/></svg><input type="url" id="source" spellcheck="false" autocomplete="off" maxlength="2048" placeholder="Paste a Nexus Mods or CurseForge URL"></div>
+<div class="control"><svg><use href="#i-link"/></svg><input type="url" id="source" spellcheck="false" autocomplete="off" maxlength="2048" placeholder="Nexus Mods or CurseForge URL"></div>
 <small id="urlError" hidden>Enter a full HTTPS link to a Nexus Mods or CurseForge mod page.</small>
 </div>
 <div style="margin-top:auto">
 <p id="message" role="status" aria-live="polite"></p>
-<progress id="meter" aria-label="Conversion progress" max="100" hidden></progress>
+<progress id="meter" role="progressbar" aria-label="Conversion progress" max="100" hidden></progress>
 <button id="go" disabled><span id="verb">Convert</span><svg><use href="#i-arrow"/></svg></button>
 </div>
 </div>
 </section>
-<footer><svg><use href="#i-shield"/></svg>Original files stay untouched<span class="push">JBM is optional for wearing converted armour.</span></footer>
+<footer><svg><use href="#i-shield"/></svg>Original files stay untouched<span class="push">JBM is only needed for morphs.</span></footer>
 </main>
 <dialog id="detail" aria-labelledby="detailTitle">
 <div class="line"><h2 id="detailTitle"></h2><span id="summary" class="push"></span><button id="detailClose" aria-label="Close details">Done</button></div>
@@ -232,6 +325,11 @@ for(let i=0;i<64;i++){
  const x=i*18,k=.75+(i*13%17)/16,tree=document.createElementNS("http://www.w3.org/2000/svg","use");
  tree.setAttribute("href","#pine");tree.setAttribute("transform","translate("+x+" "+(505+200*Math.sin(x/1100*Math.PI)-k*60)+") scale("+k+")");
  el("forest").append(tree);
+}
+for(let i=0;i<54;i++){
+ const x=i*12,t=Math.abs(x-310)/310,tree=document.createElementNS("http://www.w3.org/2000/svg","use");
+ tree.setAttribute("href","#pine");tree.setAttribute("transform","translate("+x+" "+(410-166*t+8*Math.cos(i*3))+") scale("+(.3+t*(.32+.38*Math.sin(i*5)**2))+")");
+ el("treeline").append(tree);
 }
 let item=null,rows=[],chosen=new Set(),busy=false,done=false,scanning=false,visible=[];
 function message(text,cls=""){el("message").textContent=text;el("message").className=cls}
@@ -377,12 +475,12 @@ function draw(refresh=true){
  el("state").textContent=scanning?"Scanning":busy?"Working":done?"Verified":inspectOnly?"View only":item?"Scanned":"Ready";
  const go=el("go");
  go.disabled=busy||partial||!item||(!item.full&&outputMode()==="MeshOnly")||inspectOnly||chosen.size===0||!validUrl()||selected("body")!==item.body;
- go.classList.toggle("running",busy);
+
  el("verb").textContent=scanning?"Scanning…":busy?"Converting…":done?"Open output folder":!item?"Convert":"Convert "+chosen.size+(chosen.size===1?" item":" items");
  if(scanning)message("Reading item definitions and checking the source.");
  else if(busy)message("Building and verifying the selected pieces. This can take a few minutes.");
  else if(done)message(outputMode()==="MeshOnly"?"Original paths verified. Remove the old modules before installing the ZIP.":"ZIP verified. See the output folder for installation details.","ok");
- else if(!item)message("Drop an armour mod to see which pieces can use JBM morphs.");
+ else if(!item)message("Scan a mod to choose which pieces get JBM morphs.");
  else if(inspectOnly)message(batch.warning||"Inventory only. This source has no verified conversion profile."+(batch.malformed?" Some definitions could not be read.":""),"error");
  else if(!chosen.size)message("Select at least one compatible piece.");
  else if(selected("body")!==item.body)message("This armour requires the "+item.body+" source profile.","error");

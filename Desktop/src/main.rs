@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod conversion;
+mod frame;
 use conversion::{Input, convert, inspect};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, thread};
@@ -65,16 +66,17 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             101,
             Some(tao::dpi::PhysicalSize::new(64, 64)),
         )?))
-        .with_visible(!smoke())
-        .with_inner_size(LogicalSize::new(976., 704.))
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(1032., 720.))
         .with_min_inner_size(LogicalSize::new(790., 600.))
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
+    frame::blend(&window);
     let drag = event_loop.create_proxy();
     let ui = event_loop.create_proxy();
     let mut context = WebContext::new(Some(root.join(".work/desktop/webview")));
     let web = WebViewBuilder::new_with_web_context(&mut context)
-        .with_background_color((17, 22, 26, 255))
+        .with_background_color(frame::INK)
         .with_devtools(false)
         .with_default_context_menus(false)
         .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:text/html"))
@@ -169,6 +171,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                         let _=web.evaluate_script("smokeTest()");
                     },
                     "ready"=>{
+                        window.set_visible(true);
                         send(json!({"state":"sources","enabled":conversion::enabled(&root)}));
                         if !queued.is_empty(){let _=proxy.send_event(Message::Drop(std::mem::take(&mut queued)));}
                     },
