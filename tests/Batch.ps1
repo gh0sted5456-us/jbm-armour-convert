@@ -35,7 +35,8 @@ if($null -ne $scan.details){
                $before.vertices -ne $after.vertices -or $before.lods -ne $after.lods -or $before.materials.Count -ne $after.materials.Count){
                 throw "Unexpected mesh comparison $link"
             }
-            $added=if(!$manifest.Jiggle -or $row.slot -eq 'Head'){0}elseif($row.slot -eq 'Torso'){3}else{5}
+            $moves=if($manifest.JiggleByItem){$manifest.JiggleByItem.($row.id)}else{$manifest.Jiggle}
+            $added=if(!$moves -or $row.slot -eq 'Head'){0}elseif($row.slot -eq 'Torso'){3}else{5}
             if($before.bones+$added -ne $after.bones){throw "Motion rig mismatch $link"}
             if($row.slot -eq 'Head' -and !($after.morphs -match 'Neck|Chin|Trap|Hunchback')){throw "Missing headwear controls $link"}
             if($meshOnly -and ($before.mesh -cne $after.mesh -or (Compare-Object $before.materials $after.materials -SyncWindow 0))){
@@ -147,7 +148,8 @@ try{
                 if($suffix -and !$manifest.CheckedWithJBM){continue}
                 $report=Get-Content -LiteralPath "$Job/$piece/$client$suffix.json" -Raw|ConvertFrom-Json
                 foreach($mesh in $report.results){
-                    if($mesh.error -ge .00018 -or $mesh.morphs -le 0 -or (($mesh.motionVertices -gt 0) -ne ($manifest.Jiggle -and $mesh.dest -notlike '*_HEAD_*'))){throw "Mesh readback failed $piece"}
+                    $match=@($pairs|Where-Object {[IO.Path]::GetFileName($_.converted.mesh) -ceq [IO.Path]::GetFileName($mesh.dest)})
+                    if($match.Count -ne 1 -or $mesh.error -ge .00018 -or $mesh.morphs -le 0 -or (($mesh.motionVertices -gt 0) -ne ($match[0].converted.bones -gt $match[0].original.bones))){throw "Mesh readback failed $piece"}
                 }
             }
         }

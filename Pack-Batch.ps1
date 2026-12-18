@@ -1,5 +1,5 @@
 param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly')][string]$Mode='MeshOnly',[switch]$FighterOnly,
-    [string[]]$SelectedIds,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
+    [string[]]$SelectedIds,[string[]]$RigidIds=@(),[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if((!$env:JAC_PORTABLE -and (Get-Item .).PSDrive.Name -notin 'F','D') -or $env:JBM_GAME_TOC){throw 'Use the F: checkout and the pinned game builds.'}
@@ -21,7 +21,7 @@ $finalStage="$job/stage/RuneSchema/mods"
 $stage=if($meshOnly){"$job/donors/RuneSchema/mods"}else{$finalStage}
 $inputs="$job/inputs"
 $legacy="$job/legacy"
-$version='0.6.0-private'
+$version='0.6.1-private'
 $approved=(Get-FileHash ./license-jonesing4space.txt).Hash
 function Send-BatchProgress([int]$Percent,[string]$Stage){
     if($env:JAC_PROGRESS -eq '1'){[Console]::WriteLine("JAC_PROGRESS=$Percent|$Stage")}
@@ -45,8 +45,8 @@ if($FighterOnly){
 }else{
     $scan=& $exe --scan-zip $ZipPath|ConvertFrom-Json
     if($scan.warning){throw $scan.warning}
-    if($LASTEXITCODE -or !$scan.supported){throw 'Unsupported batch. Use the complete, unmodified TikoMods 1.0.0 ZIP.'}
-    if($sourceHash -cne 'B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055'){throw 'Archive changed'}
+    if($LASTEXITCODE -or !$scan.supported){throw 'No verified armour module with a complete PAK trio.'}
+    if($sourceHash -cne $scan.sourceHash){throw 'Archive changed'}
     $available=@($scan.items |Where-Object convert)
 }
 if(!$PSBoundParameters.ContainsKey('SelectedIds')){$SelectedIds=$available.id}
@@ -57,6 +57,14 @@ if($meshOnly){
         $count=@($set.Group|Where-Object {$_.id -cin $SelectedIds}).Count
         if($count -and $count -ne $set.Count){throw 'These colour variants share one mesh. Select every variant of this mesh or leave them all unchanged.'}
     }
+}
+$movable=@($selection|Where-Object {$_.slot -in 'Torso','Legs'})
+if(!$PSBoundParameters.ContainsKey('RigidIds') -and $env:JAC_JIGGLE -eq '0'){$RigidIds=@($movable.id)}
+if(@($movable|Where-Object {$_.id -cin $RigidIds}).Count -ne $RigidIds.Count){throw 'Invalid rigid armour selection.'}
+$motionByItem=[ordered]@{}
+foreach($row in $movable){$motionByItem[$row.id]=($row.id -cnotin $RigidIds)}
+foreach($set in $movable|Where-Object shared|Group-Object shared){
+    if(@($set.Group|ForEach-Object {$motionByItem[$_.id]}|Sort-Object -Unique).Count -gt 1){throw 'Shared mesh has conflicting jiggle settings.'}
 }
 $groups=@($selection|Group-Object module)
 $hasFighter=$groups.Name -ccontains 'TikoOSRS_FighterTorso'
@@ -78,6 +86,10 @@ function Copy-ZipEntry($Zip,[string]$Name,[string]$Dest){
         if((Get-FileHash -LiteralPath $sourceFile).Hash -cne (Get-FileHash -LiteralPath $Dest).Hash){throw 'Fighter source changed'}
         return
     }
+    if($Name -cnotmatch '^RuneSchema/mods/([^/]+)/(.+)$'){throw 'Invalid runtime member'}
+    $prefix=$scan.roots.($Matches[1])
+    if(!$prefix){throw 'Missing verified module root'}
+    $Name=$prefix+$Matches[2]
     $entry=$Zip.GetEntry($Name)
     if(!$entry -or $entry.Length -gt 128MB){throw "Invalid source file $Name"}
     [IO.Directory]::CreateDirectory((Split-Path $Dest))|Out-Null
@@ -111,7 +123,12 @@ try{
     # Dedicated Fighter recipe remains identical for a folder or a batch.
     if($hasFighter){
     Send-BatchProgress 16 'Converting Fighter Torso'
+    $previousMotion=$env:JAC_JIGGLE
+    $fighterRow=$selection|Where-Object module -CEQ TikoOSRS_FighterTorso
+    try{
+    $env:JAC_JIGGLE=if($motionByItem[$fighterRow.id]){'1'}else{'0'}
     $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $donorMode -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
+    }finally{$env:JAC_JIGGLE=$previousMotion}
     $fighterJob=$fighter[0]
     $finished++
     $fighterId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
@@ -122,6 +139,7 @@ try{
         $module=$group.Name
         $piece=$module.Substring(9)
         Copy-ZipEntry $archive "RuneSchema/mods/$module/assets/10-items.jsonc" "$job/$piece/items.jsonc"
+        ConvertTo-Json -InputObject @($group.Group.id|Where-Object {$_ -cin $RigidIds}) -Compress | Set-Content -LiteralPath "$job/$piece/rigid.json" -Encoding utf8NoBOM
         ConvertTo-Json -InputObject @($group.Group.id) -Compress | Set-Content -LiteralPath "$job/$piece/selected.json" -Encoding utf8NoBOM
         foreach($ext in 'pak','ucas','utoc'){
             Copy-ZipEntry $archive "RuneSchema/mods/$module/paks/$module/$module.$ext" "$inputs/$module.$ext"
@@ -294,14 +312,14 @@ $guide=@(
     $(if($meshOnly -or $standalone){'Remove only the original modules listed below and their previous JAC variants. Do not merge folders.'}else{'Keep the modules listed below installed. Additional items use separate save IDs.'})
     foreach($g in $groups){"  "+$g.Name}
     'Other modules are not part of this conversion.'
-    $(if($env:JAC_JIGGLE -eq '0'){'Rigid armour. Shape morphs remain available.'}else{'Chest and leg jiggle bindings included. Enable jiggle in JBM.'})
+    "Jiggle enabled for $($movable.Count-$RigidIds.Count) of $($movable.Count) selected chest and leg pieces. Shape morphs remain active on rigid pieces."
     'JBM is optional. Check the fit on a disposable character with and without JBM.'
     'Partyhats, capes and non-armour items have no new morphs. Mixed modules retain original content in Standalone.'
     $(if($meshOnly){'Original shaders are unchanged and may fall back to grey when morphs activate. Check materials in game.'}else{'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'})
     'All original armour by Tiko Developments. See each module for its notices.'
     ''
     'Wearable inventory'
-    foreach($i in $scan.items){$status=if($i.id -cin $SelectedIds){'Converted'}else{'Unchanged'};"$status | $($i.slot) | $($i.name) | $($i.module)"}
+    foreach($i in $scan.items){$status=if($motionByItem.Contains($i.id)){if($motionByItem[$i.id]){'Converted (jiggle)'}else{'Converted (rigid)'}}elseif($i.id -cin $SelectedIds){'Converted'}else{'Unchanged'};"$status | $($i.slot) | $($i.name) | $($i.module)"}
 )
 $guide|Set-Content "$job/INSTALL-AND-REPORT.txt" -Encoding utf8NoBOM
 $zipOut=if($FighterOnly){"$job/TikoOSRS_FighterTorso-MeshOnly-$version.zip"}else{"$job/JAC-TikoMods-$Mode-$version.zip"}
@@ -327,6 +345,6 @@ try{
     if($z.Entries.Count -ne $count -or !$z.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Unexpected archive layout'}
 }finally{$z.Dispose()}
 [IO.File]::Move($pending,$zipOut)
-[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;Jiggle=($env:JAC_JIGGLE -ne '0');CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;JiggleByItem=$motionByItem;Jiggle=$(if(!$RigidIds.Count){$true}elseif($RigidIds.Count -eq $movable.Count){$false}else{$null});CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Write-Output "Verified $converted armour definitions, $meshCount unique meshes in $($units.Count) modules."
 Write-Output $zipOut

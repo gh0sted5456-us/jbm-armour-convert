@@ -14,7 +14,9 @@ function Confirm-FighterSource([string]$Source,[string]$TikoZip){
         if(Test-Path -LiteralPath $source){throw "Choose a fresh staging path."}
         $zip=[IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $TikoZip).Path)
         try{
-            $prefix="RuneSchema/mods/$id/"
+            $markers=@($zip.Entries|Where-Object {('/'+$_.FullName).EndsWith("/$id/mod.json",[StringComparison]::Ordinal)})
+            if($markers.Count -ne 1){throw 'Missing or ambiguous Fighter module'}
+            $prefix=$markers[0].FullName.Substring(0,$markers[0].FullName.Length-'mod.json'.Length)
             $entries=@($zip.Entries|Where-Object {$_.FullName.StartsWith($prefix) -and $_.Name})
             if($entries.Count -ne $expected.Count){
                 . "$PSScriptRoot/Notices.ps1"

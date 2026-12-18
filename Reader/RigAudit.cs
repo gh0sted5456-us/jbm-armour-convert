@@ -14,8 +14,8 @@ static class RigAudit {
         if(Path.GetExtension(path).Equals(".zip",StringComparison.OrdinalIgnoreCase)){
             using var archive=ZipFile.OpenRead(path);
             byte[] Read(string ext,int size,string hash){
-                string key=$"RuneSchema/mods/{Stem}/paks/{Stem}/{Stem}."+ext;
-                var e=archive.GetEntry(key)??throw new InvalidDataException("Missing Fighter input");
+                string key=$"/{Stem}/paks/{Stem}/{Stem}."+ext;
+                var e=archive.Entries.Single(x=>("/"+x.FullName).EndsWith(key,StringComparison.Ordinal));
                 Require(e.Length==size,"Unknown Fighter file size");
                 using var stream=e.Open();
                 var bytes=new byte[size];stream.ReadExactly(bytes);

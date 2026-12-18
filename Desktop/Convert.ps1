@@ -29,7 +29,9 @@ try {
     if($body -ceq 'Vanilla' -and $env:JAC_BATCH -eq '1'){
         $ids=ConvertFrom-Json -InputObject $env:JAC_SELECTION -NoEnumerate
         if($ids -isnot [array] -or !$ids.Count){throw 'Select at least one armour item.'}
-        $lines=& ./Pack-Batch.ps1 -SelectedIds $ids -ZipPath $inputFile -Mode $mode @notices -WarningAction Continue
+        $rigid=ConvertFrom-Json -InputObject $env:JAC_RIGID -NoEnumerate
+        if($rigid -isnot [array]){throw 'Invalid jiggle selection.'}
+        $lines=& ./Pack-Batch.ps1 -SelectedIds $ids -RigidIds $rigid -ZipPath $inputFile -Mode $mode @notices -WarningAction Continue
         $job=Find-OutputJob $lines Batch
     }elseif($body -ceq 'Vanilla' -and $mode -ceq 'MeshOnly'){
         $lines=& ./Pack-Batch.ps1 -FighterOnly -ZipPath $inputFile -Mode MeshOnly @notices

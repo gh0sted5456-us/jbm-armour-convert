@@ -8,11 +8,12 @@ using static Program;
 // Treat source documents as data. Never extract an archive-supplied path.
 static class Notices {
     const string Module = "TikoOSRS_FighterTorso";
-    const string Prefix = "RuneSchema/mods/" + Module + "/";
     const int MaxFile = 2 * 1024 * 1024;
     static readonly Regex Label = new(
         @"licen[cs]|copy(?:ing|right|left)|legal|notices?|credits?|attributions?|permissions?|redistribut|terms|consent|third[\W_]*party|read[\W_]*me|acknowledg|authors?|eula|spdx|disclaimer|unlicen[cs]e|^(?:mit|bsd|apache|[al]?gpl|mpl|cc[-_ ]by)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    public static bool IsDocument(string relative)=>Label.IsMatch(relative)
+        && Path.GetExtension(relative).ToLowerInvariant() is "" or ".txt" or ".md" or ".rst" or ".pdf" or ".license" or ".licence";
     static readonly Regex Terms = new(
         @"copyright|©|licen[sc]ed? (?:to|under|agreement)|all rights reserved|(?:may not|do not|don't|no) (?:copy|redistribute|reupload|re-upload|modify|repost)|permission (?:is|to|required)|creative commons|spdx-licen[sc]e|redistribution (?:and|of)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
@@ -57,12 +58,12 @@ static class Notices {
                 Visit();
                 if (e.Name.Length == 0) continue;
                 var name = e.FullName.Replace('\\','/');
-                var rel = name.StartsWith(Prefix,StringComparison.OrdinalIgnoreCase) ? name[Prefix.Length..] : null;
-                if (rel == null) {
-                    var shared = name.StartsWith("RuneSchema/mods/",StringComparison.OrdinalIgnoreCase) ? name[16..] :
-                        name.StartsWith("RuneSchema/",StringComparison.OrdinalIgnoreCase) ? name[11..] : name;
-                    var top = shared.Split('/')[0];
-                    if (shared.Contains('/') && !Label.IsMatch(top) && !top.Equals("docs",StringComparison.OrdinalIgnoreCase)) continue;
+                const string mods="RuneSchema/mods/";
+                var start=("/"+name).LastIndexOf("/"+mods,StringComparison.OrdinalIgnoreCase);
+                if(start>=0){
+                    var shared=name[(start+mods.Length)..];
+                    var top=shared.Split('/')[0];
+                    if(shared.Contains('/')&&!TrioIndex.KnownModule(top)&&!Label.IsMatch(top)&&!top.Equals("docs",StringComparison.OrdinalIgnoreCase))continue;
                 }
                 Add(name, e.Length, e.Open);
             }

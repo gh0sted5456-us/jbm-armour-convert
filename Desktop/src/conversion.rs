@@ -115,9 +115,9 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
         }
         let batch: Value =
             serde_json::from_slice(&scan.stdout).map_err(|_| "Invalid ZIP inventory.")?;
-        let fighter_only =
-            !scan_folder && batch["wearables"] == 1 && batch["items"][0]["module"] == FIGHTER;
-        if !fighter_only && batch["wearables"].as_u64().unwrap_or(0) > 0 {
+        if batch["wearables"].as_u64().unwrap_or(0) > 0
+            || batch["trios"].as_array().is_some_and(|a| !a.is_empty())
+        {
             return Ok(Input {
                 path,
                 piece: Piece::Batch,
@@ -128,41 +128,7 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
                 batch,
             });
         }
-        if !fighter_only {
-            return Err(
-                "No RuneSchema wearable definitions found. For RBBB, drop the extracted container."
-                    .into(),
-            );
-        }
-        let file = File::open(&path).map_err(|_| "Unable to open this ZIP.")?;
-        let archive = zip::ZipArchive::new(file)
-            .map_err(|_| "Unable to read this ZIP. Use the original TikoMods ZIP.")?;
-        let prefix = format!("RuneSchema/mods/{FIGHTER}/");
-        let missing = [
-            "mod.json",
-            "assets/10-items.jsonc",
-            "recipes/20-recipes.jsonc",
-            "paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.utoc",
-            "paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.ucas",
-            "paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.pak",
-        ]
-        .into_iter()
-        .any(|key| !archive.file_names().any(|n| n == format!("{prefix}{key}")));
-        if missing {
-            return Err(
-                "Use the TikoMods 1.0.0 ZIP. For RBBB 3, drop the extracted Steel container."
-                    .into(),
-            );
-        }
-        return Ok(Input {
-            path,
-            piece: Piece::Fighter,
-            full: true,
-            license: None,
-            review: Value::Null,
-            details: Value::Null,
-            batch: Value::Null,
-        });
+        return Err("No PAK, UTOC or UCAS files or wearable definitions were found.".into());
     }
     if path.is_dir() {
         let module = path.join(format!("paks/{FIGHTER}/{FIGHTER}.utoc"));
@@ -214,6 +180,29 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
     })
 }
 
+fn validate_motion(items: &[Value], ids: &[String], rigid: &[String]) -> Result<(), String> {
+    let mut groups = std::collections::HashMap::new();
+    let mut count = 0;
+    for row in items {
+        let Some(id) = row["id"].as_str() else { continue };
+        if !ids.iter().any(|s| s == id) { continue }
+        let off = rigid.iter().any(|s| s == id);
+        if off {
+            if row["convert"] != true || !matches!(row["slot"].as_str(), Some("Legs" | "Torso")) {
+                return Err("Only selected chest and leg pieces have jiggle settings.".into());
+            }
+            count += 1;
+        }
+        if let Some(group) = row["shared"].as_str() {
+            if groups.insert(group, off).is_some_and(|old| old != off) {
+                return Err("Colours sharing one mesh must use the same jiggle setting.".into());
+            }
+        }
+    }
+    if count != rigid.len() {return Err("Invalid or duplicate rigid item.".into())}
+    Ok(())
+}
+
 pub fn convert(
     root: &Path,
     input: &Input,
@@ -221,7 +210,7 @@ pub fn convert(
     mode: &str,
     ids: &[String],
     url: &str,
-    jiggle: bool,
+    rigid: &[String],
     mut progress: impl FnMut(u8, &str),
 ) -> Result<(PathBuf, Value), String> {
     input.check(body, mode)?;
@@ -237,6 +226,9 @@ pub fn convert(
         if ids.is_empty() || ids.len() > items.len() || found != ids.len() {
             return Err("Select available armour pieces.".into());
         }
+        validate_motion(items, ids, rigid)?;
+    } else if !rigid.is_empty() && (input.piece != Piece::Fighter || rigid != ["single"]) {
+        return Err("Invalid single-piece motion setting.".into());
     }
     let runner = if option_env!("JAC_PAYLOAD_MANIFEST").is_some() {
         root.join("PowerShell/pwsh.exe")
@@ -271,7 +263,8 @@ pub fn convert(
         )
         .env("JAC_BODY", body)
         .env("JAC_MODE", mode)
-        .env("JAC_JIGGLE", if jiggle { "1" } else { "0" })
+        .env("JAC_JIGGLE", if input.piece == Piece::Fighter && !rigid.is_empty() { "0" } else { "1" })
+        .env("JAC_RIGID", json!(rigid).to_string())
         .env("JAC_SOURCE_URL", url)
         .env("JAC_SELECTION", json!(ids).to_string())
         .env(
@@ -348,6 +341,19 @@ pub fn convert(
 mod tests {
     use super::*;
     #[test]
+    fn independent_motion() {
+        let rows = [json!({"id":"a","slot":"Torso","convert":true}),
+                    json!({"id":"b","slot":"Legs","convert":true,"shared":"leg"}),
+                    json!({"id":"c","slot":"Legs","convert":true,"shared":"leg"}),
+                    json!({"id":"hat","slot":"Head","convert":true})];
+        let ids = ["a","b","c","hat"].map(String::from);
+        assert!(validate_motion(&rows,&ids,&ids[1..3]).is_ok());
+        assert!(validate_motion(&rows,&ids,&ids[..1]).is_ok());
+        assert!(validate_motion(&rows,&ids,&ids[1..2]).is_err());
+        assert!(validate_motion(&rows,&ids,&ids[3..]).is_err());
+        assert!(validate_motion(&rows,&ids[..1],&ids[1..3]).is_err());
+    }
+    #[test]
     fn supported_combinations() {
         let mut file = Input {
             path: "a".into(),
@@ -417,16 +423,18 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
             );
         }
     } else {
-        let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
-            .creation_flags(HIDE)
-            .arg(&item.path)
-            .arg("--identify-fighter")
-            .output()
-            .map_err(|_| "Build the local armour reader first.")?;
-        if !result.status.success()
-            || String::from_utf8_lossy(&result.stdout).trim() != "IronArmour_01"
-        {
-            return Err("Could not verify the Fighter Torso 1.0.0 Iron Armour bindings.".into());
+        if item.piece != Piece::Batch || item.batch["roots"].get(FIGHTER).is_some() {
+            let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
+                .creation_flags(HIDE)
+                .arg(&item.path)
+                .arg("--identify-fighter")
+                .output()
+                .map_err(|_| "Build the local armour reader first.")?;
+            if !result.status.success()
+                || String::from_utf8_lossy(&result.stdout).trim() != "IronArmour_01"
+            {
+                return Err("Could not verify the Fighter Torso 1.0.0 Iron Armour bindings.".into());
+            }
         }
         let profile = root.join("private/Motion-v1.bin");
         if hash(&profile).ok().as_deref()
@@ -502,7 +510,7 @@ mod checks {
             "MeshOnly",
             &ids,
             "",
-            true,
+            &[],
             |pct, label| {
                 assert!(pct >= last && !label.is_empty());
                 last = pct;

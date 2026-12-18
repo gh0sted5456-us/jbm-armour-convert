@@ -9,10 +9,9 @@ using V=System.Numerics.Vector3;
 using static Program;
 
 static class TikoBatch {
-    const string ZipHash="B149BB5E3B4376C06AB4DD06BA21D9E83CFAC71E3C250D6F888732FEB56B4055";
     const string Original="/Game/Mods/TikoOSRS/";
     static readonly string[] Modules=["Bandos","DragonArmour","MetalArmour","Ahrims","HelmOfNeitiznot","SlayerHelmet","FighterTorso"];
-    record Item(string module,string id,string name,string slot,string slotSource,string clone,string female,string male,bool convert);
+    internal sealed record Item(string module,string id,string name,string slot,string slotSource,string clone,string female,string male,bool convert);
     static IEnumerable<Item> ReadItems(EquipmentSlots? index,string module,Stream stream) {
         using var doc=JsonDocument.Parse(stream,new JsonDocumentOptions {CommentHandling=JsonCommentHandling.Skip,AllowTrailingCommas=true});
         if(doc.RootElement.ValueKind!=JsonValueKind.Object)yield break;
@@ -36,15 +35,20 @@ static class TikoBatch {
         int malformed=0;
         bool folder=Directory.Exists(path);
         using var archive=folder?null:ZipFile.OpenRead(path);
+        var trios=new TrioIndex();
+        var origins=new Dictionary<string,HashSet<string>>();
         var containers=new MeshReport.Containers();
         void Visit(string name,long length,Func<Stream> open){
             Require(++visited<=20000,"Too many files in this mod.");
             name=name.Replace('\\','/');
+            trios.Visit(folder?name:name[4..],length,open);
             containers.Visit("/"+name,length,open);
             var hit=Regex.Match(name,@"(?:^|/)([^/]+)/(mod\.json|assets/.+\.jsonc?)$",RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
             if(!hit.Success)return;
             string module=hit.Groups[1].Value;
             modules.Add(module);
+            if(!origins.TryGetValue(module,out var paths))origins[module]=paths=new();
+            paths.Add(name[..hit.Groups[2].Index]);
             if(hit.Groups[2].Value.Equals("mod.json",StringComparison.OrdinalIgnoreCase))return;
             Require(length<=budget,"Oversized asset definitions.");
             budget-=(int)length;
@@ -66,7 +70,12 @@ static class TikoBatch {
         }else{
             foreach(var entry in archive!.Entries.Where(e=>e.Name.Length!=0))Visit("ZIP/"+entry.FullName,entry.Length,entry.Open);
         }
-        bool supported=index!=null&&!folder&&rows.Count==52&&rows.Count(x=>x.convert)==41&&Hash(path)==ZipHash;
+        var roots=archive==null?new Dictionary<string,string>():trios.VerifiedRoots(archive);
+        foreach(var (module,root) in roots.ToArray())
+            if(!origins.TryGetValue(module,out var paths)||!paths.SetEquals(["ZIP/"+root]))roots.Remove(module);
+        for(int i=0;i<rows.Count;i++)
+            if(!roots.ContainsKey(rows[i].module))rows[i]=rows[i] with {convert=false};
+        bool supported=index!=null&&rows.Any(x=>x.convert);
         var details=new Dictionary<string,object>();
         bool unresolved=false;
         var known=rows.Select(x=>x.module).Distinct().Where(containers.Has).ToArray();
@@ -85,18 +94,22 @@ static class TikoBatch {
             }
         }
         if(!supported&&index!=null){
-            var targets=rows.Where(x=>x.slot is "Torso" or "Legs"&&containers.CanPreview(x.module))
+            var targets=rows.Where(x=>x.slot is "Torso" or "Legs" or "Head"&&containers.CanPreview(x.module))
                 .SelectMany(x=>new[]{(x.module,asset:x.female),(x.module,asset:x.male)}).Distinct().ToArray();
             var distinct=targets.GroupBy(x=>x.asset).Where(g=>g.Count()==1).Select(g=>g.Single());
             foreach(var group in distinct.GroupBy(x=>x.module).Take(8))
                 containers.Preview(game,mapping,group.Key,group.Select(x=>x.asset),details);
         }
-        if(supported&&(unresolved||refs.Any(asset=>!details.ContainsKey(asset)))){
+        if(index!=null){
+            trios.Inspect(game,mapping,index,modules,rows,details);
+            modules.UnionWith(rows.Select(x=>x.module));
+        }
+        if(supported&&(unresolved||rows.Any(r=>r.convert&&(!details.ContainsKey(r.female)||!details.ContainsKey(r.male))))){
             warning="A required mesh reference could not be checked.";
             supported=false;
         }
         // The nine metal colourways share one physical mesh pair per slot in this pinned build.
-        Console.WriteLine(JsonSerializer.Serialize(new {supported,warning,details,modules=modules.Count,wearables=rows.Count,malformed,
+        Console.WriteLine(JsonSerializer.Serialize(new {supported,roots,sourceHash=supported?Hash(path):null,trios=trios.Summary(),warning,details,modules=modules.Count,wearables=rows.Count,malformed,
             eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.slotSource,x.clone,x.female,x.male,
                 shared=supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
                 reason=x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot=="Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",
@@ -131,6 +144,9 @@ static class TikoBatch {
         var choices=JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(work,"selected.json")))!;
         rows=rows.Where(row=>choices.Contains(row.id,StringComparer.Ordinal)).ToArray();
         Require(rows.Length>0 && rows.Length==choices.Length,"Selection changed or unavailable");
+        var rigid=JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(work,"rigid.json")))!;
+        Require(rows.Count(r=>r.slot!="Head"&&rigid.Contains(r.id))==rigid.Length,"Invalid rigid armour list");
+        var motionByMesh=new Dictionary<string,bool>();
         var meshes=new Dictionary<string,string>();
         var materials=new SortedSet<string>(StringComparer.Ordinal);
         var results=new List<object>();
@@ -171,6 +187,8 @@ static class TikoBatch {
                     foreach(string abp in links.Where(x=>x.StartsWith("/Game/Art/")))Require(runtime.Files.ContainsKey(Key(abp)+".uasset"),"Missing animation "+abp);
                     Require(runtime.Files.ContainsKey(Key(dest)+".uasset"),"Missing converted mesh");
                 }
+                bool withMotion=part!="HEAD"&&!rigid.Contains(item.id);
+                Require(motionByMesh.TryAdd(mesh,withMotion)||motionByMesh[mesh]==withMotion,"Conflicting motion for shared mesh "+mesh);
                 if(!meshes.TryAdd(mesh,dest))continue;
                 var original=src.LoadPackageObject<USkeletalMesh>(Key(mesh));
                 var lod=original.LODModels!.Single();
@@ -203,7 +221,7 @@ static class TikoBatch {
                 Require(deltas.Count>0,"No morph influence on "+mesh);
                 var (names,data)=Read(src,mesh);
                 ArmourMotion.Binding? motion=null;
-                if(ArmourMotion.Enabled&&part!="HEAD")
+                if(withMotion)
                     (names,data,motion)=ArmourMotion.Extend(input,sex,part=="LEGS",names,data,hits,lod);
                 if(runtime==null){
                     Fighter.Mesh(tree,dest,sex,names,data,xyz,faces,sections,deltas,false,slots.Select(Material).ToArray(),rig);
