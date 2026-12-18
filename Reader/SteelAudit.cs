@@ -134,6 +134,6 @@ static class SteelAudit {
                 maxMorphErrorCm=worst,gameLaunched=false,installed=false};
             File.WriteAllText(Path.Combine(job,label+".json"),System.Text.Json.JsonSerializer.Serialize(report,new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         }
-        if(label=="Steam")MeshReport.Save(job,comparisons);
+        if((label=="Steam"||label=="GamePass"&&Environment.GetEnvironmentVariable("JAC_PLATFORMS")=="GamePass"))MeshReport.Save(job,comparisons);
     }
 }

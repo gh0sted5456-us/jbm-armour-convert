@@ -5,7 +5,7 @@ Set-Location -LiteralPath $root
 $inputFile=$env:JAC_INPUT
 $body=$env:JAC_BODY
 $mode=$env:JAC_MODE
-if((Get-Item -LiteralPath $root).PSDrive.Name -ne 'F'){throw 'Open the converter from F:.'}
+if(!$env:JAC_PORTABLE -and (Get-Item -LiteralPath $root).PSDrive.Name -notin 'F','D'){throw 'Use a development checkout on F: or D:.'}
 if($body -ceq 'Vanilla' -and $mode -ceq 'Standalone'){$mode='MeshOnly'}
 if($mode -cnotin 'AddOn','Standalone','MeshOnly'){throw 'Select an output mode.'}
 $exe=Join-Path $root 'Reader/bin/Release/net10.0/JbmArmour.exe'
@@ -14,7 +14,7 @@ $ErrorView='ConciseView'
 function Find-OutputJob($Lines,[string]$Category){
     $parent=[IO.Path]::GetFullPath("$root/.work/$Category")
     foreach($line in $Lines){
-        if("$line" -match '^[Ff]:[\\/].*[\\/][0-9a-f]{32}$'){
+        if("$line" -match '^[A-Za-z]:[\\/].*[\\/][0-9a-f]{32}$'){
             $folder=[IO.Path]::GetFullPath("$line")
             if([IO.Path]::GetDirectoryName($folder) -eq $parent){return $folder}
         }
@@ -40,9 +40,12 @@ try {
         $job=Find-OutputJob $lines Fighter
     }elseif($body -ceq 'RBBB' -and $mode -ceq 'Standalone'){
         [Console]::WriteLine('JAC_PROGRESS=12|Fitting Steel Armour')
-        $proofLines=& $exe $inputFile --steel
+        . "$root/Platforms.ps1"
+        $flags=@()
+        if($platforms[0] -eq 'GamePass'){$flags+='--gamepass'}
+        $proofLines=& $exe $inputFile --steel @flags
         if($LASTEXITCODE){throw 'Steel mesh checks failed. Use the original RBBB 3 container.'}
-        $proofJob=Find-OutputJob $proofLines Steam
+        $proofJob=Find-OutputJob $proofLines $platforms[0]
         $lines=& ./Pack-Steel.ps1 -Proof "$proofJob/Steel.jbmproof" -NoticeSource $inputFile @notices
         $job=Find-OutputJob $lines Steel
     }else{throw 'RBBB Steel currently supports Standalone only.'}

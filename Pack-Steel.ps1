@@ -1,8 +1,9 @@
 param([Parameter(Mandatory)][string]$Proof,[string]$LicenseTxt,[string]$NoticeFingerprint,[string]$NoticeSource,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/Notices.ps1"
+. "$PSScriptRoot/Platforms.ps1"
 Set-Location $PSScriptRoot
-if((Get-Item .).PSDrive.Name -ne 'F'){throw 'Run under F:'}
+if((!$env:JAC_PORTABLE -and (Get-Item .).PSDrive.Name -notin 'F','D')){throw 'Run under F:'}
 $env:TEMP=$env:TMP=$env:TMPDIR="$PWD/.work/tmp"
 $env:LOCALAPPDATA=$env:APPDATA="$PWD/.work/app"
 $env:DOTNET_CLI_HOME=$env:USERPROFILE=$env:HOME="$PWD/.work/home"
@@ -26,8 +27,8 @@ if($LASTEXITCODE){throw 'IoStore conversion failed'}
 & $rt verify $toc
 if($LASTEXITCODE){throw 'IoStore integrity failed'}
 & ./Tools/Test-ManagedPackageOwnership.ps1 -ModRoot $mod -Output "$job/ownership.json"
-if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=68|Scanning converted meshes on both builds')}
-foreach($platform in 'Steam','GamePass'){
+if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=68|Scanning converted meshes on installed builds')}
+foreach($platform in $platforms){
  foreach($jbm in $false,$true){
   if($jbm -and !$WithInstalledMods){continue}
   $flags=@()
@@ -74,7 +75,7 @@ try{
 $unit=[ordered]@{
     Id=$settings.id;Version=$settings.version;Preview=$true
     Paths=[ordered]@{Steam='Steam/Binaries/Win64/ue4ss/Mods/RuneSchema/mods/JACSteel';GamePass='Game Pass/Binaries/WinGDK/ue4ss/Mods/RuneSchema/mods/JACSteel'}
-    Files=$rows;NoticeFingerprint=$review.fingerprint;Verification='Offline only. 29 packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance.'
+    Files=$rows;CheckedPlatforms=$platforms;NoticeFingerprint=$review.fingerprint;Verification='Offline only. 29 packages. Tool readback on detected storefronts and optional JBM if selected. No in-game acceptance.'
 }
 [ordered]@{SchemaVersion=1;RuntimeUnits=@($unit);ZipSHA256=(Get-FileHash -LiteralPath $zipPath).Hash;ProofSHA256=(Get-FileHash -LiteralPath $Proof).Hash} | ConvertTo-Json -Depth 10 | Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Get-FileHash -LiteralPath $zipPath |Format-List

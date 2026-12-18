@@ -2,8 +2,9 @@ param([Parameter(Mandatory)][string]$TrioMember,[string]$LicenseTxt,[string]$Not
       [ValidateSet('AddOn','Standalone')][string]$Mode='AddOn')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/Notices.ps1"
+. "$PSScriptRoot/Platforms.ps1"
 Set-Location $PSScriptRoot
-if((Get-Item .).PSDrive.Name -ne 'F'){throw 'Run under F:'}
+if((!$env:JAC_PORTABLE -and (Get-Item .).PSDrive.Name -notin 'F','D')){throw 'Run under F:'}
 if($env:JBM_GAME_TOC){throw 'Clear JBM_GAME_TOC for both storefront checks'}
 $env:TEMP=$env:TMP=$env:TMPDIR="$PWD/.work/tmp"
 $env:LOCALAPPDATA=$env:APPDATA="$PWD/.work/app"
@@ -112,8 +113,8 @@ if($standalone){
     } | ConvertTo-Json -Depth 6 | Set-Content "$assets/10-items.jsonc" -Encoding utf8NoBOM
 }
 & ./Tools/Test-ManagedPackageOwnership.ps1 -ModRoot $mod -Output "$job/ownership.json"
-if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=68|Scanning converted meshes on both builds')}
-foreach($platform in 'Steam','GamePass'){
+if($env:JAC_PROGRESS -eq '1' -and $env:JAC_BATCH -ne '1'){[Console]::WriteLine('JAC_PROGRESS=68|Scanning converted meshes on installed builds')}
+foreach($platform in $platforms){
  foreach($jbm in $false,$true){
   if($jbm -and !$WithInstalledMods){continue}
   $flags=@()
@@ -173,7 +174,7 @@ try{
 $unit=[ordered]@{
     Mode=$Mode;Id=$settings.id;Version=$settings.version;Preview=$true
     Paths=[ordered]@{Steam="Steam/Binaries/Win64/ue4ss/Mods/RuneSchema/mods/$moduleId";GamePass="Game Pass/Binaries/WinGDK/ue4ss/Mods/RuneSchema/mods/$moduleId"}
-    Files=$rows;NoticeFingerprint=$review.fingerprint;Verification="Offline only. $packageCount packages. Tool readback with both storefronts and optional JBM if selected. No in-game acceptance."
+    Files=$rows;CheckedPlatforms=$platforms;NoticeFingerprint=$review.fingerprint;Verification="Offline only. $packageCount packages. Tool readback on detected storefronts and optional JBM if selected. No in-game acceptance."
 }
 [ordered]@{SchemaVersion=1;RuntimeUnits=@($unit);ZipSHA256=(Get-FileHash -LiteralPath $zipPath).Hash;SourceMemberSHA256=(Get-FileHash -LiteralPath $TrioMember).Hash} | ConvertTo-Json -Depth 10 | Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 if($standalone){Write-Output 'Remove TikoOSRS_FighterTorso and JACFighter before placing JACFighterStandalone in RuneSchema/mods.'}

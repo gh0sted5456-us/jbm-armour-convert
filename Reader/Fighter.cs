@@ -288,7 +288,7 @@ static class Fighter {
                 maxErrorCm=worst,morphs=deltas.ToDictionary(x=>x.Key,x=>x.Value.Max(v=>v.Length()))});
         }
         if(check){
-            if(label=="Steam")MeshReport.Save(job,comparisons);
+            if((label=="Steam"||label=="GamePass"&&Environment.GetEnvironmentVariable("JAC_PLATFORMS")=="GamePass"))MeshReport.Save(job,comparisons);
             bool morphUsageField=FighterMaterials.Check(provider,standalone,baseline);
             File.WriteAllText(Path.Combine(job,label+".json"),JsonConvert.SerializeObject(new {label,standalone,reports,morphUsageField,inGameTested=false},Formatting.Indented));
         }

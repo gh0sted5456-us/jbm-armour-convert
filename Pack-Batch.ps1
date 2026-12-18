@@ -2,11 +2,12 @@ param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','
     [string[]]$SelectedIds,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
-if((Get-Item .).PSDrive.Name -ne 'F' -or $env:JBM_GAME_TOC){throw 'Use the F: checkout and the pinned game builds.'}
+if((!$env:JAC_PORTABLE -and (Get-Item .).PSDrive.Name -notin 'F','D') -or $env:JBM_GAME_TOC){throw 'Use the F: checkout and the pinned game builds.'}
 $env:TEMP=$env:TMP=$env:TMPDIR="$PWD/.work/tmp"
 $env:LOCALAPPDATA=$env:APPDATA="$PWD/.work/app"
 $env:DOTNET_CLI_HOME=$env:USERPROFILE=$env:HOME="$PWD/.work/home"
 . "$PSScriptRoot/Notices.ps1"
+. "$PSScriptRoot/Platforms.ps1"
 $exe="$PWD/Reader/bin/Release/net10.0/JbmArmour.exe"
 $rt="$PWD/Tools/retoc/retoc.exe"
 $ZipPath=(Resolve-Path -LiteralPath $ZipPath).Path
@@ -131,7 +132,7 @@ try{
         utoc='0E40448D03A7236775C0393BFB76C9FD5862EC8735C402E1AC05102AF68A2A16'
         ucas='BD4D13B6B426C31710873F9E02CA85C28DA4D4F092695225D611ACDF4C7A16EA'
     }
-    $paks='D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
+    $paks=$env:JAC_GAME_PAKS ?? 'D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
     foreach($ext in 'utoc','ucas'){
         $global="$paks/global.$ext"
         if((Get-FileHash -LiteralPath $global).Hash -ne $globalHashes[$ext]){throw 'Global table changed'}
@@ -205,8 +206,8 @@ try{
         $metadata|ConvertTo-Json -Depth 30|Set-Content "$mod/mod.json" -Encoding utf8NoBOM
         $items|ConvertTo-Json -Depth 30|Set-Content "$mod/assets/10-items.jsonc" -Encoding utf8NoBOM
         }
-        Send-BatchProgress (12+58*$finished/$groups.Count) "Checking $piece on both game builds"
-        foreach($platform in 'Steam','GamePass'){
+        Send-BatchProgress (12+58*$finished/$groups.Count) "Checking $piece on installed builds"
+        foreach($platform in $platforms){
             foreach($jbm in $false,$true){
                 if($jbm -and !$WithInstalledMods){continue}
                 $flags=@()
@@ -259,7 +260,8 @@ $allPaths=@{}
 $meshCount=if($hasFighter){2}else{0}
 foreach($group in $others){
     $work="$job/$($group.Name.Substring(9))"
-    $meshCount+=(Get-Content "$work/GamePass.json" -Raw|ConvertFrom-Json).results.Count
+    $report=if(Test-Path "$work/GamePass.json"){'GamePass'}else{'Steam'}
+    $meshCount+=(Get-Content "$work/$report.json" -Raw|ConvertFrom-Json).results.Count
     foreach($p in (Get-Content "$work/ownership.json" -Raw|ConvertFrom-Json).packages){
         if($allPaths.ContainsKey($p.id)){throw "Duplicate package $($p.path)"}
         $allPaths[$p.id]=$p.path
@@ -324,6 +326,6 @@ try{
     if($z.Entries.Count -ne $count -or !$z.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Unexpected archive layout'}
 }finally{$z.Dispose()}
 [IO.File]::Move($pending,$zipOut)
-[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Write-Output "Verified $converted armour definitions, $meshCount unique meshes in $($units.Count) modules."
 Write-Output $zipOut

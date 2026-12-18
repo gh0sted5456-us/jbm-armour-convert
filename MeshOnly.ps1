@@ -54,7 +54,7 @@ function Write-MeshReplacement($Archive,[string]$Module,[string]$DonorToc,[strin
     })
     $expected=if($piece -eq 'FighterTorso'){2}else{(Get-Content "$work/assets.json" -Raw|ConvertFrom-Json -AsHashtable).meshes.Count}
     if($changed.Count -ne $expected){throw "Unexpected changed chunk count for $Module"}
-    foreach($client in 'Steam','GamePass'){
+    foreach($client in $platforms){
         foreach($jbm in $false,$true){
             if($jbm -and !$WithInstalledMods){continue}
             $flags=@()

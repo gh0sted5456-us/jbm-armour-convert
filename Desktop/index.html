@@ -409,6 +409,11 @@ function renderDetails(){
  // A verified mesh-only pair represents a rewritten chunk even when its path is identical.
  field("Mesh",before?.mesh??"—",after?.mesh,!!after&&outputMode()==="MeshOnly"&&after.mesh===before?.mesh);
  props("Skeleton","skeleton");
+ if(before?.reference||after?.reference){
+  props("JBM reference","reference",ref=>ref?.path||(ref?.candidates?ref.candidates+" possible matches":"No match"));
+  props("Match evidence","reference",ref=>ref?.evidence||"—");
+  props("Reference morphs","reference",ref=>ref?.morphs??"—");
+ }
  props("Morphs","morphs",a=>a.length);
  props("Vertices · LOD 0","vertices",v=>v?.toLocaleString());
  props("Bones","bones");props("LODs","lods");props("Material slots","materials",a=>a.length);

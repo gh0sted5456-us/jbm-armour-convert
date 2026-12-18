@@ -50,7 +50,7 @@ function Confirm-FighterSource([string]$Source,[string]$TikoZip){
 
 function Export-FighterMaterials([string]$Job,[string]$Member,[string]$Retoc,[bool]$Standalone){
     # Retoc needs the engine script object table to reconstruct legacy package headers.
-    $paks='D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
+    $paks=$env:JAC_GAME_PAKS ?? 'D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
     $globalHashes=@{
         utoc='0E40448D03A7236775C0393BFB76C9FD5862EC8735C402E1AC05102AF68A2A16'
         ucas='BD4D13B6B426C31710873F9E02CA85C28DA4D4F092695225D611ACDF4C7A16EA'

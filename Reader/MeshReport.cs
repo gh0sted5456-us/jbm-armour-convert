@@ -10,6 +10,7 @@ static class MeshReport {
     public static object Describe(USkeletalMesh mesh)=>new {
         mesh=mesh.GetPathName().Split('.')[0],
         skeleton=mesh.Skeleton?.ResolvedObject?.GetPathName().Split('.')[0],
+        reference=ArmourIndex.Match(mesh),
         bones=mesh.ReferenceSkeleton.FinalRefBoneInfo.Length,
         lods=mesh.LODModels?.Length,
         vertices=mesh.LODModels?.FirstOrDefault()?.NumVertices,
@@ -37,13 +38,21 @@ static class MeshReport {
         ["TikoOSRS_Partyhats"]="CA3F44A8A8715C539876DA00697D060F3A6FBDC1E21058876C78E2D6924FD157",
         ["TikoOSRS_SlayerHelmet"]="270BF6A417591C68112DBF97F336E7F51D40AC6153DF19683671AB0C82CB21AA",
     };
+    // Unknown modules are mounted separately, only to inspect their own wearable
+    // and mesh exports. They never enter a verified conversion provider.
     internal sealed class Containers {
+        readonly HashSet<string> ambiguous=new(StringComparer.Ordinal);
+        readonly Dictionary<string,long> lengths=new(StringComparer.Ordinal);
+        int remaining=256*1024*1024;
         readonly Dictionary<string,Func<byte[]>> parts=new(StringComparer.Ordinal);
         public void Visit(string name,long length,Func<Stream> open){
             if(length is <=0 or >125829120)return;
             string file=Path.GetFileName(name), module=Path.GetFileNameWithoutExtension(file);
-            if(!Fingerprints.ContainsKey(module)||Path.GetExtension(file) is not (".utoc" or ".ucas")||
+            if(!System.Text.RegularExpressions.Regex.IsMatch(module,@"^[a-zA-Z0-9_-]{1,100}$")||
+               Path.GetExtension(file) is not (".pak" or ".utoc" or ".ucas")||
                !name.EndsWith($"/{module}/paks/{module}/{file}",StringComparison.Ordinal))return;
+            if(!lengths.TryAdd(file,length)){ambiguous.Add(module);return;}
+            if(file.EndsWith(".pak"))return;
             parts.TryAdd(file,()=>{
                 using var stream=open();
                 var bytes=new byte[length];
@@ -52,7 +61,36 @@ static class MeshReport {
                 return bytes;
             });
         }
-        public bool Has(string module)=>parts.ContainsKey(module+".utoc")&&parts.ContainsKey(module+".ucas");
+        bool Pair(string module)=>!ambiguous.Contains(module)&&parts.ContainsKey(module+".utoc")&&parts.ContainsKey(module+".ucas");
+        public bool Has(string module)=>Fingerprints.ContainsKey(module)&&Pair(module);
+        public bool CanPreview(string module)=>!Fingerprints.ContainsKey(module)&&Pair(module)&&lengths.ContainsKey(module+".pak");
+        public void Preview(string game,string mapping,string module,IEnumerable<string> links,Dictionary<string,object> details){
+            int size=checked((int)(lengths[module+".utoc"]+lengths[module+".ucas"]));
+            if(size>remaining)return;
+            remaining-=size;
+            var assets=links.Where(a=>System.Text.RegularExpressions.Regex.IsMatch(a,@"^/Game/Mods/[a-zA-Z0-9_/]{1,384}\.[a-zA-Z0-9_]{1,128}$")).Distinct().Take(64).ToArray();
+            if(assets.Length==0)return;
+            try{
+                using var p=Open(game,mapping,register:provider=>provider.RegisterVfs(
+                    new FByteArchive(module+".utoc",parts[module+".utoc"](),provider.Versions),
+                    new MemoryStream(parts[module+".ucas"]()),null));
+                var mounted=p.MountedVfs.Single(v=>Path.GetFileName(v.Name)==module+".utoc");
+                bool Owned(string asset){
+                    string key=Key(asset)+".uasset";
+                    return mounted.Files.TryGetValue(key,out var file)&&p.Files[key]==file;
+                }
+                foreach(var asset in assets){
+                    if(details.ContainsKey(asset)||!Owned(asset))continue;
+                    try{
+                        var wearable=p.LoadPackage(Key(asset)).GetExports().Single();
+                        string mesh=EquipmentSlots.SoftLink(wearable,"SoftSkeletalMesh");
+                        if(!mesh.StartsWith("/Game/Mods/",StringComparison.Ordinal)||!Owned(mesh))continue;
+                        var source=p.LoadPackageObject<USkeletalMesh>(Key(mesh));
+                        details.Add(asset,Describe(source));
+                    }catch(Exception){details[asset]=new{error="Unable to read this module's wearable or skeletal mesh."};}
+                }
+            }catch(Exception){foreach(var asset in assets)details.TryAdd(asset,new{error="Cannot mount this module's IoStore pair."});}
+        }
         public bool Register(DefaultFileProvider p,string module){
             if(!Has(module))return false;
             byte[] toc=parts[module+".utoc"](),cas=parts[module+".ucas"]();

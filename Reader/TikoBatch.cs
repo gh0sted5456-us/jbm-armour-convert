@@ -84,6 +84,13 @@ static class TikoBatch {
                 catch(Exception){unresolved=true;details[asset]=new{error="Cannot resolve this wearable's skeletal mesh."};}
             }
         }
+        if(!supported&&index!=null){
+            var targets=rows.Where(x=>x.slot is "Torso" or "Legs"&&containers.CanPreview(x.module))
+                .SelectMany(x=>new[]{(x.module,asset:x.female),(x.module,asset:x.male)}).Distinct().ToArray();
+            var distinct=targets.GroupBy(x=>x.asset).Where(g=>g.Count()==1).Select(g=>g.Single());
+            foreach(var group in distinct.GroupBy(x=>x.module).Take(8))
+                containers.Preview(game,mapping,group.Key,group.Select(x=>x.asset),details);
+        }
         if(supported&&(unresolved||refs.Any(asset=>!details.ContainsKey(asset)))){
             warning="A required mesh reference could not be checked.";
             supported=false;
@@ -250,7 +257,7 @@ static class TikoBatch {
                 Require(runtime.LoadPackage(Key(path)).GetExports().Single().Properties.Any(t=>t.Name.Text=="bUsedWithMorphTargets"),"Missing material usage");
             }
         }
-        if(runtime!=null&&label=="Steam")MeshReport.Save(work,comparisons);
+        if(runtime!=null&&(label=="Steam"||label=="GamePass"&&Environment.GetEnvironmentVariable("JAC_PLATFORMS")=="GamePass"))MeshReport.Save(work,comparisons);
         if(runtime==null)
             File.WriteAllText(Path.Combine(work,"assets.json"),JsonSerializer.Serialize(new{local,materials,parents,meshes}));
         else

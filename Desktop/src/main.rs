@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod conversion;
 mod frame;
+mod runtime;
 use conversion::{Input, convert, inspect};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, thread};
@@ -28,7 +29,8 @@ fn smoke() -> bool {
 }
 fn main() {
     if let Err(e) = start() {
-        if smoke() {
+        if smoke() || env::args_os().nth(1).is_some_and(|x|x=="--verify-portable") {
+            eprintln!("{e}");
             std::process::exit(7)
         }
         rfd::MessageDialog::new()
@@ -38,10 +40,7 @@ fn main() {
     }
 }
 fn start() -> Result<(), Box<dyn std::error::Error>> {
-    let root = env::current_exe()?.parent().unwrap().to_path_buf();
-    if !root.starts_with("F:/") || !root.join("Desktop/Convert.ps1").is_file() {
-        return Err("Keep this preview inside the converter project on F:.".into());
-    }
+    let root = runtime::prepare()?;
     for (name, dir) in [
         ("TEMP", "tmp"),
         ("TMP", "tmp"),
@@ -54,6 +53,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(&p)?;
         // Before any threads or window runtime are created.
         unsafe { env::set_var(name, p) };
+    }
+    if let Some(source)=env::args_os().nth(1).filter(|a|a=="--verify-portable").and_then(|_|env::args_os().nth(2)) {
+        let item=inspect(&root,PathBuf::from(source))?;
+        let selection=item.selection();
+        let ids:Vec<_>=selection["batch"]["items"].as_array().into_iter().flatten()
+            .filter(|r|r["convert"]==true).map(|r|r["id"].as_str().unwrap().to_owned()).collect();
+        let (zip,pairs)=convert(&root,&item,"Vanilla","MeshOnly",&ids,"",|_,_|{})?;
+        fs::write(root.join(".work/self-test.json"),serde_json::to_vec(&json!({"zip":zip,"pairs":pairs,"selected":ids.len()}))?)?;
+        return Ok(());
     }
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
     let window = WindowBuilder::new()

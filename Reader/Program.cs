@@ -64,13 +64,17 @@ internal static class Program
         return provider;
     }
 
+    static bool Portable=>Environment.GetEnvironmentVariable("JAC_PORTABLE")=="1";
+    static bool WorkingRoot(string path)=>Portable||"FD".Contains(char.ToUpperInvariant(path[0]));
     static (string toc,string map) GameFiles(string input,bool gdk) {
-        var toc=Environment.GetEnvironmentVariable("JBM_GAME_TOC")??(gdk?
+        if(Portable&&Environment.GetEnvironmentVariable("JAC_PLATFORMS")=="GamePass")gdk=true;
+        var toc=Portable ? Environment.GetEnvironmentVariable(gdk?"JAC_GAMEPASS_TOC":"JAC_STEAM_TOC")??"" :
+            Environment.GetEnvironmentVariable("JBM_GAME_TOC")??(gdk?
             @"D:\XboxGames\RuneScape- Dragonwilds\Content\RSDragonwilds\Content\Paks\RSDragonwilds-WinGDK.utoc":
             @"D:\Program Files (x86)\Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc");
         var map=Path.Combine(input,"Luminance.usmap");
         Require(File.Exists(toc)&&Hash(toc)==(gdk?"E83A5C4C0E37E7E0D8214513C8A6D247EFB8733B564AD01D946345EA3B67032F":"B72F11255E9B79244450AEBE1273EA17F992B42A14E56211BBAD7DCF168107F1"),
-            "Missing or unsupported game build. Check JBM_GAME_TOC and the selected storefront.");
+            "Missing or unsupported Dragonwilds build. Check your game installation or specify JAC_STEAM_TOC or JAC_GAMEPASS_TOC.");
         Require(File.Exists(map)&&Hash(map)=="847629738B7B35D713E2FAABF3B6A6042D631BF3F23F1E840FF537D1E843A408",
             "Missing or mismatched build mapping. Supply the verified private/Luminance.usmap.");
         var oodle=Environment.GetEnvironmentVariable("JBM_OODLE")??@"D:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll";
@@ -89,7 +93,7 @@ internal static class Program
             if(args.Length==0) throw new ArgumentException("Usage: JbmArmour <trio member or folder> [--steel] [--gamepass]");
             if(args.Length==3 && args[0]=="--write-steel"){
                 var project=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
-                Require(project.StartsWith("F:",StringComparison.OrdinalIgnoreCase)&&Guid.TryParseExact(args[2],"N",out _),"Expected F: and fresh job ID");
+                Require(WorkingRoot(project)&&Guid.TryParseExact(args[2],"N",out _),"Expected a supported working directory and fresh job ID");
                 SteelPackage.Build(project,args[1],Path.Combine(project,".work","Steel",args[2]));
                 return 0;
             }
@@ -131,6 +135,13 @@ internal static class Program
                 }
                 return 0;
             }
+            if(args.Length==2&&args[0]=="--index-armour"){
+                var project=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
+                var (game,mapping)=GameFiles(Path.Combine(project,"private"),false);
+                using var armour=Open(game,mapping,null,true,null,true);
+                ArmourIndex.Build(armour,args[1]);
+                return 0;
+            }
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
@@ -139,7 +150,7 @@ internal static class Program
             if(!args.Contains("--swap")&&!args.Contains("--batch")&&!audit&&!fighter&&!materials&&!args.Contains("--capture-fighter-weights"))Require(args.Skip(1).All(a=>a is "--steel" or "--gamepass"),"Unknown option.");
             bool proof=args.Contains("--steel"), gdk=args.Contains("--gamepass");
             var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
-            Require(Path.GetPathRoot(root)!.StartsWith("F:",StringComparison.OrdinalIgnoreCase),"Run the prototype from F:.");
+            Require(WorkingRoot(root),"Use a development checkout on F: or D:.");
             var tmp=Directory.CreateDirectory(Path.Combine(root,".work","tmp")).FullName;
             foreach(var key in new[]{"TEMP","TMP","TMPDIR"})Environment.SetEnvironmentVariable(key,tmp);
             var input=Path.Combine(root,"private");

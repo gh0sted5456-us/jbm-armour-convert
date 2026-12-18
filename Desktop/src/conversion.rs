@@ -237,9 +237,15 @@ pub fn convert(
             return Err("Select available armour pieces.".into());
         }
     }
-    let pwsh = fs::read_to_string(root.join(".work/pwsh.txt"))
-        .map_err(|_| "Run Build.ps1 to register PowerShell 7.")?;
-    let runner = Path::new(pwsh.trim());
+    let runner = if option_env!("JAC_PAYLOAD_MANIFEST").is_some() {
+        root.join("PowerShell/pwsh.exe")
+    } else {
+        PathBuf::from(
+            fs::read_to_string(root.join(".work/pwsh.txt"))
+                .map_err(|_| "Run Build.ps1 to register PowerShell 7.")?
+                .trim(),
+        )
+    };
     if !runner.is_absolute()
         || runner
             .file_name()
@@ -248,7 +254,7 @@ pub fn convert(
     {
         return Err("PowerShell 7 moved. Run Build.ps1 again.".into());
     }
-    let mut child = Command::new(runner)
+    let mut child = Command::new(&runner)
         .creation_flags(HIDE)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
         .arg(root.join("Desktop/Convert.ps1"))
