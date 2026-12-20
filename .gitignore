@@ -17,17 +17,21 @@
 !/Writer/templates.json
 !/Tools/
 !/Tools/Test-ManagedPackageOwnership.ps1
+!/Tools/Pack-GitHubMorphs.ps1
 !/Tools/retoc/
 !/Tools/retoc/LICENSE
 !/Test-Fighter.md
 !/Fighter Converter.cmd
+!/.github/
+!/.github/workflows/
+!/.github/workflows/*.yml
 !/Desktop/
 !/Desktop/Cargo.toml
 !/Desktop/Cargo.lock
 !/Desktop/Convert.ps1
-!/Desktop/index.html
 !/Desktop/src/
 !/Desktop/src/*.rs
+!/Desktop/src/*.wgsl
 !/Desktop/Optional/
 !/Desktop/Optional/*.jbm-source.json
 !/Desktop/Build-Icon.ps1

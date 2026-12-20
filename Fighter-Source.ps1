@@ -52,17 +52,21 @@ function Confirm-FighterSource([string]$Source,[string]$TikoZip){
 
 function Export-FighterMaterials([string]$Job,[string]$Member,[string]$Retoc,[bool]$Standalone){
     # Retoc needs the engine script object table to reconstruct legacy package headers.
-    $paks=$env:JAC_GAME_PAKS ?? 'D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
-    $globalHashes=@{
-        utoc='0E40448D03A7236775C0393BFB76C9FD5862EC8735C402E1AC05102AF68A2A16'
-        ucas='BD4D13B6B426C31710873F9E02CA85C28DA4D4F092695225D611ACDF4C7A16EA'
+    $paks=$env:JAC_GAME_PAKS
+    if(!$paks -or !(Test-Path -LiteralPath "$paks/global.utoc")){
+        foreach($cand in @(
+            'D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks',
+            'C:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks',
+            'D:/XboxGames/RuneScape- Dragonwilds/Content/RSDragonwilds/Content/Paks',
+            'C:/XboxGames/RuneScape- Dragonwilds/Content/RSDragonwilds/Content/Paks'
+        )){
+            if(Test-Path -LiteralPath "$cand/global.utoc"){$paks=$cand;break}
+        }
     }
     $inputs=New-Item -ItemType Directory -Path "$Job/retoc-input"
     foreach($ext in 'utoc','ucas'){
+        if(!(Test-Path -LiteralPath "$paks/global.$ext")){throw "Missing game global.$ext under $paks"}
         Copy-Item -LiteralPath "$paks/global.$ext" -Destination $inputs
-        if((Get-FileHash -LiteralPath "$inputs/global.$ext").Hash -cne $globalHashes[$ext]){
-            throw 'Unsupported script object table'
-        }
         Copy-Item -LiteralPath ([IO.Path]::ChangeExtension($Member,$ext)) -Destination "$inputs/TikoOSRS_FighterTorso.$ext"
     }
     & $Retoc to-legacy $inputs.FullName "$Job/legacy" --version UE5_6 --no-script-objects --no-shaders -f "MI_FighterTorso_" -f "M_TikoArmour" -f "/T_"

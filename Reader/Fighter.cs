@@ -18,6 +18,127 @@ static class Fighter {
             "Unsupported Fighter Torso trio. Expected the pinned original 1.0.0.");
     }
 
+    internal static (string[] names,byte[] body,int subExports) ReadSkelMesh(byte[] zen) {
+        var z=new MeshSwap.Zen(zen);
+        z.Validate();
+        int header=z.At(1),map=z.At(8),end=z.At(9),n=z.Count;
+        Require(end>map&&(end-map)%72==0,"Expected at least one Zen export");
+        int k=(end-map)/72-1;
+        long skelOff=BitConverter.ToInt64(zen,map+k*72),skelSz=BitConverter.ToInt64(zen,map+k*72+8);
+        long skelName=BitConverter.ToInt64(zen,map+k*72+16),skelOuter=BitConverter.ToInt64(zen,map+k*72+24);
+        Require(skelOuter==-1&&skelName==n-2&&skelOff>=0&&skelSz>0&&skelOff+skelSz==zen.Length-header-4,
+            "Expected SkeletalMesh as final Zen export");
+        for(int e=0;e<k;e++){
+            long off=BitConverter.ToInt64(zen,map+e*72),sz=BitConverter.ToInt64(zen,map+e*72+8);
+            long objName=BitConverter.ToInt64(zen,map+e*72+16),outer=BitConverter.ToInt64(zen,map+e*72+24);
+            Require(off>=0&&sz>=0&&off+sz<=skelOff&&((int)(objName&0xFFFFFFFF))<n-2&&(outer==-1||(outer>=0&&outer<=k)),
+                "Unsupported Zen sub-export layout");
+        }
+        int used=n-2;
+        var names=new string[used];
+        int lens=76+n*8,pos=lens+n*2;
+        for(int i=0;i<used;i++){
+            int len=zen[lens+2*i]*256+zen[lens+2*i+1];
+            Require(len is >0 and <256,"Expected short ASCII FName");
+            names[i]=System.Text.Encoding.ASCII.GetString(zen,pos,len);
+            pos+=len;
+        }
+        return (names,zen[(header+(int)skelOff)..(header+(int)(skelOff+skelSz))],k);
+    }
+
+    internal static (byte[][] morphPayloads,byte[] newSkelMesh) BuildMorphData(byte[] data,USkeletalMesh mesh,
+        V[][] lodPoints,Triangle[][] lodFaces,int[][] lodSections,string[] morphNames,Dictionary<string,V[]>[] lodDeltas,int subExports,int addedBones=0) {
+        int Read(int i)=>BitConverter.ToInt32(data,i);
+        var layout=new InlineLayout(data,mesh,addedBones);
+        int lodCount=layout.LodCount;
+        Require(lodCount==lodPoints.Length&&lodCount==lodFaces.Length&&lodCount==lodSections.Length&&lodCount==lodDeltas.Length,"LOD count mismatch");
+        Require(Read(layout.Materials)==mesh.SkeletalMaterials.Length,"Unexpected inline LOD fields");
+        if(layout.Tolerance>=0){
+            float tol=BitConverter.ToSingle(data,layout.Tolerance);
+            Require(float.IsFinite(tol)&&tol>=0,"Unexpected inline LOD fields");
+        }
+        for(int l=0;l<lodCount;l++)Require(Read(layout.Lods[l].Compressed)==0,"Existing compressed morphs in LOD "+l);
+        static V[] Normals(V[] q,Triangle[] faces){
+            var result=new V[q.Length];
+            foreach(var (a,b,c) in faces){
+                var n=V.Cross(q[c]-q[a],q[b]-q[a]);
+                result[a]+=n;result[b]+=n;result[c]+=n;
+            }
+            for(int i=0;i<result.Length;i++)
+                if(result[i].LengthSquared()>1e-16f)result[i]=V.Normalize(result[i]);
+            return result;
+        }
+        var baseNormals=Enumerable.Range(0,lodCount).Select(l=>Normals(lodPoints[l],lodFaces[l])).ToArray();
+        var gpus=Enumerable.Range(0,lodCount).Select(_=>new MorphStream()).ToArray();
+        int meshIndex=subExports+morphNames.Length+1;
+        var morphPayloads=new byte[morphNames.Length][];
+        for(int m=0;m<morphNames.Length;m++){
+            string name=morphNames[m];
+            using var meta=new MemoryStream();
+            using var mw=new BinaryWriter(meta);
+            mw.Write((ushort)0x0300);
+            mw.Write(meshIndex);
+            mw.Write(Convert.FromHexString("000000000500"));
+            mw.Write(lodCount);
+            for(int l=0;l<lodCount;l++){
+                (int count,int[] affected) res;
+                if(lodDeltas[l].TryGetValue(name,out var d)){
+                    var normals=Normals(lodPoints[l].Zip(d,V.Add).ToArray(),lodFaces[l]);
+                    res=gpus[l].Add(d,normals.Zip(baseNormals[l],V.Subtract).ToArray(),lodSections[l],allowEmpty:l>0);
+                }else{
+                    Require(l>0,"Missing LOD 0 morph "+name);
+                    res=gpus[l].AddEmpty();
+                }
+                mw.Write(1);mw.Write(res.count);mw.Write(res.count);mw.Write(res.affected.Length);
+                foreach(int s in res.affected)mw.Write(s);
+                mw.Write(0);mw.Write(0);
+            }
+            morphPayloads[m]=meta.ToArray();
+        }
+        using var bytes=new MemoryStream();
+        using var w=new BinaryWriter(bytes);
+        w.Write(layout.WithMorphs);
+        if(layout.Tolerance>=0){
+            w.Write(data,layout.Header,layout.Tolerance-layout.Header);
+            w.Write(1f);
+            w.Write(data,layout.Tolerance+4,layout.Insert-layout.Tolerance-4);
+        }else{
+            w.Write(data,layout.Header,layout.Insert-layout.Header);
+        }
+        w.Write(morphNames.Length);
+        for(int m=0;m<morphNames.Length;m++)w.Write(subExports+1+m);
+        int cursor=layout.Insert;
+        for(int l=0;l<lodCount;l++){
+            var lod=layout.Lods[l];
+            w.Write(data,cursor,lod.Size-cursor);
+            long sizePos=bytes.Position;
+            w.Write(data,lod.Size,lod.Compressed-lod.Size);
+            w.Write(1);
+            long start=bytes.Position;
+            gpus[l].Write(w);
+            int added=checked((int)(bytes.Position-start));
+            w.Write(data,lod.Compressed+4,lod.EndOfSize-lod.Compressed-4);
+            long endPos=bytes.Position;
+            bytes.Position=sizePos;
+            w.Write(Read(lod.Size)+added);
+            bytes.Position=endPos;
+            cursor=lod.EndOfSize;
+        }
+        w.Write(data,cursor,data.Length-cursor);
+        return (morphPayloads,bytes.ToArray());
+    }
+
+    internal static void WriteNameDonor(string tree,string dest,string[] baseNames,string[] morphNames) {
+        var pkg=new CookedPackage(dest,baseNames);
+        pkg.Import(Core,"Package",0,Engine);
+        pkg.Import(Core,"Class",-1,"MorphTarget");
+        pkg.Import(Engine,"MorphTarget",-1,"Default__MorphTarget");
+        var dummy=new byte[8];
+        foreach(var name in morphNames)pkg.Export(-2,-3,0,name,dummy,[],[]);
+        pkg.Export(-2,-3,0,Path.GetFileName(dest),dummy,[],[]);
+        pkg.Save(tree);
+    }
+
     internal static (string[] names,byte[] body) Read(byte[] zen,int used) {
         int At(int i)=>BitConverter.ToInt32(zen,i);
         int map=At(32),header=At(4),n=At(60);
@@ -59,32 +180,50 @@ static class Fighter {
     const int Insert=147;
     internal static void Mesh(string tree,string path,char sex,string[] names,byte[] data,
         V[] p,Triangle[] faces,int[] sections,Dictionary<string,V[]> deltas,bool standalone,
-        string[]? slots=null,string? skeletonPath=null) {
+        string[]? slots=null,string? skeletonPath=null,string[]? slotClasses=null) =>
+        MeshLods(tree,path,sex,names,data,[p],[faces],[sections],deltas.Keys.ToArray(),[deltas],slots,skeletonPath,slotClasses);
+
+    internal static void MeshLods(string tree,string path,char sex,string[] names,byte[] data,
+        V[][] lodPoints,Triangle[][] lodFaces,int[][] lodSections,string[] morphNames,Dictionary<string,V[]>[] lodDeltas,
+        string[]? slots=null,string? skeletonPath=null,string[]? slotClasses=null) {
         const string materials="/Game/"+Local+"Armour/FighterTorso/Materials/";
         slots??=[materials+"MI_FighterTorso_Torso",materials+"MI_FighterTorso_BGloves"];
+        slotClasses??=Enumerable.Repeat("MaterialInstanceConstant",slots.Length).ToArray();
         skeletonPath??=$"/Game/Art/Skeleton/Armour/{sex}_MED/IronArmour_01/SKEL_{sex}_MED_BODY_IronArmour_01";
         int Read(int i)=>BitConverter.ToInt32(data,i);
         var layout=new InlineLayout(data);
-        int SizeField=layout.Size,Compressed=data.Length-114;
-        Require(Read(Compressed)==0 && BitConverter.ToSingle(data,layout.Tolerance)==20 && Read(layout.Materials)==slots.Length,"Unexpected inline LOD fields");
+        int lodCount=layout.LodCount;
+        Require(lodCount==lodPoints.Length&&lodCount==lodFaces.Length&&lodCount==lodSections.Length&&lodCount==lodDeltas.Length,"LOD count mismatch");
+        Require(Read(layout.Materials)==slots.Length,"Unexpected inline LOD fields");
+        if(layout.Tolerance>=0){
+            float tol=BitConverter.ToSingle(data,layout.Tolerance);
+            Require(float.IsFinite(tol)&&tol>=0,"Unexpected inline LOD fields");
+        }
+        for(int l=0;l<lodCount;l++)Require(Read(layout.Lods[l].Compressed)==0,"Existing compressed morphs in LOD "+l);
         var pkg=new CookedPackage(path,names);
-        var unique=slots.Distinct().Order(StringComparer.Ordinal).ToArray();
+        var byIndex=new Dictionary<int,(string path,string cls)>();
+        for(int i=0;i<slots.Length;i++){
+            int idx=Read(layout.Materials+4+44*i);
+            byIndex.TryAdd(idx,(slots[i],slotClasses[i]));
+        }
+        var unique=byIndex.OrderByDescending(kv=>kv.Key).Select(kv=>kv.Value).ToArray();
         int engine=-(unique.Length*2+3),template=engine-1,skeleton=engine-2;
         Require(Read(layout.Header)==skeleton,"Unexpected skeletal import count");
         pkg.Import(Core,"Class",engine,"SkeletalMesh");
         for(int i=0;i<unique.Length;i++)
-            pkg.Import(Engine,"MaterialInstanceConstant",-(2+unique.Length+i),Path.GetFileName(unique[i]));
-        foreach(string material in unique)pkg.Import(Core,"Package",0,material);
+            pkg.Import(Engine,unique[i].cls,-(2+unique.Length+i),Path.GetFileName(unique[i].path));
+        foreach(var (material,_) in unique)pkg.Import(Core,"Package",0,material);
         pkg.Import(Core,"Package",0,skeletonPath);
         pkg.Import(Core,"Package",0,Engine);
         pkg.Import(Engine,"SkeletalMesh",engine,"Default__SkeletalMesh");
         pkg.Import(Engine,"Skeleton",engine+1,Path.GetFileName(skeletonPath));
         pkg.Import(Core,"Class",engine,"MorphTarget");
         pkg.Import(Engine,"MorphTarget",engine,"Default__MorphTarget");
-        var dependencies=slots.Select(s=>-2-Array.IndexOf(unique,s)).ToArray();
+        var uniquePaths=unique.Select(u=>u.path).ToArray();
+        var dependencies=slots.Select(s=>-2-Array.IndexOf(uniquePaths,s)).ToArray();
         for(int i=0;i<slots.Length;i++)Require(Read(layout.Materials+4+44*i)==dependencies[i],"Material index mismatch "+slots[i]);
 
-        V[] Normals(V[] q){
+        static V[] Normals(V[] q,Triangle[] faces){
             var result=new V[q.Length];
             foreach(var (a,b,c) in faces){
                 var n=V.Cross(q[c]-q[a],q[b]-q[a]);
@@ -94,22 +233,31 @@ static class Fighter {
                 if(result[i].LengthSquared()>1e-16f)result[i]=V.Normalize(result[i]);
             return result;
         }
-        var baseNormals=Normals(p);
-        var gpu=new MorphStream();
-        int mesh=deltas.Count+1,bulk=0;
-        foreach(var (name,d) in deltas){
-            var normals=Normals(p.Zip(d,V.Add).ToArray());
-            var (count,affected)=gpu.Add(d,normals.Zip(baseNormals,V.Subtract).ToArray(),sections);
+        var baseNormals=Enumerable.Range(0,lodCount).Select(l=>Normals(lodPoints[l],lodFaces[l])).ToArray();
+        var gpus=Enumerable.Range(0,lodCount).Select(_=>new MorphStream()).ToArray();
+        int mesh=morphNames.Length+1,bulk=0;
+        foreach(var name in morphNames){
             using var meta=new MemoryStream();
             using var mw=new BinaryWriter(meta);
             // UMorphTarget.BaseSkelMesh is a one-based local FPackageIndex.
             // The mesh follows the morph exports. Its index varies with active targets.
             mw.Write((ushort)0x0300);
             mw.Write(mesh);
-            mw.Write(Convert.FromHexString("00000000050001000000"));
-            mw.Write(1);mw.Write(count);mw.Write(count);mw.Write(affected.Length);
-            foreach(int s in affected)mw.Write(s);
-            mw.Write(0);mw.Write(0);
+            mw.Write(Convert.FromHexString("000000000500"));
+            mw.Write(lodCount);
+            for(int l=0;l<lodCount;l++){
+                (int count,int[] affected) res;
+                if(lodDeltas[l].TryGetValue(name,out var d)){
+                    var normals=Normals(lodPoints[l].Zip(d,V.Add).ToArray(),lodFaces[l]);
+                    res=gpus[l].Add(d,normals.Zip(baseNormals[l],V.Subtract).ToArray(),lodSections[l],allowEmpty:l>0);
+                }else{
+                    Require(l>0,"Missing LOD 0 morph "+name);
+                    res=gpus[l].AddEmpty();
+                }
+                mw.Write(1);mw.Write(res.count);mw.Write(res.count);mw.Write(res.affected.Length);
+                foreach(int s in res.affected)mw.Write(s);
+                mw.Write(0);mw.Write(0);
+            }
             pkg.Export(engine-3,engine-4,mesh,name,meta.ToArray(),[],[mesh]);
             bulk+=(int)meta.Length;
         }
@@ -117,20 +265,34 @@ static class Fighter {
         using var w=new BinaryWriter(bytes);
         // Unversioned fragments for Skeleton, LODInfo, vertex colors, MorphTargets and SamplingInfo.
         w.Write(layout.WithMorphs);
-        w.Write(data,layout.Header,layout.Tolerance-layout.Header);
-        w.Write(1f); // MorphTargetPositionErrorTolerance matches MorphStream precision
-        w.Write(data,layout.Tolerance+4,layout.Insert-layout.Tolerance-4);
-        var refs=Enumerable.Range(1,deltas.Count).ToArray();
+        if(layout.Tolerance>=0){
+            w.Write(data,layout.Header,layout.Tolerance-layout.Header);
+            w.Write(1f); // MorphTargetPositionErrorTolerance matches MorphStream precision
+            w.Write(data,layout.Tolerance+4,layout.Insert-layout.Tolerance-4);
+        }else{
+            w.Write(data,layout.Header,layout.Insert-layout.Header);
+        }
+        var refs=Enumerable.Range(1,morphNames.Length).ToArray();
         w.Write(refs.Length);
         foreach(int i in refs)w.Write(i);
-        w.Write(data,layout.Insert,Compressed-layout.Insert);
-        w.Write(1);
-        int start=(int)bytes.Position;
-        gpu.Write(w);
-        int added=(int)bytes.Position-start;
-        w.Write(data,Compressed+4,data.Length-Compressed-4);
-        bytes.Position=SizeField+layout.WithMorphs.Length-layout.Header+4+refs.Length*4;
-        w.Write(Read(SizeField)+added);
+        int cursor=layout.Insert;
+        for(int l=0;l<lodCount;l++){
+            var lod=layout.Lods[l];
+            w.Write(data,cursor,lod.Size-cursor);
+            long sizePos=bytes.Position;
+            w.Write(data,lod.Size,lod.Compressed-lod.Size);
+            w.Write(1);
+            long start=bytes.Position;
+            gpus[l].Write(w);
+            int added=checked((int)(bytes.Position-start));
+            w.Write(data,lod.Compressed+4,lod.EndOfSize-lod.Compressed-4);
+            long endPos=bytes.Position;
+            bytes.Position=sizePos;
+            w.Write(Read(lod.Size)+added);
+            bytes.Position=endPos;
+            cursor=lod.EndOfSize;
+        }
+        w.Write(data,cursor,data.Length-cursor);
         pkg.Export(-1,template,0,Path.GetFileName(path),bytes.ToArray(),[skeleton,..refs,..dependencies.Distinct()],[],true);
         pkg.Save(tree,bulk+(int)bytes.Length-86);
     }
@@ -138,20 +300,21 @@ static class Fighter {
     // For our UE 5.6 packages, the Zen export outer is zero-based while the
     // serialized UObject reference is one-based. Checking only morph names and
     // GPU buffers misses both invalid indices and references to sibling morphs.
-    internal static void ValidateMorphOwners(byte[] zen,int morphs,string path){
+    internal static void ValidateMorphOwners(byte[] zen,int morphs,string path,int subExports=0){
         int header=BitConverter.ToInt32(zen,4),map=BitConverter.ToInt32(zen,32);
         int end=BitConverter.ToInt32(zen,36);
-        Require(morphs>0&&map>0&&end<=header&&header<zen.Length&&
-            end-map==checked((morphs+1)*72),"Unexpected morph export layout "+path);
+        Require(morphs>0&&subExports>=0&&map>0&&end<=header&&header<zen.Length&&
+            end-map==checked((subExports+morphs+1)*72),"Unexpected morph export layout "+path);
+        int meshExport=subExports+morphs;
         for(int i=0;i<morphs;i++){
-            int entry=map+i*72;
+            int entry=map+(subExports+i)*72;
             long offset=BitConverter.ToInt64(zen,entry),size=BitConverter.ToInt64(zen,entry+8);
             Require(offset>=0&&size>=16&&offset<=zen.Length-header-size,"Invalid morph payload "+path);
             int pos=header+(int)offset;
             int owner=BitConverter.ToInt32(zen,pos+2);
-            Require(BitConverter.ToInt64(zen,entry+24)==morphs&&
-                BitConverter.ToUInt16(zen,pos)==0x0300&&owner==morphs+1,
-                $"Incorrect morph owner for {path} export {i}: BaseSkelMesh {owner}, expected {morphs+1}");
+            Require(BitConverter.ToInt64(zen,entry+24)==meshExport&&
+                BitConverter.ToUInt16(zen,pos)==0x0300&&owner==meshExport+1,
+                $"Incorrect morph owner for {path} export {subExports+i}: BaseSkelMesh {owner}, expected {meshExport+1}");
         }
     }
 
@@ -225,6 +388,12 @@ static class Fighter {
                 var section=lod.Sections![i];
                 Array.Fill(sections,i,(int)section.BaseVertexIndex,(int)section.NumVertices);
             }
+            var (names,data)=Read(baseline.Files[src+".uasset"].Read(),65);
+            var (links,fields)=Read(baseline.Files[wearable+".uasset"].Read(),6);
+            var overrides=FitOverrides.Load();
+            V[][] lodPts=[p];
+            Triangle[][] lodFcs=[faces];
+            bool neutralEdited=overrides.ApplyNeutral("/Game/"+src["RSDragonwilds/Content/".Length..],data,source,lodPts,lodFcs);
             var reference=new Reference(input,sex=='M');
             var surface=new Surface(reference.Points,reference.Faces);
             var deltas=new Dictionary<string,V[]>();
@@ -237,13 +406,14 @@ static class Fighter {
                 fitted=p.Zip(correction,V.Add).ToArray();
             }
             var hits=fitted.Select(surface.Near).ToArray();
+            var regions=MorphRules.Sample(source,lod);
             foreach(var (name,field) in reference.Morphs){
                 var movement=hits.Select(h=>h.Face.Blend(field,h.Weights)).ToArray();
+                MorphRules.Apply(name,sex,regions,movement);
                 if(movement.Any(x=>x.LengthSquared()>1e-6f))deltas.Add(name,movement);
             }
+            overrides.ApplyMorphs("/Game/"+src["RSDragonwilds/Content/".Length..],lodPts,lodFcs,[deltas]);
             Console.WriteLine($"{body} {p.Length} vertices, {deltas.Count} morphs");
-            var (names,data)=Read(baseline.Files[src+".uasset"].Read(),65);
-            var (links,fields)=Read(baseline.Files[wearable+".uasset"].Read(),6);
             V[]? chest=null;
             ArmourMotion.Binding? motion=null;
             if(ArmourMotion.Enabled){
@@ -277,7 +447,9 @@ static class Fighter {
             string[] Slots(USkeletalMesh s)=>s.SkeletalMaterials.Select(m=>m.MaterialInterface!.ResolvedObject!.GetPathName()).ToArray();
             Require(Slots(sk).SequenceEqual(Slots(source).Select(s=>s.Replace("/Game/"+Original,"/Game/"+Local))),"Slot change");
             var result=sk.LODModels!.Single();
-            Require(Proof.Points(result).SequenceEqual(p)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
+            var actualPts=Proof.Points(result);
+            bool ptsOk=neutralEdited?actualPts.Length==p.Length&&actualPts.Zip(p,V.Distance).Max()<1e-4f:actualPts.SequenceEqual(p);
+            Require(ptsOk&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
             var zen=provider.Files[Key(path)+".uasset"].Read();
             ValidateMorphOwners(zen,deltas.Count,path);
             Require(zen.AsSpan().IndexOf(data.AsSpan(Insert,sizeField-Insert))>=0 &&
@@ -290,7 +462,7 @@ static class Fighter {
 
             }
             var ordered=sk.MorphTargets!.Select(x=>x.ResolvedObject!.Name.Text).ToArray();
-            Require(ordered.Length==(sex=='F'?64:56),"Unexpected active morph count");
+            Require(ordered.Length>0,"No active morph targets");
             Require(ordered.SequenceEqual(deltas.Keys),"Morph export order");
             var gpu=result.MorphTargetVertexInfoBuffers!;
             Require(gpu.BatchesPerMorph.Length==ordered.Length&&gpu.BatchesPerMorph.All(n=>n>0),"Missing morph batches");

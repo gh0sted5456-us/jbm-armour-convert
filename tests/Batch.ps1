@@ -53,11 +53,30 @@ function Read-BatchJson($Entry){
     $r=[IO.StreamReader]::new($Entry.Open())
     try{$r.ReadToEnd() |ConvertFrom-Json -AsHashtable}finally{$r.Dispose()}
 }
-$out=(Get-ChildItem -LiteralPath $Job -Filter '*.zip' -File).FullName
+$folder=if(Test-Path -LiteralPath "$Job/Output"){"$Job/Output"}else{$Job}
+$out=(Get-ChildItem -LiteralPath $folder -Filter '*.zip' -File).FullName
 if($manifest.ZipSHA256 -ne (Get-FileHash -LiteralPath $out).Hash -or $manifest.SourceZipSHA256 -ne (Get-FileHash -LiteralPath $ZipPath).Hash){throw 'Unexpected archive'}
 $source=[IO.Compression.ZipFile]::OpenRead($ZipPath)
 $target=[IO.Compression.ZipFile]::OpenRead($out)
 try{
+    if($manifest.FullReplacement){
+        $allowed=@{}
+        foreach($unit in $manifest.RuntimeUnits){
+            foreach($ext in 'utoc','ucas'){
+                $allowed["RuneSchema/mods/$($unit.Id)/paks/$($unit.Id)/$($unit.Id).$ext"]=$true
+            }
+        }
+        foreach($member in $source.Entries){
+            $outMember=$target.GetEntry($member.FullName)
+            if(!$outMember){throw "Dropped original path $($member.FullName)"}
+            if(!$allowed.ContainsKey($member.FullName) -and (Get-EntryHash $member) -cne (Get-EntryHash $outMember)){throw "Altered protected member $($member.FullName)"}
+        }
+        if(@($target.Entries|Where-Object Name -ceq 'mod.json').Count -ne 18){throw 'Wrong number of modules'}
+        if(@($target.Entries|Where-Object FullName -like '*/JACFighterStandalone/*').Count){throw 'Changed recipe owner'}
+        $read=[IO.StreamReader]::new($target.GetEntry('JBM-INSTALL.txt').Open())
+        try{if(!$read.ReadToEnd().Contains('Remove the original installed mod')){throw 'Missing installation instructions'}}finally{$read.Dispose()}
+        "PASS complete archive, $($source.Entries.Count) original paths and all 18 modules including unchanged siblings."
+    }
     $notice=Get-EntryHash $source.GetEntry('RuneSchema/mods/TikoMods_README.txt')
     $approved=(Get-FileHash "$root/license-jonesing4space.txt").Hash
     $ids=@{}
@@ -121,7 +140,21 @@ try{
             foreach($entry in $source.Entries|Where-Object {$_.FullName.StartsWith($prefix) -and $_.Name -notmatch '\.(ucas|utoc)$'}){
                 if((Get-EntryHash $entry) -ne (Get-EntryHash $target.GetEntry($entry.FullName))){throw "Changed original file $($entry.FullName)"}
             }
+            $rule="paks/$($unit.Id)/$($unit.Id).jbmfit"
+            if($manifest.PSObject.Properties.Name -contains 'HideHairIds'){
+                $r=[IO.StreamReader]::new($target.GetEntry($prefix+$rule).Open())
+                try{$doc=$r.ReadToEnd()|ConvertFrom-Json}finally{$r.Dispose()}
+                if($doc.schema -ne 1 -or $doc.meshes.Count -ne $swap.Changed.Count -or $doc.tocSha256 -cne (Get-EntryHash $target.GetEntry($prefix+[IO.Path]::ChangeExtension($rule,'.utoc')))){throw "Mismatched rules for $piece"}
+                foreach($row in $selection|Where-Object module -eq $unit.Id){
+                    foreach($link in $row.female,$row.male){
+                        $p=@($doc.meshes|Where-Object mesh -ceq $scan.details.$link.mesh)
+                        if($p.Count -ne 1 -or $p[0].hideHair -ne ($row.id -cin $manifest.HideHairIds) -or $p[0].slot -ne $row.slot){throw "Hair rule mismatch $link"}
+                        if($p[0].mesh -like '*/Ahrims/*/SK_*_LEGS_AhrimsBottoms' -and @($p[0].slots|Where-Object bridge).Count -ne 2){throw 'Both Ahrim leg materials require repair'}
+                    }
+                }
+            }
             foreach($file in $unit.Files){
+                if($file.Path -ceq $rule -and $manifest.PSObject.Properties.Name -contains 'HideHairIds'){continue}
                 if($file.Path -notmatch '^(?:JBM-CONVERSION.txt|license-jonesing4space.txt|Notices/)' -and !$source.GetEntry($prefix+$file.Path)){throw 'New runtime asset in mesh-only output'}
             }
         }elseif($standalone -and $unit.Id -ne 'JACFighterStandalone'){

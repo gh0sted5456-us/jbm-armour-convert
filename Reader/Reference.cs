@@ -2,33 +2,50 @@ using System.IO.Compression;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using static Program;
 
-// This offline proof consumes a private, hash-pinned numpy export. No Python runtime needed.
+// Loads JBM body morph references from either the GitHub-synced AppData directory
+// (JBM_MORPHS_DIR, allowing independent JBM morph updates) or the hash-pinned local private/ pack.
 sealed class Reference {
     public readonly Vector3[] Points;
     public readonly Triangle[] Faces;
     public readonly Dictionary<string,Vector3[]> Morphs=new();
     public Reference(string dir,bool male=false) {
-        string path=Path.Combine(dir,male?"Male.npz":"Female.npz");
-        Require(File.Exists(path)&&Hash(path)==(male?"1A0AF295ACCC3C9D22C28950AFD61F92E78A0936EEDC5A18EFD8FB0A55161706":"5A238CAC7309A82676F5FD11156474C246748B3C8B08D6F9944094B73E524497"),"Missing or unknown JBM reference.");
+        string? synced=Environment.GetEnvironmentVariable("JBM_MORPHS_DIR");
+        string fileName=male?"Male.npz":"Female.npz";
+        bool usingSynced=!string.IsNullOrWhiteSpace(synced)&&File.Exists(Path.Combine(synced,fileName));
+        string path=usingSynced?Path.Combine(synced!,fileName):Path.Combine(dir,fileName);
+        if(!usingSynced)
+            Require(File.Exists(path)&&Hash(path)==(male?"1A0AF295ACCC3C9D22C28950AFD61F92E78A0936EEDC5A18EFD8FB0A55161706":"5A238CAC7309A82676F5FD11156474C246748B3C8B08D6F9944094B73E524497"),"Missing or unknown JBM reference.");
         using var file=ZipFile.OpenRead(path);
-        T[] Read<T>(string key,int n) where T:unmanaged {
+        (string header,T[] data) ReadArray<T>(string key) where T:unmanaged {
             using var br=new BinaryReader(file.GetEntry(key+".npy")!.Open());
-            Require(br.ReadBytes(8).SequenceEqual(new byte[]{147,78,85,77,80,89,1,0}),"Invalid reference header.");
-            var header=Encoding.ASCII.GetString(br.ReadBytes(br.ReadUInt16()));
+            Require(br.ReadBytes(6).SequenceEqual(new byte[]{147,78,85,77,80,89}),"Invalid reference header.");
+            byte major=br.ReadByte();br.ReadByte();
+            int hdrLen=major==1?br.ReadUInt16():br.ReadInt32();
+            var header=Encoding.ASCII.GetString(br.ReadBytes(hdrLen));
             Require(header.Contains("False"),"Expected C-order array.");
-            T[] result=new T[n];
-            br.BaseStream.ReadExactly(MemoryMarshal.AsBytes(result.AsSpan()));
-            Require(br.BaseStream.ReadByte()==-1,"Unexpected array length.");
-            return result;
+            using var ms=new MemoryStream();
+            br.BaseStream.CopyTo(ms);
+            var raw=ms.ToArray();
+            int elem=Marshal.SizeOf<T>();
+            Require(raw.Length%elem==0,"Unexpected array byte length.");
+            var result=new T[raw.Length/elem];
+            raw.AsSpan().CopyTo(MemoryMarshal.AsBytes(result.AsSpan()));
+            return (header,result);
         }
-        Points=Read<Vector3>("P",5110);
-        Faces=Read<Triangle>("T",8694);
-        int count=male?79:85, stride=male?92:96;
-        byte[] names=Read<byte>("names",count*stride);
-        var values=Read<Vector3>("D",count*Points.Length);
-        for(int i=0;i<count;i++) Morphs.Add(Encoding.UTF32.GetString(names,i*stride,stride).TrimEnd('\0'),
+        (_,Points)=ReadArray<Vector3>("P");
+        (_,Faces)=ReadArray<Triangle>("T");
+        var (nHdr,nameBytes)=ReadArray<byte>("names");
+        var shapeMatch=Regex.Match(nHdr,@"'shape'\s*:\s*\(\s*(\d+)");
+        var strideMatch=Regex.Match(nHdr,@"[<|]U(\d+)");
+        int count=shapeMatch.Success?int.Parse(shapeMatch.Groups[1].Value):(male?79:85);
+        int stride=strideMatch.Success?int.Parse(strideMatch.Groups[1].Value)*4:(male?92:96);
+        Require(count>0&&nameBytes.Length==count*stride,"Unexpected morph name array shape.");
+        var (_,values)=ReadArray<Vector3>("D");
+        Require(values.Length==count*Points.Length,"Unexpected morph delta array shape.");
+        for(int i=0;i<count;i++) Morphs.Add(Encoding.UTF32.GetString(nameBytes,i*stride,stride).TrimEnd('\0'),
             values[(i*Points.Length)..((i+1)*Points.Length)]);
     }
 }

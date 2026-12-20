@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using CUE4Parse.UE4.Readers;
 using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
+using CUE4Parse.UE4.Objects.Core.i18N;
+using CUE4Parse.UE4.Objects.UObject;
 using static Program;
 
 // Match by directory AND stem. Archive names never become extraction destinations.
@@ -29,6 +31,27 @@ sealed class TrioIndex {
             input.ReadExactly(b);
             Require(input.ReadByte()==-1,"Companion size mismatch");
             return b;
+        }
+        public Stream OpenStream(string ext){
+            var part=Parts[ext];
+            var input=part.Open();
+            if(input.CanSeek)return input;
+            if(part.Size<=128L*1024*1024){
+                using(input){
+                    var b=new byte[checked((int)part.Size)];
+                    input.ReadExactly(b);
+                    Require(input.ReadByte()==-1,"Companion size mismatch");
+                    return new MemoryStream(b,false);
+                }
+            }
+            var temp=Path.Combine(Path.GetTempPath(),"jac-ucas-"+Guid.NewGuid().ToString("N")+ext);
+            var fs=new FileStream(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,131072,FileOptions.DeleteOnClose);
+            try{
+                using(input){input.CopyTo(fs);}
+                Require(fs.Length==part.Size,"Companion size mismatch");
+                fs.Position=0;
+                return fs;
+            }catch{fs.Dispose();throw;}
         }
     }
     readonly Dictionary<string,Set> groups=new(StringComparer.OrdinalIgnoreCase);
@@ -143,20 +166,21 @@ sealed class TrioIndex {
         return Plans.Values.Count(p=>p.SequenceEqual(plan))>1?plan[0].Path:null;
     }
     public void Inspect(string game,string mapping,EquipmentSlots slots,List<TikoBatch.Item> rows,Dictionary<string,object> details,bool automatic){
-        long budget=256L*1024*1024;
+        long budget=2L*1024*1024*1024;
         int opened=0;
         var definitions=rows.ToArray();
         var found=new List<(string id,AutoFit.Piece[] parts)>();
         foreach(var set in groups.Values){
             string module=Path.GetFileName(set.Key);
             if(set.Status!="Complete")continue;
-            if(set.Parts.Values.Any(p=>p.Size>128*1024*1024)||set.Parts.Values.Sum(p=>p.Size)>budget||opened>=12){
+            if(set.Parts.Values.Any(p=>p.Size>1024L*1024*1024)||set.Parts.Values.Sum(p=>p.Size)>budget||opened>=32){
                 set.Inspection="Mesh preview limit reached";continue;
             }
             ++opened;budget-=set.Parts.Values.Sum(p=>p.Size);
             try{
+                using var cas=set.OpenStream(".ucas");
                 using var p=Open(game,mapping,register:provider=>provider.RegisterVfs(
-                    new FByteArchive("Inspection_P.utoc",set.Read(".utoc"),provider.Versions),new MemoryStream(set.Read(".ucas")),null));
+                    new FByteArchive("Inspection_P.utoc",set.Read(".utoc"),provider.Versions),cas,null));
                 var mounted=p.MountedVfs.Single(v=>Path.GetFileName(v.Name)=="Inspection_P.utoc");
                 bool Owned(string key)=>mounted.Files.TryGetValue(key,out var file)&&p.Files[key]==file;
                 var linked=new Dictionary<string,string>();
@@ -170,8 +194,8 @@ sealed class TrioIndex {
                 var parts=new Dictionary<string,AutoFit.Piece>();
                 var issues=new Dictionary<string,string>();
                 var targets=linked.Values.ToHashSet();
-                foreach(string key in mounted.Files.Keys.Where(k=>k.EndsWith(".uasset")&&k.StartsWith("RSDragonwilds/Content/")).Take(4096)){
-                    if(rows.Count>=3000||parts.Count>=128){set.Inspection="Wearable limit reached";break;}
+                foreach(string key in mounted.Files.Keys.Where(k=>k.EndsWith(".uasset")&&k.StartsWith("RSDragonwilds/Content/")).Take(8192)){
+                    if(rows.Count>=3000||parts.Count>=256){set.Inspection="Wearable limit reached";break;}
                     string name=Path.GetFileNameWithoutExtension(key);
                     string path="/Game/"+key["RSDragonwilds/Content/".Length..^7];
                     string? stock=slots.Mesh(key);
@@ -182,7 +206,8 @@ sealed class TrioIndex {
                         if(!targets.Contains(path)&&stock==null&&!name.StartsWith("SK_")){
                             var bytes=p.Files[key].Read();
                             if(bytes.Length<144)continue;
-                            int offset=BitConverter.ToInt32(bytes,4);
+                            int offset=BitConverter.ToInt32(bytes,4),map=BitConverter.ToInt32(bytes,32),end=BitConverter.ToInt32(bytes,36);
+                            if(end>map&&(end-map)%72==0&&end<=bytes.Length)offset+=(int)BitConverter.ToInt64(bytes,end-72);
                             if(offset<144||offset>bytes.Length-8||!InlineLayout.Recognized(bytes.AsSpan(offset)))continue;
                         }
                         var mesh=p.LoadPackage(key[..^7]).GetExports().OfType<USkeletalMesh>().SingleOrDefault();
@@ -194,7 +219,7 @@ sealed class TrioIndex {
                         foreach(var (link,target) in linked)if(target==path)details[link]=report;
                         try{
                             Require(stock==null||stock==slot,"Slot conflict");
-                            AutoFit.Check(mesh,p.Files[key].Read());
+                            AutoFit.Check(mesh,p.Files[key].Read(),p.Files.ContainsKey(key[..^7]+".ubulk"));
                         }catch(Exception ex){issues[path]=ex is InvalidDataException?ex.Message:"Unsupported mesh layout";}
                         parts[path]=part;
                         if(targets.Contains(path)||definitions.Any(d=>d.module==module&&(d.female!=""||d.male!="")))continue;
@@ -222,6 +247,53 @@ sealed class TrioIndex {
                             rows[i]=row with {slot=selected[0].Slot,slotSource="Armour rig"};
                         }
                         found.Add((row.id,selected.ToArray()));
+                    }
+                }
+                if(!definitions.Any(d=>d.module==module&&(d.female!=""||d.male!=""))){
+                    var pairedSingles=new HashSet<string>();
+                    foreach(string key in mounted.Files.Keys.Where(k=>k.EndsWith(".uasset")&&k.StartsWith("RSDragonwilds/Content/")&&Path.GetFileName(k).StartsWith("ITEM_",StringComparison.OrdinalIgnoreCase)&&!k.Contains("MeshData",StringComparison.OrdinalIgnoreCase)).Take(256)){
+                        if(!Owned(key))continue;
+                        try{
+                            foreach(var item in p.LoadPackage(key[..^7]).GetExports().Where(x=>x.ExportType=="WearableEquipmentData")){
+                                var tag=item.Properties.SingleOrDefault(pr=>pr.Name.Text=="Slot");
+                                string rawSlot=tag==null?"Head":(tag.Tag?.GenericValue?.ToString()??"");
+                                if(rawSlot.StartsWith("ELoadoutSlotStrategy::",StringComparison.Ordinal))rawSlot=rawSlot["ELoadoutSlotStrategy::".Length..];
+                                string? slot=rawSlot switch{"Body"=>"Torso","Legs"=>"Legs","Head"=>"Head",_=>null};
+                                if(slot==null)continue;
+                                var selected=new List<AutoFit.Piece>();
+                                string fPath="",mPath="";
+                                string? why=null;
+                                foreach(var (field,sex) in new[]{("FemaleMeshData",'F'),("MaleMeshData",'M')}){
+                                    var wd=item.GetOrDefault<FPackageIndex>(field)?.ResolvedObject?.Object?.Value;
+                                    if(wd?.ExportType!="WearableEquipmentMeshData")continue;
+                                    var meshRef=wd.GetOrDefault<FSoftObjectPath>("SoftSkeletalMesh").AssetPathName.Text;
+                                    if(string.IsNullOrEmpty(meshRef)||!meshRef.StartsWith("/Game/"))continue;
+                                    var mp=meshRef.Split('.')[0];
+                                    if(!parts.TryGetValue(mp,out var part))continue;
+                                    if(issues.TryGetValue(mp,out var err))why??=err;
+                                    if(part.Sex!=sex||part.Slot!=slot)why??="Slot or body mismatch";
+                                    if(sex=='F')fPath=mp;else mPath=mp;
+                                    selected.Add(part);
+                                }
+                                if(selected.Count==0)continue;
+                                string itemId=item.GetPathName();
+                                if(rows.Any(r=>r.id==itemId))continue;
+                                string label=item.GetOrDefault<FText>("Name")?.Text??"";
+                                if(string.IsNullOrWhiteSpace(label))label=item.Name;
+                                foreach(var mp in new[]{fPath,mPath}.Where(s=>s.Length>0)){
+                                    string singleId="mesh-"+Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(set.Key+"|"+mp)))[..24];
+                                    if(details.TryGetValue(singleId,out var rep))details[mp]=rep;
+                                    pairedSingles.Add(singleId);
+                                }
+                                rows.Add(new(module,itemId,label,slot,"Cooked item","",fPath,mPath,false));
+                                if(why!=null)Reasons[itemId]=why;
+                                found.Add((itemId,selected.ToArray()));
+                            }
+                        }catch(Exception){continue;}
+                    }
+                    if(pairedSingles.Count>0){
+                        rows.RemoveAll(r=>pairedSingles.Contains(r.id));
+                        found.RemoveAll(f=>pairedSingles.Contains(f.id));
                     }
                 }
                 set.Inspection=parts.Count==0?"No readable armour meshes":$"{parts.Count} armour meshes";

@@ -1,0 +1,89 @@
+name: Release Windows & Linux Studio
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.0)'
+        required: false
+        default: 'v0.3.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path Desktop/Cargo.toml
+      - name: Build Windows x64 release
+        shell: pwsh
+        run: |
+          $env:JAC_BUILD_PWSH = (Get-Command pwsh.exe).Source
+          cargo build --release --locked --manifest-path Desktop/Cargo.toml
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item Desktop/target/release/jbm-desktop.exe dist/JBM-Armour-Studio-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/JBM-Armour-Studio-windows-x64.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI & Vulkan/Wayland/X11 build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path Desktop/Cargo.toml
+      - name: Build Linux x64 release
+        run: |
+          cargo build --release --locked --manifest-path Desktop/Cargo.toml
+          mkdir -p dist/jbm-armour-studio
+          cp Desktop/target/release/jbm-desktop dist/jbm-armour-studio/jbm-armour-studio
+          chmod +x dist/jbm-armour-studio/jbm-armour-studio
+          cat <<'EOF' > dist/jbm-armour-studio/install.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          "$DIR/jbm-armour-studio" --install
+          echo "Done! Launch 'JBM Armour Studio' from your app menu or run: ~/.local/bin/jbm-armour-studio"
+          EOF
+          chmod +x dist/jbm-armour-studio/install.sh
+          tar -czf dist/JBM-Armour-Studio-linux-x64.tar.gz -C dist jbm-armour-studio
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/JBM-Armour-Studio-linux-x64.tar.gz
+
+  publish:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum JBM-Armour-Studio-* > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-files/JBM-Armour-Studio-windows-x64.exe
+            release-files/JBM-Armour-Studio-linux-x64.tar.gz
+            release-files/SHA256SUMS.txt

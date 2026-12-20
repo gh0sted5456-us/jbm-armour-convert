@@ -7,7 +7,7 @@ $body=$env:JAC_BODY
 $mode=$env:JAC_MODE
 if(!$env:JAC_PORTABLE -and (Get-Item -LiteralPath $root).PSDrive.Name -notin 'F','D'){throw 'Use a development checkout on F: or D:.'}
 if($body -ceq 'Vanilla' -and $mode -ceq 'Standalone'){$mode='MeshOnly'}
-if($mode -cnotin 'AddOn','Standalone','MeshOnly'){throw 'Select an output mode.'}
+if($body -cne 'Vanilla' -or $mode -cne 'MeshOnly'){throw 'This source cannot produce a full replacement ZIP.'}
 $exe=Join-Path $root 'Reader/bin/Release/net10.0/JbmArmour.exe'
 if(!(Test-Path -LiteralPath $exe)){throw 'Reader missing. Run Build.ps1 first.'}
 $ErrorView='ConciseView'
@@ -38,7 +38,10 @@ try {
         if($ids -isnot [array] -or !$ids.Count){throw 'Select at least one armour item.'}
         $rigid=ConvertFrom-Json -InputObject $env:JAC_RIGID -NoEnumerate
         if($rigid -isnot [array]){throw 'Invalid jiggle selection.'}
-        $lines=& ./Pack-Batch.ps1 -SelectedIds $ids -RigidIds $rigid -ZipPath $inputFile -Mode $mode @notices -WarningAction Continue
+        $hidden=@()
+        if($env:JAC_HIDE_HAIR){$hidden=ConvertFrom-Json -InputObject $env:JAC_HIDE_HAIR -NoEnumerate}
+        if($hidden -isnot [array]){throw 'Invalid hair selection.'}
+        $lines=& ./Pack-Batch.ps1 -HideHairIds $hidden -SelectedIds $ids -RigidIds $rigid -ZipPath $inputFile -Mode $mode @notices -WarningAction Continue
         $job=Find-OutputJob $lines Batch
     }elseif($body -ceq 'Vanilla' -and $mode -ceq 'MeshOnly'){
         $lines=& ./Pack-Batch.ps1 -FighterOnly -ZipPath $inputFile -Mode MeshOnly @notices

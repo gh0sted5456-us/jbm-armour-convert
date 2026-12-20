@@ -32,7 +32,7 @@ sealed class MorphStream {
         if(bits!=0)words.Add((int)pending);
         used=0;
     }
-    public (int count,int[] sections) Add(V[] delta,V[] normalDelta,int[] section) {
+    public (int count,int[] sections) Add(V[] delta,V[] normalDelta,int[] section,bool allowEmpty=false) {
         var min=Vector4.Zero;var max=Vector4.Zero;
         var sections=new SortedSet<int>();int count=0;
         starts.Add(headers.Count);
@@ -54,8 +54,15 @@ sealed class MorphStream {
         }
         Emit();
         minima.Add(min);maxima.Add(max);counts.Add(headers.Count-starts[^1]);
-        Require(count>0,"Morph lost in compression");
+        if(!allowEmpty)Require(count>0,"Morph lost in compression");
         return (count,sections.ToArray());
+    }
+    public (int count,int[] sections) AddEmpty() {
+        starts.Add(headers.Count);
+        minima.Add(Vector4.Zero);
+        maxima.Add(Vector4.Zero);
+        counts.Add(0);
+        return (0,[]);
     }
     public void Write(BinaryWriter w){
         w.Write(headers.Count*10+words.Count+3);

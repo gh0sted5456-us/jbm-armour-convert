@@ -1,5 +1,5 @@
-param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly')][string]$Mode='MeshOnly',[switch]$FighterOnly,
-    [string[]]$SelectedIds,[string[]]$RigidIds=@(),[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
+﻿param([Parameter(Mandatory)][string]$ZipPath,[ValidateSet('AddOn','Standalone','MeshOnly','LegacyShader')][string]$Mode='MeshOnly',[switch]$FighterOnly,
+    [string[]]$SelectedIds,[string[]]$RigidIds=@(),[string[]]$HideHairIds=@(),[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if((!$env:JAC_PORTABLE -and (Get-Item .).PSDrive.Name -notin 'F','D') -or $env:JBM_GAME_TOC){throw 'Use the F: checkout and the pinned game builds.'}
@@ -11,9 +11,12 @@ $env:DOTNET_CLI_HOME=$env:USERPROFILE=$env:HOME="$PWD/.work/home"
 $exe="$PWD/Reader/bin/Release/net10.0/JbmArmour.exe"
 $rt="$PWD/Tools/retoc/retoc.exe"
 $ZipPath=(Resolve-Path -LiteralPath $ZipPath).Path
+if($Mode -eq 'Standalone'){$Mode='MeshOnly'}
+$legacyShader=$Mode -eq 'LegacyShader'
+if($legacyShader){$Mode='Standalone'}
 $meshOnly=$Mode -eq 'MeshOnly'
 $standalone=$Mode -eq 'Standalone'
-$donorMode=if($meshOnly){'AddOn'}else{$Mode}
+$donorMode=if($legacyShader){'LegacyShader'}else{'AddOn'}
 . "$PSScriptRoot/MeshOnly.ps1"
 $jobid=[guid]::NewGuid().ToString('N')
 $job="$PWD/.work/Batch/$jobid"
@@ -21,7 +24,7 @@ $finalStage="$job/stage/RuneSchema/mods"
 $stage=if($meshOnly){"$job/donors/RuneSchema/mods"}else{$finalStage}
 $inputs="$job/inputs"
 $legacy="$job/legacy"
-$version='0.6.1-private'
+$version=if($meshOnly){'0.8.1-private'}else{'0.6.1-private'}
 $approved=(Get-FileHash ./license-jonesing4space.txt).Hash
 function Send-BatchProgress([int]$Percent,[string]$Stage){
     if($env:JAC_PROGRESS -eq '1'){[Console]::WriteLine("JAC_PROGRESS=$Percent|$Stage")}
@@ -29,6 +32,7 @@ function Send-BatchProgress([int]$Percent,[string]$Stage){
 Send-BatchProgress 6 'Reading equipment slots and mesh links'
 $fighterFolder=$null
 $sourceHash=(Get-FileHash -LiteralPath $ZipPath).Hash
+if($env:JAC_SOURCE_HASH -and $sourceHash -cne $env:JAC_SOURCE_HASH){throw 'Input changed after scanning. Drop the original ZIP again.'}
 if($FighterOnly){
     if(!$meshOnly){throw 'The Fighter patcher requires same-path mesh replacement.'}
     . "$PSScriptRoot/Fighter-Source.ps1"
@@ -57,6 +61,12 @@ if($meshOnly){
         $count=@($set.Group|Where-Object {$_.id -cin $SelectedIds}).Count
         if($count -and $count -ne $set.Count){throw 'These colour variants share one mesh. Select every variant of this mesh or leave them all unchanged.'}
     }
+}
+$hats=@($selection|Where-Object {$_.slot -ceq 'Head' -and $_.id -cin $HideHairIds})
+if($hats.Count -ne $HideHairIds.Count -or ($hats.Count -and !$meshOnly)){throw 'Hide hair requires selected standalone headwear.'}
+foreach($set in $selection|Where-Object shared|Group-Object shared){
+    $count=@($set.Group|Where-Object {$_.id -cin $HideHairIds}).Count
+    if($count -and $count -ne $set.Count){throw 'Shared headwear needs the same hair setting.'}
 }
 $movable=@($selection|Where-Object {$_.slot -in 'Torso','Legs'})
 if(!$PSBoundParameters.ContainsKey('RigidIds') -and $env:JAC_JIGGLE -eq '0'){$RigidIds=@($movable.id)}
@@ -127,7 +137,7 @@ try{
     $fighterRow=$selection|Where-Object module -CEQ TikoOSRS_FighterTorso
     try{
     $env:JAC_JIGGLE=if($motionByItem[$fighterRow.id]){'1'}else{'0'}
-    $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $donorMode -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
+    $fighter=& ./Pack-Fighter.ps1 -TrioMember $ZipPath -Mode $donorMode -DonorOnly:$meshOnly -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
     }finally{$env:JAC_JIGGLE=$previousMotion}
     $fighterJob=$fighter[0]
     $finished++
@@ -146,14 +156,20 @@ try{
         }
     }
     if($others.Count){
-    $globalHashes=@{
-        utoc='0E40448D03A7236775C0393BFB76C9FD5862EC8735C402E1AC05102AF68A2A16'
-        ucas='BD4D13B6B426C31710873F9E02CA85C28DA4D4F092695225D611ACDF4C7A16EA'
+    $paks=$env:JAC_GAME_PAKS
+    if(!$paks -or !(Test-Path -LiteralPath "$paks/global.utoc")){
+        foreach($cand in @(
+            'D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks',
+            'C:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks',
+            'D:/XboxGames/RuneScape- Dragonwilds/Content/RSDragonwilds/Content/Paks',
+            'C:/XboxGames/RuneScape- Dragonwilds/Content/RSDragonwilds/Content/Paks'
+        )){
+            if(Test-Path -LiteralPath "$cand/global.utoc"){$paks=$cand;break}
+        }
     }
-    $paks=$env:JAC_GAME_PAKS ?? 'D:/Program Files (x86)/Steam/steamapps/common/RSDragonwilds/RSDragonwilds/Content/Paks'
     foreach($ext in 'utoc','ucas'){
         $global="$paks/global.$ext"
-        if((Get-FileHash -LiteralPath $global).Hash -ne $globalHashes[$ext]){throw 'Global table changed'}
+        if(!(Test-Path -LiteralPath $global)){throw "Missing game global.$ext under $paks"}
         Copy-Item -LiteralPath $global -Destination $inputs
     }
     & $rt to-legacy $inputs $legacy --version UE5_6 --no-script-objects --no-shaders -f '/MI_'|Out-Null
@@ -308,21 +324,29 @@ ConvertTo-Json -InputObject $pairs -Depth 12 |Set-Content "$job/comparison.json"
 Send-BatchProgress 92 'Verifying notices and packing ZIP'
 $guide=@(
     "TikoMods 1.0.0 — JBM $Mode | Private test only. Do not redistribute."
-    "Close Dragonwilds first. Extract the RuneSchema folder into ue4ss/Mods."
-    $(if($meshOnly -or $standalone){'Remove only the original modules listed below and their previous JAC variants. Do not merge folders.'}else{'Keep the modules listed below installed. Additional items use separate save IDs.'})
+    $(if($meshOnly){'Close Dragonwilds. Remove the original installed mod before installing this 1:1 replacement. Never load both versions together.'}else{'Close Dragonwilds first. Extract the RuneSchema folder into ue4ss/Mods.'})
+    $(if($meshOnly){'Keep dependencies and saves. The following modules contain converted meshes.'}elseif($standalone){'Remove only the original modules listed below and their previous JAC variants. Do not merge folders.'}else{'Keep the modules listed below installed. Additional items use separate save IDs.'})
     foreach($g in $groups){"  "+$g.Name}
-    'Other modules are not part of this conversion.'
+    $(if($meshOnly -and !$fighterFolder){'All unselected modules are included unchanged.'}else{'Other modules are not part of this conversion.'})
     "Jiggle enabled for $($movable.Count-$RigidIds.Count) of $($movable.Count) selected chest and leg pieces. Shape morphs remain active on rigid pieces."
     'JBM is optional. Check the fit on a disposable character with and without JBM.'
     'Partyhats, capes and non-armour items have no new morphs. Mixed modules retain original content in Standalone.'
-    $(if($meshOnly){'Original shaders are unchanged and may fall back to grey when morphs activate. Check materials in game.'}else{'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'})
+    $(if($meshOnly){'Keep .jbmfit files beside their containers. JBM M419+ handles compatible shader repairs and selected hair overrides; morphs follow M429/M438 bleed isolation and boost rules.'}else{'Test metal tints and the ghostly robes. The morph shader may change highlights, tint and transparency.'})
     'All original armour by Tiko Developments. See each module for its notices.'
     ''
     'Wearable inventory'
     foreach($i in $scan.items){$status=if($motionByItem.Contains($i.id)){if($motionByItem[$i.id]){'Converted (jiggle)'}else{'Converted (rigid)'}}elseif($i.id -cin $SelectedIds){'Converted'}else{'Unchanged'};"$status | $($i.slot) | $($i.name) | $($i.module)"}
 )
 $guide|Set-Content "$job/INSTALL-AND-REPORT.txt" -Encoding utf8NoBOM
-$zipOut=if($FighterOnly){"$job/TikoOSRS_FighterTorso-MeshOnly-$version.zip"}else{"$job/JAC-TikoMods-$Mode-$version.zip"}
+$wholeZip=$meshOnly -and [IO.Path]::GetExtension($ZipPath) -eq '.zip'
+if($wholeZip){
+    & $exe --replacement-zip $ZipPath $jobid $sourceHash
+    if($LASTEXITCODE){throw 'Original ZIP verification failed. No replacement was published.'}
+    $outputs=@(Get-ChildItem -LiteralPath $job -File -Filter '*.zip')
+    if($outputs.Count -ne 1){throw 'Expected one verified ZIP'}
+    $zipOut=$outputs[0].FullName
+}else{
+$zipOut=if($FighterOnly){"$job/TikoOSRS_FighterTorso-JBM-$version.zip"}else{"$job/JAC-TikoMods-$Mode-$version.zip"}
 $pending="$zipOut.partial"
 $z=[IO.Compression.ZipFile]::Open($pending,'Create')
 try{
@@ -334,6 +358,7 @@ try{
 }finally{$z.Dispose()}
 $z=[IO.Compression.ZipFile]::OpenRead($pending)
 try{
+
     $count=1
     foreach($unit in $units){foreach($r in $unit.Files){
         $e=$z.GetEntry("RuneSchema/mods/$($unit.Id)/$($r.Path)")
@@ -345,6 +370,7 @@ try{
     if($z.Entries.Count -ne $count -or !$z.GetEntry('INSTALL-AND-REPORT.txt')){throw 'Unexpected archive layout'}
 }finally{$z.Dispose()}
 [IO.File]::Move($pending,$zipOut)
-[ordered]@{SchemaVersion=1;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;JiggleByItem=$motionByItem;Jiggle=$(if(!$RigidIds.Count){$true}elseif($RigidIds.Count -eq $movable.Count){$false}else{$null});CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
+}
+[ordered]@{SchemaVersion=2;FullReplacement=$wholeZip;RuntimeUnits=$units;SourceZipSHA256=$(if([IO.Path]::GetExtension($ZipPath) -eq '.zip'){$sourceHash});SourceMemberSHA256=$sourceHash;Inventory=$scan;SelectedIds=$SelectedIds;Converted=$converted;Meshes=$meshCount;HideHairIds=$HideHairIds;JiggleByItem=$motionByItem;Jiggle=$(if(!$RigidIds.Count){$true}elseif($RigidIds.Count -eq $movable.Count){$false}else{$null});CheckedPlatforms=$platforms;CheckedWithJBM=[bool]$WithInstalledMods;InGameTested=$false;ZipSHA256=(Get-FileHash -LiteralPath $zipOut).Hash}|ConvertTo-Json -Depth 12|Set-Content "$job/manifest.json" -Encoding utf8NoBOM
 Write-Output "Verified $converted armour definitions, $meshCount unique meshes in $($units.Count) modules."
 Write-Output $zipOut

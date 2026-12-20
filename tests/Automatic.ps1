@@ -35,6 +35,7 @@ $env:JAC_BODY='Vanilla'
 $env:JAC_SOURCE_HASH=$scan.sourceHash
 $env:JAC_SELECTION=ConvertTo-Json -InputObject @($scan.items.id) -Compress
 $env:JAC_RIGID=ConvertTo-Json -InputObject @($scan.items|Where-Object slot -eq Legs|Select-Object -ExpandProperty id) -Compress
+$env:JAC_HIDE_HAIR=ConvertTo-Json -InputObject @($scan.items|Where-Object slot -eq Head|Select-Object -First 1 -ExpandProperty id) -Compress
 & $reader --auto $inputZip $job
 if($LASTEXITCODE){throw 'Automatic conversion failed'}
 $work="$root/.work/Batch/$job"
@@ -42,6 +43,8 @@ $manifest=Get-Content -LiteralPath "$work/manifest.json" -Raw|ConvertFrom-Json
 if($manifest.Meshes -ne 6 -or (Get-FileHash $inputZip).Hash -cne $scan.sourceHash){throw 'Inventory or ZIP changed'}
 $pairs=Get-Content -LiteralPath "$work/comparison.json" -Raw|ConvertFrom-Json
 if($pairs.Count -ne 6){throw 'Incomplete comparison'}
+if(@($pairs.policy|Where-Object hideHair).Count -ne 1 -or @($pairs.policy|Where-Object {$_.hideHair -and $_.slot -ne 'Head'}).Count){throw 'Hair selection leaked across meshes'}
+if(!@($pairs.policy.slots|Where-Object bridge).Count){throw 'Missing morph shader repair'}
 foreach($p in $pairs){
     $b=$p.original
     $a=$p.converted
@@ -57,6 +60,13 @@ if((Get-FileHash $out.FullName).Hash -cne $manifest.ZipSHA256){throw 'ZIP hash m
 $fixture=[IO.Compression.ZipFile]::OpenRead($inputZip)
 $zip=[IO.Compression.ZipFile]::OpenRead($out.FullName)
 try{
+    $rules=@($zip.Entries|Where-Object Name -Like '*.jbmfit')
+    if($rules.Count -ne 2){throw 'Missing material and hair rules'}
+    foreach($rule in $rules){
+        $r=[IO.StreamReader]::new($rule.Open())
+        try{$doc=$r.ReadToEnd()|ConvertFrom-Json}finally{$r.Dispose()}
+        if($doc.schema -ne 1 -or $doc.tocSha256 -cne (Get-ZipDigest $zip.GetEntry([IO.Path]::ChangeExtension($rule.FullName,'.utoc')))){throw 'Incorrect rule binding'}
+    }
     foreach($entry in $fixture.Entries){
         $equal=(Get-ZipDigest $entry) -ceq (Get-ZipDigest $zip.GetEntry($entry.FullName))
         if($equal -eq ($entry.Name -match '\.(utoc|ucas)$')){throw "Unexpected change $($entry.FullName)"}

@@ -12,19 +12,37 @@ static class ArmourIndex {
         var bones=mesh.ReferenceSkeleton.FinalRefBoneInfo;
         return bones.Select(b=>b.Name.Text+"="+(b.ParentIndex<0?"":bones[b.ParentIndex].Name.Text)).ToArray();
     }
+    static readonly (string bone,string parent)[] CoreHumanoid=[
+        ("root",""),("pelvis","root"),("spine_01","pelvis"),("spine_02","spine_01"),
+        ("spine_03","spine_02"),("neck_01","spine_03"),("head","neck_01")
+    ];
+    static bool HasCoreHumanoid(USkeletalMesh mesh){
+        var bones=mesh.ReferenceSkeleton.FinalRefBoneInfo;
+        var map=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var b in bones){
+            string parent=b.ParentIndex<0?"":bones[b.ParentIndex].Name.Text;
+            map[b.Name.Text]=parent;
+        }
+        return CoreHumanoid.All(req=>map.TryGetValue(req.bone,out var p)&&p.Equals(req.parent,StringComparison.OrdinalIgnoreCase));
+    }
     static Entry[] Compatible(USkeletalMesh mesh){
         var rig=Rig(mesh);
         if(rig=="")return [];
         var source=Joints(mesh);
         return entries.Value.Where(x=>x.rig==rig&&x.joints!=null&&x.morphs>0&&!source.Except(x.joints).Any()).ToArray();
     }
-    public static bool Supports(USkeletalMesh mesh)=>Compatible(mesh).Length>0;
+    public static bool Supports(USkeletalMesh mesh)=>Compatible(mesh).Length>0||HasCoreHumanoid(mesh);
     static string Rig(USkeletalMesh mesh)=>mesh.Skeleton?.ResolvedObject?.GetPathName().Split('.')[0]??"";
     static string Topology(USkeletalMesh mesh){
         var lod=mesh.LODModels![0];
         return lod.NumVertices+"-"+Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(Proof.Faces(lod).AsSpan())));
     }
     static readonly Lazy<Entry[]> entries=new(()=>{
+        var synced=Environment.GetEnvironmentVariable("JBM_MORPHS_DIR");
+        if(!string.IsNullOrWhiteSpace(synced)){
+            var sf=Path.Combine(synced,"armour-index.json");
+            if(File.Exists(sf))return JsonSerializer.Deserialize<Entry[]>(File.ReadAllBytes(sf))!;
+        }
         var file=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private/armour-index.json"));
         if(!File.Exists(file)&&Environment.GetEnvironmentVariable("JAC_PORTABLE")!="1")
             file=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../.work/portable/armour-index.json"));
@@ -34,8 +52,15 @@ static class ArmourIndex {
         if(mesh.LODModels is not {Length:>0})return null;
         string rig=Rig(mesh);
         var pool=Compatible(mesh);
-        if(pool.Length==0&&entries.Value.Any(x=>x.rig==rig))return new {evidence="Bone hierarchy mismatch",candidates=0};
-        if(pool.Length==0)return null;
+        if(pool.Length==0){
+            if(HasCoreHumanoid(mesh)){
+                bool knownRig=entries.Value.Any(x=>x.rig==rig);
+                return new {evidence=knownRig?"JBM rig with extra mod bones":"Compatible humanoid rig · body fit",
+                    candidates=1,path=(string?)null,morphs=(int?)null,matches=Array.Empty<string>()};
+            }
+            if(entries.Value.Any(x=>x.rig==rig))return new {evidence="Bone hierarchy mismatch",candidates=0};
+            return null;
+        }
         var shape=Topology(mesh);
         var samePath=pool.Where(x=>x.path==mesh.GetPathName().Split('.')[0]).ToArray();
         var exact=pool.Where(x=>x.topology==shape).ToArray();

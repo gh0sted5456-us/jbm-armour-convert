@@ -1,0 +1,1572 @@
+use crate::bvh::Bvh;
+use crate::jbm_config::{ArmorSlot, JbmArmorConfig, MaterialSlotConfig};
+use crate::math::{Aabb, Mat4, Vec2, Vec3};
+use rayon::prelude::*;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+pub const JBM3_MORPH_SCALE: f32 = 0.005;
+
+#[derive(Clone, Debug)]
+pub struct TextureData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MaterialData {
+    pub name: String,
+    pub base_color: [f32; 4],
+    pub texture: Option<TextureData>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SparseMorph {
+    pub name: String,
+    pub indices: Vec<u32>,
+    pub deltas: Vec<[f32; 3]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransformLayer {
+    pub translate: [f32; 3],
+    pub rotate_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub inflate: f32,
+    pub sculpt: HashMap<u32, [f32; 3]>,
+}
+
+impl Default for TransformLayer {
+    fn default() -> Self {
+        Self {
+            translate: [0.0; 3],
+            rotate_deg: [0.0; 3],
+            scale: [1.0; 3],
+            inflate: 0.0,
+            sculpt: HashMap::new(),
+        }
+    }
+}
+
+impl TransformLayer {
+    pub fn has_effect(&self) -> bool {
+        self.translate.iter().any(|v| v.abs() > 1e-4)
+            || self.rotate_deg.iter().any(|v| v.abs() > 1e-3)
+            || self.scale.iter().any(|v| (v - 1.0).abs() > 1e-4)
+            || self.inflate.abs() > 1e-4
+            || self.sculpt.values().any(|v| v[0]*v[0] + v[1]*v[1] + v[2]*v[2] > 1e-8)
+    }
+
+    pub fn to_override_json(&self) -> Option<Value> {
+        if !self.has_effect() {
+            return None;
+        }
+        let mut sculpt: Vec<Value> = self
+            .sculpt
+            .iter()
+            .filter(|(_, v)| v[0]*v[0] + v[1]*v[1] + v[2]*v[2] > 1e-8)
+            .map(|(&vi, v)| json!([vi, (v[0]*1e4).round()/1e4, (v[1]*1e4).round()/1e4, (v[2]*1e4).round()/1e4]))
+            .collect();
+        sculpt.sort_by_key(|v| v[0].as_u64().unwrap_or(0));
+        Some(json!({
+            "translate": self.translate,
+            "scale": self.scale,
+            "inflate": self.inflate,
+            "sculpt": sculpt,
+        }))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Mesh3D {
+    pub name: String,
+    pub base_pos: Vec<Vec3>,
+    pub base_norm: Vec<Vec3>,
+    pub uvs: Vec<Vec2>,
+    pub indices: Vec<u32>,
+    pub tri_materials: Vec<u32>,
+    pub materials: Vec<MaterialData>,
+    pub morphs: Vec<SparseMorph>,
+    pub morph_index: HashMap<String, usize>,
+    pub working_pos: Vec<Vec3>,
+    pub working_norm: Vec<Vec3>,
+    pub deleted_tris: Vec<bool>,
+    pub selected_tris: Vec<bool>,
+    pub bounds: Aabb,
+    pub center: Vec3,
+    pub neighbors: Option<Vec<Vec<u32>>>,
+    pub bvh: Option<Bvh>,
+    pub gpu_version: u64,
+}
+
+impl Mesh3D {
+    pub fn new(
+        name: String,
+        positions: Vec<Vec3>,
+        mut normals: Vec<Vec3>,
+        mut uvs: Vec<Vec2>,
+        indices: Vec<u32>,
+        tri_materials: Vec<u32>,
+        materials: Vec<MaterialData>,
+        morphs: Vec<SparseMorph>,
+    ) -> Self {
+        let nv = positions.len();
+        let nt = indices.len() / 3;
+        if uvs.len() != nv {
+            uvs.resize(nv, Vec2::ZERO);
+        }
+        if normals.len() != nv {
+            normals = compute_smooth_normals(&positions, &indices, None);
+        }
+        let mut bounds = Aabb::EMPTY;
+        for &p in &positions {
+            bounds.expand_point(p);
+        }
+        let center = if nv > 0 { bounds.center() } else { Vec3::ZERO };
+        let morph_index = morphs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect();
+        let mut mesh = Self {
+            name,
+            working_pos: positions.clone(),
+            working_norm: normals.clone(),
+            base_pos: positions,
+            base_norm: normals,
+            uvs,
+            indices,
+            tri_materials: if tri_materials.len() == nt { tri_materials } else { vec![0; nt] },
+            materials: if materials.is_empty() {
+                vec![MaterialData { name: "Material_0".into(), base_color: [0.72, 0.76, 0.80, 1.0], texture: None }]
+            } else {
+                materials
+            },
+            morphs,
+            morph_index,
+            deleted_tris: vec![false; nt],
+            selected_tris: vec![false; nt],
+            bounds,
+            center,
+            neighbors: None,
+            bvh: None,
+            gpu_version: 1,
+        };
+        mesh.rebuild_bvh();
+        mesh
+    }
+
+    pub fn active_tri_count(&self) -> usize {
+        self.deleted_tris.iter().filter(|&&d| !d).count()
+    }
+
+    pub fn selected_tri_count(&self) -> usize {
+        self.selected_tris.iter().enumerate().filter(|&(i, &s)| s && !self.deleted_tris[i]).count()
+    }
+
+    pub fn rebuild_bvh(&mut self) {
+        self.bvh = Some(Bvh::build(&self.working_pos, &self.indices, Some(&self.deleted_tris)));
+    }
+
+    pub fn ensure_neighbors(&mut self) -> &[Vec<u32>] {
+        if self.neighbors.is_none() {
+            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); self.base_pos.len()];
+            for t in 0..(self.indices.len() / 3) {
+                let a = self.indices[t * 3];
+                let b = self.indices[t * 3 + 1];
+                let c = self.indices[t * 3 + 2];
+                for &(u, v) in &[(a, b), (b, c), (c, a), (b, a), (c, b), (a, c)] {
+                    let list = &mut adj[u as usize];
+                    if !list.contains(&v) {
+                        list.push(v);
+                    }
+                }
+            }
+            self.neighbors = Some(adj);
+        }
+        self.neighbors.as_deref().unwrap()
+    }
+
+    pub fn apply_morph(&mut self, name: &str, weight: f32) {
+        if weight.abs() < 1e-5 {
+            return;
+        }
+        if let Some(&idx) = self.morph_index.get(name) {
+            let m = &self.morphs[idx];
+            for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
+                let p = &mut self.working_pos[vi as usize];
+                p.x += d[0] * weight;
+                p.y += d[1] * weight;
+                p.z += d[2] * weight;
+            }
+        }
+    }
+
+    pub fn deform_body(&mut self, jbm_standard: bool, sliders: &HashMap<String, f32>) {
+        self.working_pos.copy_from_slice(&self.base_pos);
+        if jbm_standard {
+            self.apply_morph("JBM_F_StandardShape", 1.0);
+        }
+        for (name, &w) in sliders {
+            if w.abs() > 1e-4 {
+                self.apply_morph(name, w);
+            }
+        }
+        self.working_norm = compute_smooth_normals(&self.working_pos, &self.indices, None);
+        self.rebuild_bvh();
+        self.gpu_version += 1;
+    }
+
+    pub fn recompute_bounds(&mut self) {
+        let mut bb = Aabb::EMPTY;
+        for &p in &self.base_pos {
+            bb.expand_point(p);
+        }
+        self.bounds = bb;
+        self.center = if self.base_pos.is_empty() { Vec3::ZERO } else { bb.center() };
+    }
+
+    /// Flip Y and Z axes (fixes models imported sideways/lying flat from Meshy or Blender).
+    pub fn flip_yz_upright(&mut self) {
+        for p in &mut self.base_pos {
+            *p = Vec3::new(p.x, p.z, p.y);
+        }
+        for t in 0..(self.indices.len() / 3) {
+            self.indices.swap(t * 3 + 1, t * 3 + 2);
+        }
+        self.base_norm = compute_smooth_normals(&self.base_pos, &self.indices, Some(&self.deleted_tris));
+        self.working_pos.copy_from_slice(&self.base_pos);
+        self.working_norm.copy_from_slice(&self.base_norm);
+        self.recompute_bounds();
+        self.rebuild_bvh();
+        self.gpu_version += 1;
+    }
+
+    /// Creates an X-mirrored copy (L <-> R) with flipped triangle winding so normals stay outward.
+    pub fn mirror_x_copy(&self, new_name: String) -> Self {
+        let pos: Vec<Vec3> = self.base_pos.iter().map(|p| Vec3::new(-p.x, p.y, p.z)).collect();
+        let mut idx = self.indices.clone();
+        for t in 0..(idx.len() / 3) {
+            idx.swap(t * 3 + 1, t * 3 + 2);
+        }
+        let morphs: Vec<SparseMorph> = self
+            .morphs
+            .iter()
+            .map(|m| SparseMorph {
+                name: m.name.clone(),
+                indices: m.indices.clone(),
+                deltas: m.deltas.iter().map(|d| [-d[0], d[1], d[2]]).collect(),
+            })
+            .collect();
+        let norm = compute_smooth_normals(&pos, &idx, Some(&self.deleted_tris));
+        let mut out = Self::new(
+            new_name,
+            pos,
+            norm,
+            self.uvs.clone(),
+            idx,
+            self.tri_materials.clone(),
+            self.materials.clone(),
+            morphs,
+        );
+        out.deleted_tris = self.deleted_tris.clone();
+        out.rebuild_bvh();
+        out
+    }
+
+    /// Fast spatial vertex-clustering decimator to turn heavy 60k–100k tri Meshy meshes into
+    /// game-ready 8k–20k tri armor meshes cleanly while preserving UVs and material slots.
+    pub fn decimate(&mut self, target_tris: usize) -> usize {
+        let cur_tris = self.active_tri_count();
+        if cur_tris <= target_tris || target_tris < 100 {
+            return cur_tris;
+        }
+        let ext = self.bounds.extent();
+        let diag = ext.len().max(1.0);
+        let ratio = (target_tris as f32 / cur_tris as f32).clamp(0.05, 0.95);
+        // Grid cell size tuned to target vertex reduction
+        let mut cell = (diag / ((self.base_pos.len() as f32 * ratio).sqrt().max(8.0) * 1.35)).max(0.05);
+
+        let mut best_pos = Vec::new();
+        let mut best_uv = Vec::new();
+        let mut best_idx = Vec::new();
+        let mut best_tmat = Vec::new();
+
+        for _attempt in 0..4 {
+            let inv = 1.0 / cell;
+            let mut buckets: HashMap<(i32, i32, i32, u32), Vec<usize>> = HashMap::new();
+            // Track dominant material per vertex so seams between dye slots don't collapse together
+            let mut vert_mat = vec![0u32; self.base_pos.len()];
+            for t in 0..(self.indices.len() / 3) {
+                if self.deleted_tris[t] { continue; }
+                let m = self.tri_materials[t];
+                vert_mat[self.indices[t * 3] as usize] = m;
+                vert_mat[self.indices[t * 3 + 1] as usize] = m;
+                vert_mat[self.indices[t * 3 + 2] as usize] = m;
+            }
+            for (i, &p) in self.base_pos.iter().enumerate() {
+                let key = (
+                    (p.x * inv).floor() as i32,
+                    (p.y * inv).floor() as i32,
+                    (p.z * inv).floor() as i32,
+                    vert_mat[i],
+                );
+                buckets.entry(key).or_default().push(i);
+            }
+            let mut remap = vec![0u32; self.base_pos.len()];
+            let mut new_pos = Vec::with_capacity(buckets.len());
+            let mut new_uv = Vec::with_capacity(buckets.len());
+            for verts in buckets.values() {
+                let id = new_pos.len() as u32;
+                let mut sp = Vec3::ZERO;
+                let mut su = 0.0f32;
+                let mut sv = 0.0f32;
+                for &vi in verts {
+                    remap[vi] = id;
+                    sp += self.base_pos[vi];
+                    su += self.uvs[vi].x;
+                    sv += self.uvs[vi].y;
+                }
+                let n = verts.len() as f32;
+                new_pos.push(sp / n);
+                new_uv.push(Vec2::new(su / n, sv / n));
+            }
+            let mut new_idx = Vec::new();
+            let mut new_tmat = Vec::new();
+            for t in 0..(self.indices.len() / 3) {
+                if self.deleted_tris[t] { continue; }
+                let a = remap[self.indices[t * 3] as usize];
+                let b = remap[self.indices[t * 3 + 1] as usize];
+                let c = remap[self.indices[t * 3 + 2] as usize];
+                if a != b && b != c && c != a {
+                    new_idx.push(a);
+                    new_idx.push(b);
+                    new_idx.push(c);
+                    new_tmat.push(self.tri_materials[t]);
+                }
+            }
+            let nt = new_idx.len() / 3;
+            best_pos = new_pos;
+            best_uv = new_uv;
+            best_idx = new_idx;
+            best_tmat = new_tmat;
+            if nt <= (target_tris as f32 * 1.25) as usize && nt >= (target_tris as f32 * 0.6) as usize {
+                break;
+            }
+            if nt > target_tris { cell *= 1.32; } else { cell *= 0.72; }
+        }
+
+        if best_idx.is_empty() {
+            return cur_tris;
+        }
+        let nt = best_idx.len() / 3;
+        let norm = compute_smooth_normals(&best_pos, &best_idx, None);
+        self.base_pos = best_pos;
+        self.base_norm = norm;
+        self.uvs = best_uv;
+        self.indices = best_idx;
+        self.tri_materials = best_tmat;
+        self.deleted_tris = vec![false; nt];
+        self.selected_tris = vec![false; nt];
+        self.working_pos = self.base_pos.clone();
+        self.working_norm = self.base_norm.clone();
+        self.morphs.clear();
+        self.morph_index.clear();
+        self.neighbors = None;
+        self.recompute_bounds();
+        self.rebuild_bvh();
+        self.gpu_version += 1;
+        nt
+    }
+}
+
+pub fn compute_smooth_normals(pos: &[Vec3], indices: &[u32], deleted: Option<&[bool]>) -> Vec<Vec3> {
+    let mut n = vec![Vec3::ZERO; pos.len()];
+    let nt = indices.len() / 3;
+    for t in 0..nt {
+        if deleted.is_some_and(|d| d.get(t).copied().unwrap_or(false)) {
+            continue;
+        }
+        let ia = indices[t * 3] as usize;
+        let ib = indices[t * 3 + 1] as usize;
+        let ic = indices[t * 3 + 2] as usize;
+        let fnrm = (pos[ic] - pos[ia]).cross(pos[ib] - pos[ia]);
+        n[ia] += fnrm;
+        n[ib] += fnrm;
+        n[ic] += fnrm;
+    }
+    for v in &mut n {
+        *v = v.normalize_or_zero();
+    }
+    n
+}
+
+pub fn apply_layer_to_positions(
+    out_pos: &mut [Vec3],
+    ref_pos: &[Vec3],
+    ref_norm: &[Vec3],
+    center: Vec3,
+    layer: &TransformLayer,
+    weight: f32,
+) {
+    if !layer.has_effect() || weight.abs() < 1e-5 {
+        return;
+    }
+    let tr = Vec3::from_array(layer.translate);
+    let rot = Vec3::from_array(layer.rotate_deg);
+    let sc = Vec3::from_array(layer.scale);
+    let has_rot = rot.len_sq() > 1e-6;
+    let has_affine = has_rot
+        || tr.len_sq() > 1e-8
+        || (sc - Vec3::ONE).len_sq() > 1e-8
+        || layer.inflate.abs() > 1e-5;
+    if has_affine {
+        let mat = Mat4::from_trs(Vec3::ZERO, rot, sc);
+        for i in 0..out_pos.len() {
+            let rel = ref_pos[i] - center;
+            let transformed = if has_rot {
+                mat.transform_point(rel)
+            } else {
+                Vec3::new(rel.x * sc.x, rel.y * sc.y, rel.z * sc.z)
+            };
+            let d = (transformed - rel) + tr + ref_norm[i] * layer.inflate;
+            out_pos[i] += d * weight;
+        }
+    }
+    for (&vi, &sd) in &layer.sculpt {
+        if let Some(p) = out_pos.get_mut(vi as usize) {
+            *p += Vec3::from_array(sd) * weight;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshUndoSnapshot {
+    pub neutral: TransformLayer,
+    pub morphs: HashMap<String, TransformLayer>,
+    pub deleted_tris: Vec<bool>,
+    pub tri_materials: Vec<u32>,
+}
+
+/// Complete editable armor workspace document (loaded from either a dropped GLB/FBX or a Mod ZIP piece).
+#[derive(Clone, Debug)]
+pub struct ArmorWorkspace {
+    pub mesh: Mesh3D,
+    pub config: JbmArmorConfig,
+    /// If loaded from a dropped mod ZIP, holds the original `/Game/...` mesh path for FitOverrides baking.
+    pub source_mod_mesh_path: Option<String>,
+    pub neutral: TransformLayer,
+    pub morph_edits: HashMap<String, TransformLayer>,
+    pub undo: Vec<MeshUndoSnapshot>,
+    pub redo: Vec<MeshUndoSnapshot>,
+}
+
+impl ArmorWorkspace {
+    pub fn from_mesh(mesh: Mesh3D, slot: ArmorSlot, sex: char, source_mod_mesh_path: Option<String>) -> Self {
+        let mut config = JbmArmorConfig {
+            asset_name: mesh.name.clone(),
+            target_mesh_path: source_mod_mesh_path
+                .clone()
+                .unwrap_or_else(|| format!("/Game/Mods/CustomArmor/{}", mesh.name)),
+            slot,
+            sex,
+            jiggle_enabled: slot != ArmorSlot::Head,
+            ..Default::default()
+        };
+        config.material_slots = mesh
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| MaterialSlotConfig::default_for_index(i, m.name.clone(), m.base_color))
+            .collect();
+        Self {
+            mesh,
+            config,
+            source_mod_mesh_path,
+            neutral: TransformLayer::default(),
+            morph_edits: HashMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo.push(MeshUndoSnapshot {
+            neutral: self.neutral.clone(),
+            morphs: self.morph_edits.clone(),
+            deleted_tris: self.mesh.deleted_tris.clone(),
+            tri_materials: self.mesh.tri_materials.clone(),
+        });
+        if self.undo.len() > 40 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn do_undo(&mut self) -> bool {
+        if let Some(snap) = self.undo.pop() {
+            self.redo.push(MeshUndoSnapshot {
+                neutral: self.neutral.clone(),
+                morphs: self.morph_edits.clone(),
+                deleted_tris: self.mesh.deleted_tris.clone(),
+                tri_materials: self.mesh.tri_materials.clone(),
+            });
+            self.neutral = snap.neutral;
+            self.morph_edits = snap.morphs;
+            self.mesh.deleted_tris = snap.deleted_tris;
+            self.mesh.tri_materials = snap.tri_materials;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn do_redo(&mut self) -> bool {
+        if let Some(snap) = self.redo.pop() {
+            self.undo.push(MeshUndoSnapshot {
+                neutral: self.neutral.clone(),
+                morphs: self.morph_edits.clone(),
+                deleted_tris: self.mesh.deleted_tris.clone(),
+                tri_materials: self.mesh.tri_materials.clone(),
+            });
+            self.neutral = snap.neutral;
+            self.morph_edits = snap.morphs;
+            self.mesh.deleted_tris = snap.deleted_tris;
+            self.mesh.tri_materials = snap.tri_materials;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn layer_mut(&mut self, target: &str) -> &mut TransformLayer {
+        if target == "neutral" {
+            &mut self.neutral
+        } else {
+            self.morph_edits.entry(target.to_string()).or_default()
+        }
+    }
+
+    pub fn layer(&self, target: &str) -> Option<&TransformLayer> {
+        if target == "neutral" {
+            Some(&self.neutral)
+        } else {
+            self.morph_edits.get(target)
+        }
+    }
+
+    pub fn has_any_edits(&self) -> bool {
+        self.neutral.has_effect()
+            || self.morph_edits.values().any(|l| l.has_effect())
+            || self.mesh.deleted_tris.iter().any(|&d| d)
+    }
+
+    /// Recomputes live GPU vertex positions & normals from neutral + JBM_F_StandardShape + sliders.
+    pub fn evaluate(&mut self, jbm_standard: bool, sliders: &HashMap<String, f32>, rebuild_bvh: bool) {
+        self.mesh.working_pos.copy_from_slice(&self.mesh.base_pos);
+        apply_layer_to_positions(
+            &mut self.mesh.working_pos,
+            &self.mesh.base_pos,
+            &self.mesh.base_norm,
+            self.mesh.center,
+            &self.neutral,
+            1.0,
+        );
+        if jbm_standard {
+            self.mesh.apply_morph("JBM_F_StandardShape", 1.0);
+            if let Some(layer) = self.morph_edits.get("JBM_F_StandardShape") {
+                apply_layer_to_positions(
+                    &mut self.mesh.working_pos,
+                    &self.mesh.base_pos,
+                    &self.mesh.base_norm,
+                    self.mesh.center,
+                    layer,
+                    1.0,
+                );
+            }
+        }
+        for (name, &w) in sliders {
+            if w.abs() < 1e-4 {
+                continue;
+            }
+            self.mesh.apply_morph(name, w);
+            if let Some(layer) = self.morph_edits.get(name) {
+                apply_layer_to_positions(
+                    &mut self.mesh.working_pos,
+                    &self.mesh.base_pos,
+                    &self.mesh.base_norm,
+                    self.mesh.center,
+                    layer,
+                    w,
+                );
+            }
+        }
+        self.mesh.working_norm = compute_smooth_normals(
+            &self.mesh.working_pos,
+            &self.mesh.indices,
+            Some(&self.mesh.deleted_tris),
+        );
+        if rebuild_bvh {
+            self.mesh.rebuild_bvh();
+        }
+        self.mesh.gpu_version += 1;
+    }
+
+    /// Bake the current `neutral` transform & sculpt permanently into `base_pos` (useful before projecting morphs on dropped GLB/FBX).
+    pub fn bake_neutral_into_base(&mut self) {
+        let mut baked = self.mesh.base_pos.clone();
+        apply_layer_to_positions(
+            &mut baked,
+            &self.mesh.base_pos,
+            &self.mesh.base_norm,
+            self.mesh.center,
+            &self.neutral,
+            1.0,
+        );
+        self.mesh.base_pos = baked;
+        self.mesh.base_norm = compute_smooth_normals(&self.mesh.base_pos, &self.mesh.indices, Some(&self.mesh.deleted_tris));
+        self.mesh.recompute_bounds();
+        self.neutral = TransformLayer::default();
+    }
+
+    /// Parallel BVH nearest-surface projection of `JBM_F_StandardShape` + all M429/M438 morphs from the loaded body mesh!
+    pub fn project_jbm_morphs_from_body(&mut self, body: &Mesh3D, sex: char) {
+        // Compute current neutral armor positions so projection uses where the user positioned the armor!
+        let mut neutral_pts = self.mesh.base_pos.clone();
+        apply_layer_to_positions(
+            &mut neutral_pts,
+            &self.mesh.base_pos,
+            &self.mesh.base_norm,
+            self.mesh.center,
+            &self.neutral,
+            1.0,
+        );
+        let body_bvh = Bvh::build(&body.base_pos, &body.indices, None);
+        let hits: Vec<(usize, [f32; 3])> = neutral_pts
+            .par_iter()
+            .map(|&p| {
+                if let Some(h) = body_bvh.nearest_surface(&body.base_pos, &body.indices, p) {
+                    (h.tri_idx, h.bary)
+                } else {
+                    (0, [1.0, 0.0, 0.0])
+                }
+            })
+            .collect();
+
+        // Build dense lookup per body morph, project in parallel, and apply M429/M438 bleed isolation & radial boosts!
+        let mut new_morphs: Vec<SparseMorph> = body
+            .morphs
+            .par_iter()
+            .filter_map(|bm| {
+                let mut dense = vec![Vec3::ZERO; body.base_pos.len()];
+                for (&vi, &d) in bm.indices.iter().zip(bm.deltas.iter()) {
+                    dense[vi as usize] = Vec3::from_array(d);
+                }
+                let mut out_idx = Vec::new();
+                let mut out_del = Vec::new();
+                for (vi, &(ti, bary)) in hits.iter().enumerate() {
+                    let ia = body.indices[ti * 3] as usize;
+                    let ib = body.indices[ti * 3 + 1] as usize;
+                    let ic = body.indices[ti * 3 + 2] as usize;
+                    let mut d = dense[ia] * bary[0] + dense[ib] * bary[1] + dense[ic] * bary[2];
+                    apply_m429_rules_spatial(&bm.name, sex, neutral_pts[vi], &mut d);
+                    if d.len_sq() > 1e-6 {
+                        out_idx.push(vi as u32);
+                        out_del.push(d.to_array());
+                    }
+                }
+                if out_idx.is_empty() {
+                    None
+                } else {
+                    Some(SparseMorph { name: bm.name.clone(), indices: out_idx, deltas: out_del })
+                }
+            })
+            .collect();
+
+        // Ensure JBM_F_StandardShape is first when present
+        if let Some(pos) = new_morphs.iter().position(|m| m.name == "JBM_F_StandardShape") {
+            let std_m = new_morphs.remove(pos);
+            new_morphs.insert(0, std_m);
+        }
+        self.mesh.morph_index = new_morphs.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect();
+        self.mesh.morphs = new_morphs;
+    }
+
+    /// Returns the live 3D bounding-box center of active vertices (for positioning the 3D Transform Gizmo).
+    pub fn live_center(&self) -> Vec3 {
+        let mut bb = Aabb::EMPTY;
+        let nt = self.mesh.indices.len() / 3;
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] {
+                continue;
+            }
+            for k in 0..3 {
+                bb.expand_point(self.mesh.working_pos[self.mesh.indices[t * 3 + k] as usize]);
+            }
+        }
+        if bb.min.x <= bb.max.x {
+            bb.center()
+        } else {
+            self.mesh.center
+        }
+    }
+
+    /// Advanced Body-Hugging `Form Shape` Conform Engine:
+    /// Automatically seats loose armor smoothly onto the active character body while:
+    /// 1. Pushing clipping vertices cleanly out to `clearance_cm`
+    /// 2. Pulling floating regions within `max_pull_cm` snugly onto the body contours (leaving tall spikes/capes intact!)
+    /// 3. Running Laplacian smoothing on the macro drape AND re-injecting `preserve_details` of the armor's
+    ///    original high-frequency surface detail (straps, rivets, plate bevels, engravings)!
+    pub fn form_shape_to_body(
+        &mut self,
+        body: &Mesh3D,
+        target: &str,
+        clearance_cm: f32,
+        strength: f32,
+        max_pull_cm: f32,
+        preserve_details: f32,
+    ) -> usize {
+        let Some(body_bvh) = body.bvh.as_ref() else { return 0; };
+        let nv = self.mesh.working_pos.len();
+        if nv == 0 {
+            return 0;
+        }
+        self.mesh.ensure_neighbors();
+        let nbrs = self.mesh.neighbors.as_ref().unwrap().clone();
+        let cur_pos = self.mesh.working_pos.clone();
+        let avg_scale = (self.neutral.scale[0] + self.neutral.scale[1] + self.neutral.scale[2]) / 3.0;
+
+        // 1. Capture original high-frequency Laplacian detail from base geometry
+        let orig_detail: Vec<Vec3> = (0..nv)
+            .into_par_iter()
+            .map(|i| {
+                let nb = &nbrs[i];
+                if nb.is_empty() {
+                    return Vec3::ZERO;
+                }
+                let mut avg = Vec3::ZERO;
+                for &j in nb {
+                    avg += self.mesh.base_pos[j as usize];
+                }
+                avg = avg / (nb.len() as f32);
+                (self.mesh.base_pos[i] - avg) * avg_scale
+            })
+            .collect();
+
+        // 2. Parallel BVH nearest-body conform target per vertex
+        let str_clamped = strength.clamp(0.05, 1.0);
+        let pull_limit = max_pull_cm.max(clearance_cm + 1.0);
+        let mut conformed: Vec<Vec3> = cur_pos
+            .par_iter()
+            .map(|&p| {
+                let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) else {
+                    return p;
+                };
+                let ia = body.indices[hit.tri_idx * 3] as usize;
+                let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
+                let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
+                let bn = (body.working_norm[ia] * hit.bary[0]
+                    + body.working_norm[ib] * hit.bary[1]
+                    + body.working_norm[ic] * hit.bary[2])
+                    .normalize_or_zero();
+                let signed = (p - hit.point).dot(bn);
+                let seat = hit.point + bn * clearance_cm;
+                if signed < clearance_cm && signed > -10.0 {
+                    // Clipping inside body: push firmly out to seat clearance
+                    p + (seat - p) * (0.85 + 0.15 * str_clamped)
+                } else if signed >= clearance_cm && signed < pull_limit {
+                    // Floating above body inside pull envelope: drape smoothly onto body contours
+                    let t = ((signed - clearance_cm) / (pull_limit - clearance_cm)).clamp(0.0, 1.0);
+                    let env = (1.0 - t * t) * (1.0 - t * t);
+                    p + (seat - p) * (str_clamped * env)
+                } else {
+                    p
+                }
+            })
+            .collect();
+
+        // 3. Smooth macro drape (3 Laplacian relaxation passes) so transitions stay clean & crease-free
+        let mut smoothed = conformed.clone();
+        for _ in 0..3 {
+            let src = smoothed.clone();
+            smoothed = (0..nv)
+                .into_par_iter()
+                .map(|i| {
+                    let nb = &nbrs[i];
+                    if nb.is_empty() {
+                        return src[i];
+                    }
+                    let mut avg = Vec3::ZERO;
+                    for &j in nb {
+                        avg += src[j as usize];
+                    }
+                    avg = avg / (nb.len() as f32);
+                    src[i] + (avg - src[i]) * 0.38
+                })
+                .collect();
+        }
+
+        // 4. Re-inject original high-frequency surface details + guarantee minimum clearance over skin!
+        let det_w = preserve_details.clamp(0.0, 1.0);
+        conformed = (0..nv)
+            .into_par_iter()
+            .map(|i| {
+                let mut p = smoothed[i] + orig_detail[i] * det_w;
+                if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) {
+                    if hit.dist_sq < (clearance_cm + 4.0).powi(2) {
+                        let ia = body.indices[hit.tri_idx * 3] as usize;
+                        let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
+                        let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
+                        let bn = (body.working_norm[ia] * hit.bary[0]
+                            + body.working_norm[ib] * hit.bary[1]
+                            + body.working_norm[ic] * hit.bary[2])
+                            .normalize_or_zero();
+                        let signed = (p - hit.point).dot(bn);
+                        if signed < clearance_cm && signed > -8.0 {
+                            p += bn * (clearance_cm - signed);
+                        }
+                    }
+                }
+                p
+            })
+            .collect();
+
+        let deltas: Vec<(u32, [f32; 3])> = (0..nv)
+            .filter_map(|i| {
+                let d = conformed[i] - cur_pos[i];
+                if d.len_sq() > 1e-6 {
+                    Some((i as u32, d.to_array()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if deltas.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let moved = deltas.len();
+        let layer = self.layer_mut(target);
+        for (vi, d) in deltas {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
+        moved
+    }
+
+    /// Local brush version of `Form Shape`: paints body-conforming seating directly onto a chosen area
+    /// (or with `invert`/Alt: loosens/inflates armor away from the body).
+    pub fn apply_form_shape_brush(
+        &mut self,
+        body: &Mesh3D,
+        target: &str,
+        target_scale: f32,
+        center: Vec3,
+        radius: f32,
+        strength: f32,
+        clearance_cm: f32,
+        max_pull_cm: f32,
+        invert: bool,
+        symmetry_x: bool,
+    ) {
+        let Some(body_bvh) = body.bvh.as_ref() else { return; };
+        let r2 = radius * radius;
+        let centers = if symmetry_x {
+            vec![center, Vec3::new(-center.x, center.y, center.z)]
+        } else {
+            vec![center]
+        };
+        let cur_pos = &self.mesh.working_pos;
+        let pull_limit = max_pull_cm.max(clearance_cm + 2.0);
+        let deltas: Vec<(u32, [f32; 3])> = cur_pos
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                let mut w = 0.0f32;
+                for &c in &centers {
+                    let d2 = (p - c).len_sq();
+                    if d2 < r2 {
+                        w = w.max(brush_falloff(d2.sqrt(), radius));
+                    }
+                }
+                if w <= 1e-4 {
+                    return None;
+                }
+                let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, p)?;
+                let ia = body.indices[hit.tri_idx * 3] as usize;
+                let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
+                let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
+                let bn = (body.working_norm[ia] * hit.bary[0]
+                    + body.working_norm[ib] * hit.bary[1]
+                    + body.working_norm[ic] * hit.bary[2])
+                    .normalize_or_zero();
+                let signed = (p - hit.point).dot(bn);
+                let delta = if invert {
+                    bn * (w * strength * 0.65 * target_scale)
+                } else {
+                    let seat = hit.point + bn * clearance_cm;
+                    if signed < pull_limit {
+                        (seat - p) * (w * strength * 0.45 * target_scale)
+                    } else {
+                        Vec3::ZERO
+                    }
+                };
+                if delta.len_sq() > 1e-7 {
+                    Some((i as u32, delta.to_array()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let layer = self.layer_mut(target);
+        for (vi, d) in deltas {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
+    }
+
+    /// Whole-mesh `Restore Details`: re-projects the armor's original high-frequency surface relief
+    /// (straps, rivets, ridges, plate edges) onto its currently conformed/sculpted shape!
+    pub fn restore_all_details(&mut self, target: &str, amount: f32) -> usize {
+        let nv = self.mesh.working_pos.len();
+        if nv == 0 {
+            return 0;
+        }
+        self.mesh.ensure_neighbors();
+        let nbrs = self.mesh.neighbors.as_ref().unwrap().clone();
+        let cur_pos = self.mesh.working_pos.clone();
+        let avg_scale = (self.neutral.scale[0] + self.neutral.scale[1] + self.neutral.scale[2]) / 3.0;
+        let k = amount.clamp(0.05, 1.0);
+
+        let deltas: Vec<(u32, [f32; 3])> = (0..nv)
+            .into_par_iter()
+            .filter_map(|i| {
+                let nb = &nbrs[i];
+                if nb.is_empty() {
+                    return None;
+                }
+                let mut base_avg = Vec3::ZERO;
+                let mut cur_avg = Vec3::ZERO;
+                for &j in nb {
+                    base_avg += self.mesh.base_pos[j as usize];
+                    cur_avg += cur_pos[j as usize];
+                }
+                let inv = 1.0 / (nb.len() as f32);
+                let orig_det = (self.mesh.base_pos[i] - base_avg * inv) * avg_scale;
+                let desired = cur_avg * inv + orig_det;
+                let d = (desired - cur_pos[i]) * k;
+                if d.len_sq() > 1e-7 {
+                    Some((i as u32, d.to_array()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if deltas.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let count = deltas.len();
+        let layer = self.layer_mut(target);
+        for (vi, d) in deltas {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
+        count
+    }
+
+    /// Automatic anti-clipping clearance: pushes any armor vertex inside or closer than `margin_cm`
+    /// to the active body surface cleanly outward along the body normal!
+    pub fn auto_push_out_clipping(&mut self, body: &Mesh3D, target: &str, margin_cm: f32) -> usize {
+        let Some(body_bvh) = body.bvh.as_ref() else { return 0; };
+        let cur_pos = &self.mesh.working_pos;
+        let adjustments: Vec<(u32, [f32; 3])> = cur_pos
+            .par_iter()
+            .enumerate()
+            .filter_map(|(vi, &p)| {
+                let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, p)?;
+                if hit.dist_sq > (margin_cm + 6.0).powi(2) {
+                    return None;
+                }
+                let ia = body.indices[hit.tri_idx * 3] as usize;
+                let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
+                let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
+                let bn = (body.working_norm[ia] * hit.bary[0]
+                    + body.working_norm[ib] * hit.bary[1]
+                    + body.working_norm[ic] * hit.bary[2])
+                    .normalize_or_zero();
+                let signed = (p - hit.point).dot(bn);
+                if signed < margin_cm && signed > -5.0 {
+                    let push = (margin_cm - signed).min(4.0);
+                    let delta = bn * push;
+                    Some((vi as u32, delta.to_array()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if adjustments.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let count = adjustments.len();
+        let layer = self.layer_mut(target);
+        for (vi, d) in adjustments {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
+        count
+    }
+
+    /// Snap & scale the component neatly into an anatomical Dragonwilds body anchor box.
+    pub fn snap_to_box(&mut self, target_min: Vec3, target_max: Vec3, fit_width: bool) {
+        let ext = self.mesh.bounds.extent();
+        let t_ext = target_max - target_min;
+        let t_center = (target_min + target_max) * 0.5;
+        let scale = if fit_width {
+            let sx = t_ext.x / ext.x.max(1e-3);
+            let sz = t_ext.z / ext.z.max(1e-3);
+            sx.min(sz).clamp(0.05, 250.0)
+        } else {
+            (t_ext.z / ext.z.max(1e-3)).clamp(0.05, 250.0)
+        };
+        self.neutral.scale = [scale, scale, scale];
+        self.neutral.translate = [
+            t_center.x - self.mesh.center.x,
+            t_center.y - self.mesh.center.y,
+            t_center.z - self.mesh.center.z,
+        ];
+    }
+
+    /// Auto-position & scale a newly dropped GLB/FBX armor onto the character's target slot region.
+    pub fn auto_align_to_slot(&mut self, slot: ArmorSlot) {
+        let ext = self.mesh.bounds.extent();
+        let h = ext.z.max(1e-4);
+        let (target_z_lo, target_z_hi) = match slot {
+            ArmorSlot::Head => (156.0, 189.0),
+            ArmorSlot::Legs => (2.0, 102.0),
+            ArmorSlot::Torso => (84.0, 158.0),
+        };
+        let target_h = target_z_hi - target_z_lo;
+        // Only auto-rescale if dramatically outside Dragonwilds cm scale (e.g. meters or tiny/huge export)
+        let mut s = 1.0f32;
+        if h < 12.0 || h > 260.0 {
+            s = target_h / h;
+        }
+        let target_center = Vec3::new(0.0, 0.0, (target_z_lo + target_z_hi) * 0.5);
+        let cur_center = self.mesh.center;
+        // If already reasonably close to the slot region (within 20 cm) and sane scale, leave at exact authored coords
+        if (s - 1.0).abs() > 0.05 || (cur_center - target_center).len() > 35.0 {
+            self.neutral.scale = [s, s, s];
+            self.neutral.translate = [
+                target_center.x - cur_center.x,
+                target_center.y - cur_center.y,
+                target_center.z - cur_center.z,
+            ];
+        }
+    }
+
+    /// Cut / delete triangles on one side of a plane (optionally mirrored on |X| for symmetric sleeve trimming).
+    pub fn plane_cut(&mut self, axis: usize, threshold: f32, delete_above: bool, abs_x: bool) -> usize {
+        self.push_undo();
+        let mut cut = 0usize;
+        let nt = self.mesh.indices.len() / 3;
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] {
+                continue;
+            }
+            let ia = self.mesh.indices[t * 3] as usize;
+            let ib = self.mesh.indices[t * 3 + 1] as usize;
+            let ic = self.mesh.indices[t * 3 + 2] as usize;
+            let c = (self.mesh.working_pos[ia] + self.mesh.working_pos[ib] + self.mesh.working_pos[ic]) * (1.0 / 3.0);
+            let v = if abs_x && axis == 0 { c.x.abs() } else { c.axis(axis) };
+            let hit = if delete_above { v > threshold } else { v < threshold };
+            if hit {
+                self.mesh.deleted_tris[t] = true;
+                self.mesh.selected_tris[t] = false;
+                cut += 1;
+            }
+        }
+        if cut == 0 {
+            self.undo.pop();
+        }
+        cut
+    }
+
+    pub fn delete_selected_faces(&mut self) -> usize {
+        let count = self.mesh.selected_tri_count();
+        if count == 0 {
+            return 0;
+        }
+        self.push_undo();
+        for t in 0..self.mesh.deleted_tris.len() {
+            if self.mesh.selected_tris[t] {
+                self.mesh.deleted_tris[t] = true;
+                self.mesh.selected_tris[t] = false;
+            }
+        }
+        count
+    }
+
+    pub fn keep_only_selected_faces(&mut self) -> usize {
+        if self.mesh.selected_tri_count() == 0 {
+            return 0;
+        }
+        self.push_undo();
+        let mut cut = 0;
+        for t in 0..self.mesh.deleted_tris.len() {
+            if !self.mesh.selected_tris[t] && !self.mesh.deleted_tris[t] {
+                self.mesh.deleted_tris[t] = true;
+                cut += 1;
+            }
+            self.mesh.selected_tris[t] = false;
+        }
+        cut
+    }
+
+    pub fn restore_cut_faces(&mut self) {
+        if self.mesh.deleted_tris.iter().any(|&d| d) {
+            self.push_undo();
+            self.mesh.deleted_tris.fill(false);
+        }
+    }
+
+    pub fn assign_selected_to_material(&mut self, mat_idx: u32) -> usize {
+        let count = self.mesh.selected_tri_count();
+        if count == 0 || (mat_idx as usize) >= self.mesh.materials.len() {
+            return 0;
+        }
+        self.push_undo();
+        for t in 0..self.mesh.tri_materials.len() {
+            if self.mesh.selected_tris[t] && !self.mesh.deleted_tris[t] {
+                self.mesh.tri_materials[t] = mat_idx;
+            }
+        }
+        count
+    }
+
+    pub fn add_material_slot(&mut self, name: String, color: [f32; 4]) -> usize {
+        let idx = self.mesh.materials.len();
+        self.mesh.materials.push(MaterialData { name: name.clone(), base_color: color, texture: None });
+        self.config.material_slots.push(MaterialSlotConfig::default_for_index(idx, name, color));
+        idx
+    }
+
+    pub fn paint_select_faces(&mut self, center: Vec3, radius: f32, select: bool, symmetry_x: bool) {
+        let r2 = radius * radius;
+        let nt = self.mesh.indices.len() / 3;
+        let centers = if symmetry_x {
+            vec![center, Vec3::new(-center.x, center.y, center.z)]
+        } else {
+            vec![center]
+        };
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] {
+                continue;
+            }
+            let ia = self.mesh.indices[t * 3] as usize;
+            let ib = self.mesh.indices[t * 3 + 1] as usize;
+            let ic = self.mesh.indices[t * 3 + 2] as usize;
+            let c = (self.mesh.working_pos[ia] + self.mesh.working_pos[ib] + self.mesh.working_pos[ic]) * (1.0 / 3.0);
+            if centers.iter().any(|&p| (c - p).len_sq() < r2) {
+                self.mesh.selected_tris[t] = select;
+            }
+        }
+        self.mesh.gpu_version += 1;
+    }
+
+    pub fn apply_sculpt_brush(
+        &mut self,
+        target: &str,
+        target_scale: f32,
+        mode: SculptMode,
+        center: Vec3,
+        radius: f32,
+        strength: f32,
+        invert: bool,
+        symmetry_x: bool,
+    ) {
+        let r2 = radius * radius;
+        let sign = if invert { -1.0 } else { 1.0 };
+        let centers = if symmetry_x {
+            vec![center, Vec3::new(-center.x, center.y, center.z)]
+        } else {
+            vec![center]
+        };
+        let pos = self.mesh.working_pos.clone();
+        let norm = self.mesh.working_norm.clone();
+        let nv = pos.len();
+        match mode {
+            SculptMode::Push => {
+                let amp = strength * 0.70 * sign * target_scale;
+                let layer = self.layer_mut(target);
+                for c in &centers {
+                    for i in 0..nv {
+                        let d2 = (pos[i] - *c).len_sq();
+                        if d2 >= r2 { continue; }
+                        let w = brush_falloff(d2.sqrt(), radius) * amp;
+                        let e = layer.sculpt.entry(i as u32).or_insert([0.0; 3]);
+                        e[0] += norm[i].x * w;
+                        e[1] += norm[i].y * w;
+                        e[2] += norm[i].z * w;
+                    }
+                }
+            }
+            SculptMode::Stretch => {
+                let amp = strength * 0.65 * sign * target_scale;
+                let layer = self.layer_mut(target);
+                for c in &centers {
+                    for i in 0..nv {
+                        let diff = pos[i] - *c;
+                        let d2 = diff.len_sq();
+                        if d2 >= r2 || d2 < 1e-6 { continue; }
+                        let d = d2.sqrt();
+                        let dir = diff / d;
+                        let w = brush_falloff(d, radius) * amp;
+                        let e = layer.sculpt.entry(i as u32).or_insert([0.0; 3]);
+                        e[0] += dir.x * w;
+                        e[1] += dir.y * w;
+                        e[2] += dir.z * w;
+                    }
+                }
+            }
+            SculptMode::Smooth => {
+                self.mesh.ensure_neighbors();
+                let nbrs = self.mesh.neighbors.as_ref().unwrap().clone();
+                let cur_map = self.layer(target).map(|l| l.sculpt.clone()).unwrap_or_default();
+                let mut next = Vec::new();
+                for c in &centers {
+                    for i in 0..nv {
+                        let d2 = (pos[i] - *c).len_sq();
+                        if d2 >= r2 || nbrs[i].is_empty() { continue; }
+                        let w = brush_falloff(d2.sqrt(), radius) * strength * 0.50;
+                        let mut avg = Vec3::ZERO;
+                        for &j in &nbrs[i] {
+                            if let Some(&sv) = cur_map.get(&j) {
+                                avg += Vec3::from_array(sv);
+                            }
+                        }
+                        avg = avg / (nbrs[i].len() as f32);
+                        let cur = cur_map.get(&(i as u32)).copied().map(Vec3::from_array).unwrap_or(Vec3::ZERO);
+                        next.push((i as u32, (cur + (avg - cur) * w).to_array()));
+                    }
+                }
+                let layer = self.layer_mut(target);
+                for (i, v) in next {
+                    layer.sculpt.insert(i, v);
+                }
+            }
+            SculptMode::RestoreDetails => {
+                self.mesh.ensure_neighbors();
+                let nbrs = self.mesh.neighbors.as_ref().unwrap().clone();
+                let avg_scale = (self.neutral.scale[0] + self.neutral.scale[1] + self.neutral.scale[2]) / 3.0;
+                if invert {
+                    // Alt + Restore Details: erase sculpt offset smoothly back toward original base shape!
+                    let layer = self.layer_mut(target);
+                    for c in &centers {
+                        for i in 0..nv {
+                            let d2 = (pos[i] - *c).len_sq();
+                            if d2 >= r2 { continue; }
+                            let w = (brush_falloff(d2.sqrt(), radius) * strength * 0.55).clamp(0.0, 1.0);
+                            if let Some(sv) = layer.sculpt.get_mut(&(i as u32)) {
+                                sv[0] *= 1.0 - w;
+                                sv[1] *= 1.0 - w;
+                                sv[2] *= 1.0 - w;
+                            }
+                        }
+                    }
+                } else {
+                    // Default Restore Details: pop back original high-frequency surface relief at current fitted position!
+                    let mut updates = Vec::new();
+                    for c in &centers {
+                        for i in 0..nv {
+                            let d2 = (pos[i] - *c).len_sq();
+                            if d2 >= r2 || nbrs[i].is_empty() { continue; }
+                            let w = brush_falloff(d2.sqrt(), radius) * strength * 0.65 * target_scale;
+                            let mut base_avg = Vec3::ZERO;
+                            let mut cur_avg = Vec3::ZERO;
+                            for &j in &nbrs[i] {
+                                base_avg += self.mesh.base_pos[j as usize];
+                                cur_avg += pos[j as usize];
+                            }
+                            let inv = 1.0 / (nbrs[i].len() as f32);
+                            let orig_det = (self.mesh.base_pos[i] - base_avg * inv) * avg_scale;
+                            let desired = cur_avg * inv + orig_det;
+                            let d = (desired - pos[i]) * w;
+                            if d.len_sq() > 1e-7 {
+                                updates.push((i as u32, d.to_array()));
+                            }
+                        }
+                    }
+                    let layer = self.layer_mut(target);
+                    for (vi, d) in updates {
+                        let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+                        e[0] += d[0];
+                        e[1] += d[1];
+                        e[2] += d[2];
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn export_override_entry(&self) -> Option<(String, Value)> {
+        let key = self.source_mod_mesh_path.clone()?;
+        let n = self.neutral.to_override_json();
+        let mut morphs = serde_json::Map::new();
+        for (m, l) in &self.morph_edits {
+            if let Some(v) = l.to_override_json() {
+                morphs.insert(m.clone(), v);
+            }
+        }
+        if n.is_none() && morphs.is_empty() {
+            return None;
+        }
+        let mut obj = serde_json::Map::new();
+        if let Some(nv) = n { obj.insert("neutral".into(), nv); }
+        if !morphs.is_empty() { obj.insert("morphs".into(), Value::Object(morphs)); }
+        Some((key, Value::Object(obj)))
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SculptMode {
+    Orbit,
+    MoveGizmo,
+    RotateGizmo,
+    ScaleGizmo,
+    Push,
+    Grab,
+    Stretch,
+    Smooth,
+    FormShape,
+    RestoreDetails,
+    SelectFaces,
+}
+
+#[inline]
+pub fn brush_falloff(dist: f32, radius: f32) -> f32 {
+    if dist >= radius { return 0.0; }
+    let t = 1.0 - dist / radius;
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Exact M429/M438 spatial region isolation & radial thickness boosts for dropped GLB/FBX meshes
+/// (matches Reader/MorphRules.cs when no skeleton bone weights exist yet on an arbitrary mesh).
+fn apply_m429_rules_spatial(name: &str, sex: char, p: Vec3, delta: &mut Vec3) {
+    let ax = p.x.abs();
+    // Smooth torso vs arm mask in Dragonwilds A-pose (shoulders at |X|~16..22, arms extend to |X|~70)
+    let arm_w = ((ax - 17.5) / 6.0).clamp(0.0, 1.0);
+    let torso_w = 1.0 - arm_w;
+    let is_torso_no_arm = matches!(
+        name,
+        "JBBB_ChestDay" | "JBBB_RibcageWidth" | "JBBB_RibcageDepth" | "JBBB_UpperBackThickness"
+    );
+    let is_arm_no_torso = matches!(
+        name,
+        "JBBB_Biceps" | "JBBB_Triceps" | "JBBB_ForearmThickness" | "JBBB_WristThickness"
+            | "JBBB_PalmWidth" | "JBBB_PalmThickness" | "JBBB_FingerThickness"
+    );
+    let mask = if is_torso_no_arm {
+        torso_w
+    } else if is_arm_no_torso {
+        arm_w
+    } else if name == "JBBB_DeltGains" {
+        ((ax - 11.0) / 8.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let boost = match name {
+        "JBBB_FingerThickness" => 3.5,
+        "JBBB_AnkleWidth" => 2.6,
+        "JBBB_KneeWidth" => 2.2,
+        "JBBB_PalmThickness" => 2.0,
+        "JBBB_PalmWidth" => 1.8,
+        "JBBB_ForefootWidth" => 1.6,
+        "JBBB_ShoulderSpan" => 2.0,
+        "JBBB_Triceps" if sex == 'F' => 1.75,
+        _ => 1.0,
+    };
+    *delta = *delta * (mask * boost);
+}
+
+/// Parse binary `JBM3` v1 mesh packs exported by `JbmArmour.exe --preview-bodies / --preview-armor`.
+pub fn parse_jbm3(bytes: &[u8]) -> Result<Vec<Mesh3D>, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"JBM3" {
+        return Err("Invalid JBM3 binary header.".into());
+    }
+    let mut off = 4usize;
+    let read_u32 = |o: &mut usize| -> Result<u32, String> {
+        if *o + 4 > bytes.len() { return Err("Truncated JBM3 stream.".into()); }
+        let v = u32::from_le_bytes(bytes[*o..*o + 4].try_into().unwrap());
+        *o += 4;
+        Ok(v)
+    };
+    let read_i32 = |o: &mut usize| -> Result<i32, String> {
+        Ok(read_u32(o)? as i32)
+    };
+    let read_f32 = |o: &mut usize| -> Result<f32, String> {
+        Ok(f32::from_bits(read_u32(o)?))
+    };
+    let read_str = |o: &mut usize| -> Result<String, String> {
+        if *o + 2 > bytes.len() { return Err("Truncated JBM3 string.".into()); }
+        let len = u16::from_le_bytes(bytes[*o..*o + 2].try_into().unwrap()) as usize;
+        *o += 2;
+        if *o + len > bytes.len() { return Err("Truncated JBM3 string body.".into()); }
+        let s = String::from_utf8_lossy(&bytes[*o..*o + len]).into_owned();
+        *o += len;
+        *o = (*o + 3) & !3;
+        Ok(s)
+    };
+    let ver = read_u32(&mut off)?;
+    if ver != 1 {
+        return Err(format!("Unsupported JBM3 version {ver}."));
+    }
+    let mesh_count = read_u32(&mut off)? as usize;
+    let mut out = Vec::with_capacity(mesh_count);
+    for _ in 0..mesh_count {
+        let name = read_str(&mut off)?;
+        let nv = read_u32(&mut off)? as usize;
+        let nt = read_u32(&mut off)? as usize;
+        if off + nv * 32 + nt * 12 > bytes.len() {
+            return Err("Truncated JBM3 vertex/index buffer.".into());
+        }
+        let mut pos = Vec::with_capacity(nv);
+        for _ in 0..nv { pos.push(Vec3::new(read_f32(&mut off)?, read_f32(&mut off)?, read_f32(&mut off)?)); }
+        let mut norm = Vec::with_capacity(nv);
+        for _ in 0..nv { norm.push(Vec3::new(read_f32(&mut off)?, read_f32(&mut off)?, read_f32(&mut off)?)); }
+        let mut uvs = Vec::with_capacity(nv);
+        for _ in 0..nv { uvs.push(Vec2::new(read_f32(&mut off)?, read_f32(&mut off)?)); }
+        let mut indices = Vec::with_capacity(nt * 3);
+        for _ in 0..(nt * 3) { indices.push(read_u32(&mut off)?); }
+        let sec_count = read_u32(&mut off)? as usize;
+        let mut tri_materials = vec![0u32; nt];
+        let mut keep_tris = HashSet::new();
+        for _ in 0..sec_count {
+            let base_idx = read_u32(&mut off)? as usize;
+            let num_idx = read_u32(&mut off)? as usize;
+            let mat_idx = read_i32(&mut off)?.max(0) as u32;
+            let t0 = base_idx / 3;
+            let t1 = ((base_idx + num_idx) / 3).min(nt);
+            for t in t0..t1 {
+                tri_materials[t] = mat_idx;
+                keep_tris.insert(t);
+            }
+        }
+        let mat_count = read_u32(&mut off)? as usize;
+        let mut materials = Vec::with_capacity(mat_count);
+        for _ in 0..mat_count {
+            let mname = read_str(&mut off)?;
+            let bc = [read_f32(&mut off)?, read_f32(&mut off)?, read_f32(&mut off)?, read_f32(&mut off)?];
+            let tfmt = read_u32(&mut off)?;
+            let tw = read_u32(&mut off)?;
+            let th = read_u32(&mut off)?;
+            let tlen = read_u32(&mut off)? as usize;
+            let mut texture = None;
+            if tlen > 0 {
+                if off + tlen > bytes.len() { return Err("Truncated JBM3 texture.".into()); }
+                if tfmt == 1 && tlen == (tw * th * 4) as usize {
+                    texture = Some(TextureData { width: tw, height: th, rgba: bytes[off..off + tlen].to_vec() });
+                }
+                off += tlen;
+                off = (off + 3) & !3;
+            }
+            materials.push(MaterialData { name: mname, base_color: bc, texture });
+        }
+        let morph_count = read_u32(&mut off)? as usize;
+        let mut morphs = Vec::with_capacity(morph_count);
+        for _ in 0..morph_count {
+            let mname = read_str(&mut off)?;
+            let ac = read_u32(&mut off)? as usize;
+            if off + ac * 10 > bytes.len() { return Err("Truncated JBM3 morph.".into()); }
+            let mut mi = Vec::with_capacity(ac);
+            for _ in 0..ac { mi.push(read_u32(&mut off)?); }
+            let mut md = Vec::with_capacity(ac);
+            for _ in 0..ac {
+                let dx = i16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as f32 * JBM3_MORPH_SCALE;
+                let dy = i16::from_le_bytes(bytes[off + 2..off + 4].try_into().unwrap()) as f32 * JBM3_MORPH_SCALE;
+                let dz = i16::from_le_bytes(bytes[off + 4..off + 6].try_into().unwrap()) as f32 * JBM3_MORPH_SCALE;
+                off += 6;
+                md.push([dx, dy, dz]);
+            }
+            off = (off + 3) & !3;
+            morphs.push(SparseMorph { name: mname, indices: mi, deltas: md });
+        }
+        let mut mesh = Mesh3D::new(name, pos, norm, uvs, indices, tri_materials, materials, morphs);
+        if sec_count > 0 && keep_tris.len() < nt {
+            for t in 0..nt {
+                if !keep_tris.contains(&t) {
+                    mesh.deleted_tris[t] = true;
+                }
+            }
+            mesh.rebuild_bvh();
+        }
+        out.push(mesh);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form_shape_conforms_armor_to_body_and_restores_details() {
+        // Flat body chest plane at Y = 10.0 facing +Y
+        let mut bpos = Vec::new();
+        let mut bidx = Vec::new();
+        for z in 0..=4 {
+            for x in 0..=4 {
+                bpos.push(Vec3::new((x as f32 - 2.0) * 10.0, 10.0, 110.0 + z as f32 * 8.0));
+            }
+        }
+        for z in 0..4 {
+            for x in 0..4 {
+                let i0 = (z * 5 + x) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + 5;
+                let i3 = i2 + 1;
+                bidx.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+            }
+        }
+        let bnrm = vec![Vec3::new(0.0, 1.0, 0.0); bpos.len()];
+        let body = Mesh3D::new("BodyChest".into(), bpos, bnrm, vec![Vec2::ZERO; 25], bidx.clone(), vec![0; 32], vec![], vec![]);
+
+        // Loose armor grid floating 5 cm in front of chest (Y = 15.0) with a sculpted center buckle (+1.5 cm ridge)
+        let mut apos = Vec::new();
+        for z in 0..=4 {
+            for x in 0..=4 {
+                let ridge = if x == 2 && z == 2 { 1.5 } else { 0.0 };
+                apos.push(Vec3::new((x as f32 - 2.0) * 8.0, 15.0 + ridge, 114.0 + z as f32 * 6.0));
+            }
+        }
+        let anrm = vec![Vec3::new(0.0, 1.0, 0.0); apos.len()];
+        let amesh = Mesh3D::new("LooseChest".into(), apos, anrm, vec![Vec2::ZERO; 25], bidx, vec![0; 32], vec![], vec![]);
+        let mut ws = ArmorWorkspace::from_mesh(amesh, ArmorSlot::Torso, 'F', None);
+
+        let moved = ws.form_shape_to_body(&body, "neutral", 0.6, 0.95, 14.0, 0.85);
+        assert!(moved > 0);
+        ws.evaluate(false, &HashMap::new(), true);
+
+        // Armor should now sit snugly near Y = 10.6 (instead of floating at Y = 15.0)!
+        let corner_y = ws.mesh.working_pos[6].y;
+        let buckle_y = ws.mesh.working_pos[12].y;
+        assert!(corner_y < 12.5 && corner_y >= 10.5, "Expected armor to seat near Y=10.6..12.5, got {corner_y}");
+        // Center buckle ridge should still stand proud above surrounding armor!
+        assert!(buckle_y > corner_y + 0.5, "Expected buckle detail preserved: buckle={buckle_y}, corner={corner_y}");
+
+        // Restore details should cleanly execute without panicking
+        let restored = ws.restore_all_details("neutral", 0.8);
+        assert!(restored > 0);
+    }
+}

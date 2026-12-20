@@ -66,26 +66,62 @@ internal static class Program
 
     static bool Portable=>Environment.GetEnvironmentVariable("JAC_PORTABLE")=="1";
     static bool WorkingRoot(string path)=>Portable||"FD".Contains(char.ToUpperInvariant(path[0]));
+    static string? Probe(string? explicitPath,params string[] suffixes){
+        if(!string.IsNullOrWhiteSpace(explicitPath)&&File.Exists(explicitPath))return explicitPath;
+        for(char drive='C';drive<='Z';drive++){
+            foreach(var suffix in suffixes){
+                var candidate=$"{drive}:\\{suffix}";
+                if(File.Exists(candidate))return candidate;
+            }
+        }
+        return null;
+    }
     static (string toc,string map) GameFiles(string input,bool gdk) {
         if(Portable&&Environment.GetEnvironmentVariable("JAC_PLATFORMS")=="GamePass")gdk=true;
-        var toc=Portable ? Environment.GetEnvironmentVariable(gdk?"JAC_GAMEPASS_TOC":"JAC_STEAM_TOC")??"" :
-            Environment.GetEnvironmentVariable("JBM_GAME_TOC")??(gdk?
-            @"D:\XboxGames\RuneScape- Dragonwilds\Content\RSDragonwilds\Content\Paks\RSDragonwilds-WinGDK.utoc":
-            @"D:\Program Files (x86)\Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc");
-        var map=Path.Combine(input,"Luminance.usmap");
-        Require(File.Exists(toc)&&Hash(toc)==(gdk?"E83A5C4C0E37E7E0D8214513C8A6D247EFB8733B564AD01D946345EA3B67032F":"B72F11255E9B79244450AEBE1273EA17F992B42A14E56211BBAD7DCF168107F1"),
-            "Missing or unsupported Dragonwilds build. Check your game installation or specify JAC_STEAM_TOC or JAC_GAMEPASS_TOC.");
-        Require(File.Exists(map)&&Hash(map)=="847629738B7B35D713E2FAABF3B6A6042D631BF3F23F1E840FF537D1E843A408",
-            "Missing or mismatched build mapping. Supply the verified private/Luminance.usmap.");
-        var oodle=Environment.GetEnvironmentVariable("JBM_OODLE")??@"D:\Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll";
-        Require(File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
-        Require(Hash(oodle)=="CBA19529D0A3B5EC9C630E95652AF01E123AE29A34A8A5F7507F5BCF23D9E82B","Unverified decompressor version.");
+        string[] steamPaths=[
+            @"Program Files (x86)\Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc",
+            @"SteamLibrary\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc",
+            @"Steam\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc",
+            @"Games\SteamLibrary\steamapps\common\RSDragonwilds\RSDragonwilds\Content\Paks\RSDragonwilds-Windows.utoc"
+        ];
+        string[] xboxPaths=[
+            @"XboxGames\RuneScape- Dragonwilds\Content\RSDragonwilds\Content\Paks\RSDragonwilds-WinGDK.utoc"
+        ];
+        var toc=Portable
+            ? (Environment.GetEnvironmentVariable(gdk?"JAC_GAMEPASS_TOC":"JAC_STEAM_TOC")
+                ?? Probe(null,gdk?xboxPaths:steamPaths)
+                ?? Probe(null,gdk?steamPaths:xboxPaths) ?? "")
+            : (Environment.GetEnvironmentVariable("JBM_GAME_TOC")
+                ?? Environment.GetEnvironmentVariable(gdk?"JAC_GAMEPASS_TOC":"JAC_STEAM_TOC")
+                ?? Probe(null,gdk?xboxPaths:steamPaths)
+                ?? Probe(null,gdk?steamPaths:xboxPaths) ?? "");
+        Require(!string.IsNullOrWhiteSpace(toc)&&File.Exists(toc)&&File.Exists(Path.Combine(Path.GetDirectoryName(toc)!,"global.utoc")),
+            "Missing Dragonwilds installation or global.utoc. Check your game folder or set JAC_STEAM_TOC / JAC_GAMEPASS_TOC.");
+        var customMap=Environment.GetEnvironmentVariable("JBM_USMAP");
+        var map=!string.IsNullOrWhiteSpace(customMap)?customMap:Path.Combine(input,"Luminance.usmap");
+        Require(File.Exists(map),"Missing build mapping (Luminance.usmap). Supply private/Luminance.usmap or set JBM_USMAP.");
+        if(string.IsNullOrWhiteSpace(customMap))
+            Require(Hash(map)=="847629738B7B35D713E2FAABF3B6A6042D631BF3F23F1E840FF537D1E843A408",
+                "Mismatched bundled build mapping. Supply the verified private/Luminance.usmap or set JBM_USMAP.");
+        var oodle=Probe(Environment.GetEnvironmentVariable("JBM_OODLE"),
+            @"Program Files\Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll",
+            @"Program Files\Epic Games\UE_5.5\Engine\Binaries\Win64\oo2core_9_win64.dll",
+            @"Program Files\Epic Games\UE_5.7\Engine\Binaries\Win64\oo2core_9_win64.dll",
+            @"Program Files\Epic Games\UE_5.4\Engine\Binaries\Win64\oo2core_9_win64.dll",
+            @"Epic Games\UE_5.6\Engine\Binaries\Win64\oo2core_9_win64.dll");
+        Require(oodle!=null&&File.Exists(oodle),"Set JBM_OODLE to a licensed local oo2core_9_win64.dll.");
         OodleHelper.Initialize(oodle);
         return (toc,map);
     }
 
     static int Main(string[] args) {
         try {
+            if(args.Length==4 && args[0]=="--replacement-zip"){
+                Require(Guid.TryParseExact(args[2],"N",out _),"Invalid replacement job");
+                var job=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../.work/Batch",args[2]));
+                ReplacementZip.Pinned(args[1],job,args[3]);
+                return 0;
+            }
             if(args.Length>0 && args[0]=="--notices"){
                 try { Notices.Run(args); return 0; }
                 catch(Exception e) { Console.Error.WriteLine(e.Message); return 1; }
@@ -155,6 +191,18 @@ internal static class Program
                 ArmourIndex.Build(armour,args[1]);
                 return 0;
             }
+            if(args.Length==2&&args[0]=="--preview-bodies"){
+                var dir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private"));
+                var (game,mapping)=GameFiles(dir,false);
+                Preview3D.ExportBodies(game,mapping,dir,args[1]);
+                return 0;
+            }
+            if(args.Length==6&&args[0]=="--preview-armor"){
+                var dir=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../private"));
+                var (game,mapping)=GameFiles(dir,false);
+                Preview3D.ExportArmor(game,mapping,dir,args[1],args[2],char.ToUpperInvariant(args[3][0]),args[4],args[5]);
+                return 0;
+            }
             var stems=Discover(args[0]);
             bool audit=args.Length>=3 && args[1]=="--audit-steel";
             bool fighter=args.Length>=3 && args[1] is "--fighter" or "--audit-fighter";
@@ -195,7 +243,7 @@ internal static class Program
                 using var source=Open(toc,map,stem);
                 using var donor=Open(toc,map,stem,false,Discover(args[3]).Single(),true);
                 using var result=args.Length>=5?Open(toc,map,Discover(args[4]).Single(),args.Contains("--with-jbm"),null,true):null;
-                MeshSwap.Run(work,code,source,donor,result);
+                MeshSwap.Run(work,code,source,donor,result,result==null?null:args[4]);
                 return 0;
             }
             using var stock=Open(toc,map);

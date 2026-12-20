@@ -217,6 +217,11 @@ static class TikoBatch {
                     Array.Fill(sections,i,(int)section.BaseVertexIndex,(int)section.NumVertices);
                 }
                 if(part!="HEAD")foreach(var path in slots)materials.Add(path);
+                var overrides=FitOverrides.Load();
+                var (names,data)=Read(src,mesh);
+                V[][] lodPts=[xyz];
+                Triangle[][] lodFcs=[faces];
+                bool neutralEdited=overrides.ApplyNeutral(mesh,data,original,lodPts,lodFcs);
                 var deltas=new Dictionary<string,V[]>();
                 var fitted=xyz;
                 if(sex=='F'){
@@ -227,12 +232,14 @@ static class TikoBatch {
                     }
                 }
                 var hits=fitted.Select(surface.Near).ToArray();
+                var regions=MorphRules.Sample(original,lod);
                 foreach(var (name,field) in reference.Morphs){
                     var movement=hits.Select(h=>h.Face.Blend(field,h.Weights)).ToArray();
+                    MorphRules.Apply(name,sex,regions,movement);
                     if(movement.Any(x=>x.LengthSquared()>1e-6f))deltas.Add(name,movement);
                 }
+                overrides.ApplyMorphs(mesh,lodPts,lodFcs,[deltas]);
                 Require(deltas.Count>0,"No morph influence on "+mesh);
-                var (names,data)=Read(src,mesh);
                 ArmourMotion.Binding? motion=null;
                 if(withMotion)
                     (names,data,motion)=ArmourMotion.Extend(input,sex,part=="LEGS",names,data,hits,lod);
@@ -243,7 +250,9 @@ static class TikoBatch {
                     Imports(runtime,dest);
                     var actual=runtime.LoadPackageObject<USkeletalMesh>(Key(dest));
                     var result=actual.LODModels!.Single();
-                    Require(Proof.Points(result).SequenceEqual(xyz)&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
+                    var actualPts=Proof.Points(result);
+                    bool ptsOk=neutralEdited?actualPts.Length==xyz.Length&&actualPts.Zip(xyz,V.Distance).Max()<1e-4f:actualPts.SequenceEqual(xyz);
+                    Require(ptsOk&&Proof.Faces(result).SequenceEqual(faces),"Neutral geometry changed");
                     Require(actual.Skeleton!.ResolvedObject!.GetPathName().Split('.')[0]==rig&&Slots(actual).SequenceEqual(slots.Select(Material)),"Skeleton or materials changed");
                     var raw=runtime.Files[Key(dest)+".uasset"].Read();
                     Fighter.ValidateMorphOwners(raw,deltas.Count,dest);

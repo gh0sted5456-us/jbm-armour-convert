@@ -31,6 +31,12 @@ function Write-MeshReplacement($Archive,[string]$Module,[string]$DonorToc,[strin
     }
     Copy-Item -LiteralPath "$PSScriptRoot/license-jonesing4space.txt" -Destination $mod
     $null=Get-ConversionNotices $ZipPath $LicenseTxt $mod Standalone $NoticeFingerprint
+    $hidePaths=@(foreach($r in $selection){
+        if($r.module -ceq $Module -and $r.id -cin $HideHairIds){
+            foreach($link in $r.female,$r.male){$scan.details.$link.mesh}
+        }
+    })
+    if($hidePaths.Count){ConvertTo-Json -InputObject $hidePaths|Set-Content "$work/hide-hair.json" -Encoding utf8NoBOM}
     & $rt unpack-raw $member "$work/raw"|Out-Null
     if($LASTEXITCODE){throw "Unpacking $Module failed"}
     & $exe $member --swap $jobid $DonorToc

@@ -5,7 +5,8 @@ $root=Split-Path $PSScriptRoot
 if((Get-Item $root).PSDrive.Name -notin 'D','F'){throw 'Run from the development workspace'}
 $env:TEMP=$env:TMP=$env:TMPDIR="$root/.work/tmp"
 $reader="$root/Reader/bin/Release/net10.0/JbmArmour.exe"
-$archive=@(Get-ChildItem -LiteralPath $Job -File -Filter '*.zip')
+$folder=if(Test-Path -LiteralPath "$Job/Output"){"$Job/Output"}else{$Job}
+$archive=@(Get-ChildItem -LiteralPath $folder -File -Filter '*.zip')
 if($archive.Count -ne 1){throw 'Expected one exported ZIP'}
 $file=$archive[0].FullName
 $m=Get-Content -LiteralPath "$Job/manifest.json" -Raw|ConvertFrom-Json -AsHashtable
@@ -44,7 +45,9 @@ try{
     }
     $list=(Read-HydraText $converted.GetEntry($base+'HydraMasoriArt/docs/OWNED_FILES.txt'))|ConvertFrom-Json
     $sums=(Read-HydraText $converted.GetEntry($base+'HydraMasoriArt/docs/OWNED_FILES.sha256.txt')) -split '\r?\n'|Where-Object {$_}
-    if($list.files.Count -ne $hashes.Count-2 -or $sums.Count -ne $hashes.Count-1){throw 'Incomplete owned-file lists'}
+    $runtimeCount=@($hashes.Keys|Where-Object {$_.StartsWith($base)}).Count
+    if($m.FullReplacement -and (!(Read-HydraText $converted.GetEntry('JBM-INSTALL.txt')).Contains('Remove the original installed mod') -or $runtimeCount -ne $hashes.Count-1)){throw 'Missing replacement instructions or unexpected wrapper files'}
+    if($list.files.Count -ne $runtimeCount-2 -or $sums.Count -ne $runtimeCount-1){throw 'Incomplete owned-file lists'}
     foreach($row in $list.files){
         if($hashes[$row.path] -ne $row.sha256 -or $converted.GetEntry($row.path).Length -ne $row.bytes){throw "Incorrect file inventory $($row.path)"}
     }

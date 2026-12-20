@@ -1,14 +1,32 @@
+use crate::updater;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read};
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const FIGHTER: &str = "TikoOSRS_FighterTorso";
 const STEEL: &str = "RSHCRBBB3_P";
+#[cfg(target_os = "windows")]
 const HIDE: u32 = 0x08000000;
+
+fn hide_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(HIDE);
+    }
+    cmd
+}
+
+fn reader_exe(root: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    { root.join("Reader/bin/Release/net10.0/JbmArmour.exe") }
+    #[cfg(not(target_os = "windows"))]
+    { root.join("Reader/bin/Release/net10.0/JbmArmour") }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Piece {
     Batch,
@@ -38,8 +56,9 @@ impl Input {
         json!({"state":"picked","name":name,"file":self.path.file_name().unwrap_or_default().to_string_lossy(),"body":body,"full":self.full,"batch":self.batch,"details":self.details,"files":self.review["files"]})
     }
     pub fn set_license(&mut self, root: &Path, license: Option<PathBuf>) -> Result<(), String> {
-        let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
-            .creation_flags(HIDE)
+        let mut cmd = Command::new(reader_exe(root));
+        hide_window(&mut cmd);
+        let result = cmd
             .arg("--notices")
             .arg(&self.path)
             .arg(license.as_deref().unwrap_or(Path::new("-")))
@@ -62,22 +81,21 @@ impl Input {
         Ok(())
     }
     pub fn check(&self, body: &str, mode: &str) -> Result<(), String> {
-        if self.batch["automatic"] == true && mode == "AddOn" {
-            return Err("Automatic fitting supports standalone replacement only.".into());
+        if !matches!(mode, "MeshOnly" | "Standalone") {
+            return Err("Only full replacements can be exported.".into());
         }
         match (self.piece, body, mode) {
-            (Piece::Batch, "Vanilla", "AddOn" | "Standalone" | "MeshOnly")
+            (Piece::Batch, "Vanilla", "Standalone" | "MeshOnly")
                 if self.batch["supported"] == true =>
             {
                 Ok(())
             }
-            (Piece::Fighter, "Vanilla", "AddOn") | (Piece::Steel, "RBBB", "Standalone") => Ok(()),
             (Piece::Fighter, "Vanilla", "Standalone" | "MeshOnly") if self.full => Ok(()),
             (Piece::Fighter, "Vanilla", "Standalone" | "MeshOnly") => {
                 Err("Drop the full Fighter Torso folder or ZIP to include the recipe.".into())
             }
-            (Piece::Steel, "RBBB", "AddOn") => {
-                Err("Steel chest supports Standalone only in this build.".into())
+            (Piece::Steel, "RBBB", _) => {
+                Err("Steel proof cannot replace a full mod.".into())
             }
             _ => Err("Choose the body this armour was made for.".into()),
         }
@@ -108,8 +126,9 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
             .iter()
             .any(|name| path.join(name).is_dir());
     if (path.is_file() && ext == "zip") || scan_folder {
-        let scan = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
-            .creation_flags(HIDE)
+        let mut cmd = Command::new(reader_exe(root));
+        hide_window(&mut cmd);
+        let scan = cmd
             .arg("--scan-zip")
             .arg(&path)
             .output()
@@ -207,6 +226,107 @@ fn validate_motion(items: &[Value], ids: &[String], rigid: &[String]) -> Result<
     Ok(())
 }
 
+fn validate_hair(items: &[Value], ids: &[String], hidden: &[String]) -> Result<(),String> {
+    let mut count=0;
+    let mut groups=std::collections::HashMap::new();
+    for row in items {
+        let Some(id)=row["id"].as_str() else {continue};
+        if !ids.iter().any(|s|s==id){continue}
+        let hide=hidden.iter().any(|s|s==id);
+        if hide {
+            if row["slot"]!="Head" || row["convert"]!=true {return Err("Hide hair requires a selected hat or hood.".into())}
+            count+=1;
+        }
+        if let Some(group)=row["shared"].as_str() {
+            if groups.insert(group,hide).is_some_and(|old|old!=hide){return Err("Shared headwear needs one hair setting.".into())}
+        }
+    }
+    if count!=hidden.len(){return Err("Invalid or duplicate headwear.".into())}
+    Ok(())
+}
+
+/// Loads or extracts Vanilla Male, Vanilla Female & JBM Female character models + heads + textures
+/// into persistent AppData Local (`<appdata>/bodies/`). Subsequent launches load straight from AppData!
+pub fn preview_bodies(root: &Path, force_refresh: bool) -> Result<(PathBuf, Value), String> {
+    let out_dir = updater::bodies_cache_dir();
+    fs::create_dir_all(&out_dir).map_err(|_| "Cannot create AppData bodies cache folder.")?;
+    let stamp = out_dir.join("bodies.json");
+    if !force_refresh && stamp.is_file() && out_dir.join("female.jbm3").is_file() && out_dir.join("male.jbm3").is_file() {
+        if let Ok(bytes) = fs::read(&stamp) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                return Ok((out_dir, val));
+            }
+        }
+    }
+    let exe = reader_exe(root);
+    if !exe.is_file() {
+        return Err(format!(
+            "Character models not cached in {} yet, and local game reader is unavailable. Run Initial Setup on a machine with Dragonwilds installed.",
+            out_dir.display()
+        ));
+    }
+    let mut cmd = Command::new(&exe);
+    hide_window(&mut cmd);
+    let jbm_dir = updater::jbm_data_dir();
+    if jbm_dir.join("Female.npz").is_file() && jbm_dir.join("Male.npz").is_file() {
+        cmd.env("JBM_MORPHS_DIR", &jbm_dir);
+    }
+    let result = cmd
+        .arg("--preview-bodies")
+        .arg(&out_dir)
+        .output()
+        .map_err(|_| "Cannot start the 3D body extractor.")?;
+    if !result.status.success() {
+        let msg = String::from_utf8_lossy(&result.stderr);
+        let first = msg.lines().next().unwrap_or("Failed to extract Dragonwilds character models.");
+        return Err(first.chars().take(180).collect());
+    }
+    let val: Value = serde_json::from_slice(&result.stdout).map_err(|_| "Invalid 3D body metadata.")?;
+    Ok((out_dir, val))
+}
+
+pub fn preview_armor(
+    root: &Path,
+    input: &Input,
+    mesh: &str,
+    sex: &str,
+    slot: &str,
+) -> Result<(PathBuf, Value), String> {
+    let out_dir = updater::app_data_dir().join("preview/armors");
+    fs::create_dir_all(&out_dir).map_err(|_| "Cannot create armor preview folder.")?;
+    let mut sha = Sha256::new();
+    sha.update(input.path.to_string_lossy().as_bytes());
+    sha.update(b"|");
+    sha.update(mesh.as_bytes());
+    sha.update(b"|");
+    sha.update(sex.as_bytes());
+    let key = format!("armor-{:X}.jbm3", sha.finalize());
+    let out_file = out_dir.join(format!("{}.jbm3", &key[..22]));
+    let mut cmd = Command::new(reader_exe(root));
+    hide_window(&mut cmd);
+    let jbm_dir = updater::jbm_data_dir();
+    if jbm_dir.join("Female.npz").is_file() && jbm_dir.join("Male.npz").is_file() {
+        cmd.env("JBM_MORPHS_DIR", &jbm_dir);
+    }
+    let result = cmd
+        .arg("--preview-armor")
+        .arg(&input.path)
+        .arg(mesh)
+        .arg(sex)
+        .arg(slot)
+        .arg(&out_file)
+        .output()
+        .map_err(|_| "Cannot start the 3D armor preview exporter.")?;
+    if !result.status.success() {
+        let msg = String::from_utf8_lossy(&result.stderr);
+        let first = msg.lines().next().unwrap_or("Failed to load 3D armor mesh.");
+        return Err(first.chars().take(180).collect());
+    }
+    let val: Value =
+        serde_json::from_slice(&result.stdout).map_err(|_| "Invalid 3D armor metadata.")?;
+    Ok((out_file, val))
+}
+
 pub fn convert(
     root: &Path,
     input: &Input,
@@ -215,9 +335,14 @@ pub fn convert(
     ids: &[String],
     url: &str,
     rigid: &[String],
+    hidden: &[String],
+    overrides: Option<&Value>,
     mut progress: impl FnMut(u8, &str),
 ) -> Result<(PathBuf, Value), String> {
     input.check(body, mode)?;
+    if !hidden.is_empty() && (input.piece != Piece::Batch || mode != "MeshOnly") {
+        return Err("Hide hair requires standalone headwear.".into());
+    }
     if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Use a full mod page URL without spaces.".into());
     }
@@ -231,6 +356,7 @@ pub fn convert(
             return Err("Select available armour pieces.".into());
         }
         validate_motion(items, ids, rigid)?;
+        validate_hair(items, ids, hidden)?;
     } else if !rigid.is_empty() && (input.piece != Piece::Fighter || rigid != ["single"]) {
         return Err("Invalid single-piece motion setting.".into());
     }
@@ -251,9 +377,21 @@ pub fn convert(
     {
         return Err("PowerShell 7 moved. Run Build.ps1 again.".into());
     }
-    let mut child = Command::new(&runner)
-        .creation_flags(HIDE)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+    let overrides_file = if let Some(ov) = overrides.filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+        let dir = root.join(".work/preview");
+        fs::create_dir_all(&dir).map_err(|_| "Cannot create overrides folder.")?;
+        let bytes = serde_json::to_vec(ov).map_err(|_| "Invalid manual fit overrides.")?;
+        let mut sha = Sha256::new();
+        sha.update(&bytes);
+        let path = dir.join(format!("overrides-{:X}.json", sha.finalize()));
+        fs::write(&path, &bytes).map_err(|_| "Cannot save manual fit overrides.")?;
+        Some(path)
+    } else {
+        None
+    };
+    let mut cmd = Command::new(&runner);
+    hide_window(&mut cmd);
+    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
         .arg(root.join("Desktop/Convert.ps1"))
         .current_dir(root)
         .env("JAC_INPUT", &input.path)
@@ -270,6 +408,7 @@ pub fn convert(
         .env("JAC_BODY", body)
         .env("JAC_MODE", mode)
         .env("JAC_JIGGLE", if input.piece == Piece::Fighter && !rigid.is_empty() { "0" } else { "1" })
+        .env("JAC_HIDE_HAIR", json!(hidden).to_string())
         .env("JAC_RIGID", json!(rigid).to_string())
         .env("JAC_SOURCE_URL", url)
         .env("JAC_SELECTION", json!(ids).to_string())
@@ -284,7 +423,13 @@ pub fn convert(
             input.license.as_deref().unwrap_or(Path::new("")),
         )
         .env_remove("JBM_GAME_TOC")
-        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+    if let Some(ref ov_path) = overrides_file {
+        cmd.env("JAC_FIT_OVERRIDES", ov_path);
+    } else {
+        cmd.env_remove("JAC_FIT_OVERRIDES");
+    }
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
@@ -340,7 +485,12 @@ pub fn convert(
     if !comparison.as_array().is_some_and(|pairs| !pairs.is_empty()) {
         return Err("No converted meshes found.".into());
     }
-    Ok((zip, comparison))
+    // Keep the player-facing folder separate from converter work files.
+    let folder=zip.with_file_name("Output");
+    fs::create_dir(&folder).map_err(|_|"Could not create a clean output folder.")?;
+    let deliverable=folder.join(zip.file_name().ok_or("Missing ZIP name.")?);
+    fs::rename(&zip,&deliverable).map_err(|_|"Could not finalize the replacement ZIP.")?;
+    Ok((deliverable, comparison))
 }
 
 #[cfg(test)]
@@ -370,7 +520,7 @@ mod tests {
             details: Value::Null,
             batch: Value::Null,
         };
-        assert!(file.check("Vanilla", "AddOn").is_ok());
+        assert!(file.check("Vanilla", "AddOn").is_err());
         assert!(file.check("Vanilla", "MeshOnly").is_err());
         assert!(file.check("Vanilla", "Standalone").is_err());
         file.full = true;
@@ -379,7 +529,7 @@ mod tests {
         assert!(file.check("RBBB", "Standalone").is_err());
         file.piece = Piece::Steel;
         assert!(file.check("RBBB", "AddOn").is_err());
-        assert!(file.check("RBBB", "Standalone").is_ok());
+        assert!(file.check("RBBB", "Standalone").is_err());
         assert!(file.check("Vanilla", "AddOn").is_err());
     }
 }
@@ -430,8 +580,9 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
         }
     } else {
         if item.piece != Piece::Batch || item.batch["roots"].get(FIGHTER).is_some() {
-            let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
-                .creation_flags(HIDE)
+            let mut cmd = Command::new(reader_exe(root));
+            hide_window(&mut cmd);
+            let result = cmd
                 .arg(&item.path)
                 .arg("--identify-fighter")
                 .output()
@@ -453,8 +604,9 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
         }
     }
     if item.piece != Piece::Batch {
-        let result = Command::new(root.join("Reader/bin/Release/net10.0/JbmArmour.exe"))
-            .creation_flags(HIDE)
+        let mut cmd = Command::new(reader_exe(root));
+        hide_window(&mut cmd);
+        let result = cmd
             .arg("--piece-details")
             .arg(&item.path)
             .arg(if item.piece == Piece::Steel {
@@ -477,6 +629,15 @@ pub fn inspect(root: &Path, path: PathBuf) -> Result<Input, String> {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn hair_only_on_selected_heads(){
+        let rows=[json!({"id":"a","convert":true,"slot":"Head","shared":"h"}),json!({"id":"b","convert":true,"slot":"Head","shared":"h"}),json!({"id":"c","convert":true,"slot":"Legs"})];
+        let ids=["a".into(),"b".into(),"c".into()];
+        assert!(validate_hair(&rows,&ids,&ids[..2]).is_ok());
+        assert!(validate_hair(&rows,&ids,&ids[..1]).is_err());
+        assert!(validate_hair(&rows,&ids,&ids[2..]).is_err());
+        assert!(validate_hair(&rows,&ids[2..],&ids[..2]).is_err());
+    }
     #[test]
     fn data_only() {
         assert!(valid_pack(PROFILE.as_bytes()));
@@ -517,6 +678,8 @@ mod checks {
             &ids,
             "",
             &[],
+            &[],
+            None,
             |pct, label| {
                 assert!(pct >= last && !label.is_empty());
                 last = pct;

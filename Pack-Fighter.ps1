@@ -1,5 +1,5 @@
-param([Parameter(Mandatory)][string]$TrioMember,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods,
-      [ValidateSet('AddOn','Standalone')][string]$Mode='AddOn')
+param([Parameter(Mandatory)][string]$TrioMember,[string]$LicenseTxt,[string]$NoticeFingerprint,[switch]$WithInstalledMods,[switch]$DonorOnly,
+      [ValidateSet('AddOn','Standalone','LegacyShader')][string]$Mode='Standalone')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/Notices.ps1"
 . "$PSScriptRoot/Platforms.ps1"
@@ -13,7 +13,15 @@ $exe="$PWD/Reader/bin/Release/net10.0/JbmArmour.exe"
 $rt="$PWD/Tools/retoc/retoc.exe"
 if((Get-FileHash -LiteralPath $rt).Hash -ne 'A145F3557EC60B163ED1B78B2F380232D2753FA30350C8013C98E171DB3AE7E7'){throw 'Unexpected retoc version'}
 . "$PSScriptRoot/Fighter-Source.ps1"
-$standalone=$Mode -eq 'Standalone'
+if($Mode -eq 'Standalone'){
+    if(Test-Path -LiteralPath $TrioMember -PathType Container){
+        $TrioMember=Join-Path $TrioMember 'paks/TikoOSRS_FighterTorso/TikoOSRS_FighterTorso.utoc'
+    }
+    & ./Pack-Batch.ps1 -FighterOnly -ZipPath $TrioMember -Mode MeshOnly -LicenseTxt $LicenseTxt -NoticeFingerprint $NoticeFingerprint -WithInstalledMods:$WithInstalledMods
+    return
+}
+$standalone=$Mode -eq 'LegacyShader'
+if($standalone){$Mode='Standalone'}
 $moduleId=if($standalone){'JACFighterStandalone'}else{'JACFighter'}
 $version='0.4.0-private'
 $id=[guid]::NewGuid().ToString('N')
@@ -153,6 +161,7 @@ $rows=@(foreach($file in Get-ChildItem -LiteralPath $mod -File -Recurse |Sort-Ob
     [ordered]@{Path=[IO.Path]::GetRelativePath($mod,$file.FullName).Replace('\','/');Bytes=$file.Length;SHA256=(Get-FileHash -LiteralPath $file.FullName).Hash}
 })
 if($rows.Count -ne ($fileCount + 1 + $review.files.Count)){throw 'Unexpected runtime files'}
+if($DonorOnly){return}
 $zipPath="$job/$moduleId-$version.zip"
 $zip=[IO.Compression.ZipFile]::Open($zipPath,'Create')
 try{
