@@ -11,13 +11,15 @@ use crate::io_glb;
 use crate::jbm_config::{ArmorSlot, COMMON_COLOR_PARAMS};
 use crate::jbm_morphs::{self, VanillaArmorEntry};
 use crate::math::Vec3;
+use crate::mcp_bridge::{self, DEFAULT_MCP_PORT, LiveBridgeRequest, LiveMcpBridge};
 use crate::mesh::{ArmorWorkspace, Mesh3D, SculptMode, brush_falloff, parse_jbm3};
 use crate::renderer::{
     Camera, LightPreset, RenderMeshInput, StudioGpuState, StudioLighting, ViewportCallback,
     build_render_input,
 };
 use crate::runtime;
-use crate::smart_fit;
+use crate::scripting::{self, FitScript};
+use crate::smart_fit::{self, FitDiagnostics, FitStyle};
 use crate::updater::{self, AppUpdateInfo, MorphSyncResult, RsdwSyncResult, StudioConfig};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use serde_json::{Value, json};
@@ -69,6 +71,7 @@ enum InspectorTab {
     Morphs,
     ShadersJbm,
     Export,
+    ScriptMcp,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -188,11 +191,25 @@ pub struct StudioApp {
     magnet_snap: bool,
     hover_armor_idx: Option<usize>,
 
-    // Advanced Form Shape (body-hugging conform) parameters
+    // Advanced Form Shape (body-hugging conform) + ARAP Anti-Warp + Fit Scorecard
+    fit_style: FitStyle,
+    arap_rigidity: f32,
+    arap_iters: usize,
+    last_diagnostics: Option<FitDiagnostics>,
     form_clearance_cm: f32,
     form_strength: f32,
     form_max_pull_cm: f32,
     form_preserve_details: f32,
+
+    // Embedded Scripting Engine & Live MCP Bridge (127.0.0.1:47832)
+    mcp_bridge: Option<LiveMcpBridge>,
+    mcp_tx: mpsc::Sender<LiveBridgeRequest>,
+    mcp_rx: mpsc::Receiver<LiveBridgeRequest>,
+    mcp_port: u16,
+    mcp_log: Vec<String>,
+    builtin_scripts: Vec<FitScript>,
+    selected_script_idx: usize,
+    script_editor_text: String,
 
     // Plane cut tool
     plane_cut_preview: bool,
@@ -252,6 +269,12 @@ impl StudioApp {
         let mut animations = AnimationClip::built_ins();
         animations.extend(load_archived_animations_dir(&updater::animations_dir()));
         let (tx, rx) = mpsc::channel();
+        let (mcp_tx, mcp_rx) = mpsc::channel();
+        let builtin_scripts = scripting::builtin_scripts();
+        let script_editor_text = builtin_scripts
+            .first()
+            .and_then(|s| serde_json::to_string_pretty(s).ok())
+            .unwrap_or_default();
         let mut app = Self {
             root,
             tx,
@@ -312,10 +335,22 @@ impl StudioApp {
             move_whole_set: false,
             magnet_snap: false,
             hover_armor_idx: None,
-            form_clearance_cm: 0.60,
+            fit_style: FitStyle::Balanced,
+            arap_rigidity: 0.68,
+            arap_iters: 4,
+            last_diagnostics: None,
+            form_clearance_cm: 0.55,
             form_strength: 0.85,
             form_max_pull_cm: 14.0,
-            form_preserve_details: 0.80,
+            form_preserve_details: 0.88,
+            mcp_bridge: None,
+            mcp_tx,
+            mcp_rx,
+            mcp_port: DEFAULT_MCP_PORT,
+            mcp_log: Vec::new(),
+            builtin_scripts,
+            selected_script_idx: 0,
+            script_editor_text,
             plane_cut_preview: false,
             plane_cut_axis: 2,
             plane_cut_pos: 100.0,
@@ -632,12 +667,13 @@ impl StudioApp {
         let Some(anchor) = self.armor_set.active().map(|c| c.anchor) else { return; };
         let sex = self.body_mode.sex();
         let jbm_f = self.body_mode.is_jbm_f();
+        let style = self.fit_style;
         let body_opt = self.active_body().cloned();
         let head_opt = self.active_head().cloned();
 
         if let Some(ref body) = body_opt {
             let res = self.armor_set.active_mut().map(|comp| {
-                let rep = smart_fit::smart_fit_to_body(
+                let rep = smart_fit::smart_fit_to_body_styled(
                     &mut comp.workspace,
                     body,
                     head_opt.as_ref(),
@@ -646,6 +682,7 @@ impl StudioApp {
                     jbm_f,
                     &self.sliders,
                     self.form_clearance_cm,
+                    style,
                     true,
                 );
                 if rep.flipped_upright {
@@ -654,14 +691,16 @@ impl StudioApp {
                 (comp.name.clone(), rep)
             });
             if let Some((cname, rep)) = res {
+                let score = rep.diagnostics.fit_score;
+                let clip = rep.diagnostics.clipping_pct;
+                let warp = rep.diagnostics.mean_stretch_pct;
+                self.last_diagnostics = Some(rep.diagnostics);
                 self.skin_cache.clear();
                 self.frame_anchor(anchor);
                 self.set_status(
                     format!(
-                        "Smart-Fitted '{cname}' -> {} (yaw {:.0}°, pushed {} verts, {} M429/M438 morphs).",
-                        anchor.label(),
-                        rep.yaw_deg,
-                        rep.pushed_verts,
+                        "Smart-Fitted '{cname}' ({}) · Score {score:.0}/100 · Clip {clip:.1}% · Warp {warp:.1}% · {} morphs.",
+                        style.label(),
                         rep.morphs_projected
                     ),
                     false,
@@ -692,18 +731,20 @@ impl StudioApp {
         }
         let sex = self.body_mode.sex();
         let jbm_f = self.body_mode.is_jbm_f();
+        let style = self.fit_style;
         let Some(body) = self.active_body().cloned() else {
             self.set_status("Character body model is still loading.", true);
             return;
         };
         let head = self.active_head().cloned();
         let mut fitted = 0usize;
-        let mut total_pushed = 0usize;
+        let mut score_sum = 0.0f32;
+        let mut last_diag = None;
         for comp in &mut self.armor_set.components {
             if !comp.visible {
                 continue;
             }
-            let rep = smart_fit::smart_fit_to_body(
+            let rep = smart_fit::smart_fit_to_body_styled(
                 &mut comp.workspace,
                 &body,
                 head.as_ref(),
@@ -712,21 +753,331 @@ impl StudioApp {
                 jbm_f,
                 &self.sliders,
                 self.form_clearance_cm,
+                style,
                 true,
             );
             if rep.flipped_upright {
                 comp.flipped_yz = !comp.flipped_yz;
             }
-            total_pushed += rep.pushed_verts;
+            score_sum += rep.diagnostics.fit_score;
+            last_diag = Some(rep.diagnostics);
             fitted += 1;
         }
+        self.last_diagnostics = last_diag;
         self.skin_cache.clear();
         self.camera.frame("full");
         self.camera_preset_label = "Full";
+        let avg_score = score_sum / fitted.max(1) as f32;
         self.set_status(
-            format!("Smart-Fitted entire set ({fitted} pieces, {total_pushed} vertices conformed/cleared, M429/M438 morphs projected)."),
+            format!("Smart-Fitted entire set ({fitted} pcs, {}) · Avg Fit Score {avg_score:.0}/100.", style.label()),
             false,
         );
+    }
+
+    fn measure_active_diagnostics(&mut self) {
+        let Some(comp) = self.armor_set.active() else {
+            self.last_diagnostics = None;
+            return;
+        };
+        let ref_m = if comp.anchor == BodyAnchor::Head {
+            self.active_head().or_else(|| self.active_body())
+        } else {
+            self.active_body()
+        };
+        self.last_diagnostics = ref_m.map(|b| smart_fit::evaluate_fit_diagnostics(&comp.workspace.mesh, b));
+    }
+
+    fn run_arap_conform_active(&mut self) {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(anchor) = self.armor_set.active().map(|c| c.anchor) else { return; };
+        let ref_body = if anchor == BodyAnchor::Head {
+            self.active_head().or_else(|| self.active_body()).cloned()
+        } else {
+            self.active_body().cloned()
+        };
+        let Some(body) = ref_body else {
+            self.set_status("Character body model is still loading.", true);
+            return;
+        };
+        let morph_body = self.active_body().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let target = self.edit_target.clone();
+        let (clr, rig, cstr, det, iters) = (
+            self.form_clearance_cm,
+            self.arap_rigidity,
+            self.form_strength,
+            self.form_preserve_details,
+            self.arap_iters,
+        );
+        let res = self.armor_set.active_mut().map(|c| {
+            c.workspace.push_undo();
+            let moved = smart_fit::apply_arap_warp_free_conform(&mut c.workspace, &body, &target, clr, rig, cstr, det, iters);
+            if target == "neutral" {
+                if let Some(ref mb) = morph_body {
+                    c.workspace.project_jbm_morphs_from_body(mb, sex);
+                }
+            }
+            c.workspace.evaluate(jbm_f, &self.sliders, true);
+            let diag = smart_fit::evaluate_fit_diagnostics(&c.workspace.mesh, &body);
+            (moved, diag)
+        });
+        if let Some((moved, diag)) = res {
+            self.skin_cache.clear();
+            self.set_status(
+                format!(
+                    "ARAP Anti-Warp Conform moved {moved} verts · Score {:.0}/100 · Clip {:.1}% · Warp {:.1}%.",
+                    diag.fit_score, diag.clipping_pct, diag.mean_stretch_pct
+                ),
+                false,
+            );
+            self.last_diagnostics = Some(diag);
+        }
+    }
+
+    fn execute_live_mcp_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
+        match name {
+            "studio_get_state" => {
+                let body = self.active_body();
+                let head = self.active_head();
+                let comps: Vec<Value> = self
+                    .armor_set
+                    .components
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let ref_m = if c.anchor == BodyAnchor::Head { head.or(body) } else { body };
+                        let diag = ref_m.map(|b| smart_fit::evaluate_fit_diagnostics(&c.workspace.mesh, b));
+                        json!({
+                            "index": i,
+                            "name": c.name,
+                            "set_group": c.set_group,
+                            "anchor": c.anchor.label(),
+                            "visible": c.visible,
+                            "tris": c.workspace.mesh.active_tri_count(),
+                            "morphs": c.workspace.mesh.morphs.len(),
+                            "diagnostics": diag,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "mode": "live_gui",
+                    "body_mode": match self.body_mode {
+                        BodyMode::VanillaFemale => "vanilla_female",
+                        BodyMode::JbmFemale => "jbm_female",
+                        BodyMode::VanillaMale => "vanilla_male",
+                    },
+                    "bodies_loaded": self.active_body().is_some(),
+                    "active_index": self.armor_set.active_idx,
+                    "components": comps,
+                }))
+            }
+            "studio_import_mesh" => {
+                let p = PathBuf::from(args["path"].as_str().ok_or("Missing 'path'")?);
+                if !p.is_file() {
+                    return Err(format!("File not found: {}", p.display()));
+                }
+                self.handle_dropped_path(p);
+                self.measure_active_diagnostics();
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
+            }
+            "studio_select_piece" => {
+                if let Some(i) = args["index"].as_u64() {
+                    if (i as usize) < self.armor_set.components.len() {
+                        self.armor_set.active_idx = Some(i as usize);
+                    } else {
+                        return Err(format!("Component index {i} out of range"));
+                    }
+                } else if let Some(n) = args["name"].as_str() {
+                    let q = n.to_ascii_lowercase();
+                    let found = self.armor_set.components.iter().position(|c| c.name.to_ascii_lowercase().contains(&q));
+                    if let Some(i) = found {
+                        self.armor_set.active_idx = Some(i);
+                    } else {
+                        return Err(format!("No component matching '{n}'"));
+                    }
+                }
+                if let Some(a_str) = args["anchor"].as_str() {
+                    if let Some(anchor) = mcp_bridge::parse_anchor_name(a_str) {
+                        if let Some(c) = self.armor_set.active_mut() {
+                            c.anchor = anchor;
+                            c.workspace.config.slot = anchor.default_slot();
+                        }
+                    }
+                }
+                self.measure_active_diagnostics();
+                Ok(json!({ "active_index": self.armor_set.active_idx, "diagnostics": self.last_diagnostics }))
+            }
+            "studio_split_parts" => {
+                self.split_active_into_parts();
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
+            }
+            "studio_transform_piece" => {
+                let jbm_f = self.body_mode.is_jbm_f();
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece")?;
+                ws.push_undo();
+                if let Some(arr) = args["translate"].as_array().filter(|a| a.len() == 3) {
+                    ws.neutral.translate = [arr[0].as_f64().unwrap_or(0.0) as f32, arr[1].as_f64().unwrap_or(0.0) as f32, arr[2].as_f64().unwrap_or(0.0) as f32];
+                }
+                if let Some(arr) = args["rotate_deg"].as_array().filter(|a| a.len() == 3) {
+                    ws.neutral.rotate_deg = [arr[0].as_f64().unwrap_or(0.0) as f32, arr[1].as_f64().unwrap_or(0.0) as f32, arr[2].as_f64().unwrap_or(0.0) as f32];
+                }
+                if let Some(arr) = args["scale"].as_array().filter(|a| a.len() == 3) {
+                    ws.neutral.scale = [arr[0].as_f64().unwrap_or(1.0) as f32, arr[1].as_f64().unwrap_or(1.0) as f32, arr[2].as_f64().unwrap_or(1.0) as f32];
+                }
+                if let Some(inf) = args["inflate"].as_f64() {
+                    ws.neutral.inflate = inf as f32;
+                }
+                ws.evaluate(jbm_f, &self.sliders, true);
+                self.measure_active_diagnostics();
+                Ok(json!({ "ok": true, "diagnostics": self.last_diagnostics }))
+            }
+            "studio_smart_fit" => {
+                if let Some(st) = args["style"].as_str() {
+                    self.fit_style = FitStyle::from_str(st);
+                }
+                if let Some(clr) = args["clearance_cm"].as_f64() {
+                    self.form_clearance_cm = (clr as f32).clamp(0.15, 3.0);
+                }
+                if args["fit_all"].as_bool().unwrap_or(false) {
+                    self.smart_fit_entire_set();
+                } else {
+                    self.auto_fit_active_component();
+                }
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
+            }
+            "studio_conform_arap" => {
+                let clr = args["clearance_cm"].as_f64().unwrap_or(self.form_clearance_cm as f64) as f32;
+                let rig = args["rigidity"].as_f64().unwrap_or(self.arap_rigidity as f64) as f32;
+                let cstr = args["conform_strength"].as_f64().unwrap_or(self.form_strength as f64) as f32;
+                let det = args["preserve_details"].as_f64().unwrap_or(self.form_preserve_details as f64) as f32;
+                let iters = args["iterations"].as_u64().unwrap_or(self.arap_iters as u64) as usize;
+                let fit_all = args["fit_all"].as_bool().unwrap_or(false);
+                self.form_clearance_cm = clr.clamp(0.15, 3.0);
+                self.arap_rigidity = rig.clamp(0.10, 0.98);
+                self.form_strength = cstr.clamp(0.0, 1.0);
+                self.form_preserve_details = det.clamp(0.0, 1.0);
+                self.arap_iters = iters.clamp(1, 8);
+                if fit_all {
+                    let Some(body) = self.active_body().cloned() else {
+                        return Err("Body model not loaded yet".into());
+                    };
+                    let head = self.active_head().cloned();
+                    let jbm_f = self.body_mode.is_jbm_f();
+                    let sex = self.body_mode.sex();
+                    for comp in &mut self.armor_set.components {
+                        if !comp.visible { continue; }
+                        let ref_m = if comp.anchor == BodyAnchor::Head { head.as_ref().unwrap_or(&body) } else { &body };
+                        comp.workspace.push_undo();
+                        smart_fit::apply_arap_warp_free_conform(&mut comp.workspace, ref_m, "neutral", clr, rig, cstr, det, iters);
+                        comp.workspace.project_jbm_morphs_from_body(&body, sex);
+                        comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                    }
+                    self.measure_active_diagnostics();
+                } else {
+                    self.run_arap_conform_active();
+                }
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
+            }
+            "studio_set_morphs" => {
+                if let Some(bm) = args["body_mode"].as_str() {
+                    self.body_mode = match bm.to_ascii_lowercase().as_str() {
+                        "vanilla_male" | "male" => BodyMode::VanillaMale,
+                        "vanilla_female" => BodyMode::VanillaFemale,
+                        _ => BodyMode::JbmFemale,
+                    };
+                }
+                if let Some(preset) = args["preset"].as_str() {
+                    mcp_bridge::apply_morph_preset_map(&mut self.sliders, preset);
+                }
+                if let Some(obj) = args["sliders"].as_object() {
+                    for (k, v) in obj {
+                        if let Some(f) = v.as_f64() {
+                            self.sliders.insert(k.clone(), f as f32);
+                        }
+                    }
+                }
+                self.refresh_body_deform();
+                self.refresh_armor_deform(true);
+                self.measure_active_diagnostics();
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
+            }
+            "studio_set_view" => {
+                if let Some(bm) = args["body_mode"].as_str() {
+                    self.body_mode = match bm.to_ascii_lowercase().as_str() {
+                        "vanilla_male" | "male" => BodyMode::VanillaMale,
+                        "vanilla_female" => BodyMode::VanillaFemale,
+                        _ => BodyMode::JbmFemale,
+                    };
+                    self.refresh_body_deform();
+                    self.refresh_armor_deform(true);
+                }
+                if let Some(cam) = args["camera"].as_str() {
+                    self.camera.frame(cam);
+                    self.camera_preset_label = match cam {
+                        "torso" => "Torso",
+                        "head" => "Head",
+                        "legs" => "Legs",
+                        "front" => "Front",
+                        "back" => "Back",
+                        "side" => "Side",
+                        _ => "Full",
+                    };
+                }
+                if let Some(b) = args["highlight"].as_bool() { self.show_highlight = b; }
+                if let Some(b) = args["stretch_map"].as_bool() { self.show_stretch_map = b; }
+                if let Some(b) = args["outline"].as_bool() { self.show_outline = b; }
+                if let Some(b) = args["skeleton"].as_bool() { self.show_skeleton = b; }
+                Ok(json!({ "ok": true }))
+            }
+            "studio_run_script" => {
+                let script: FitScript = if let Some(p) = args["path"].as_str() {
+                    scripting::load_script_file(Path::new(p))?
+                } else if let Some(obj) = args.get("script") {
+                    serde_json::from_value(obj.clone()).map_err(|e| format!("Invalid script: {e}"))?
+                } else {
+                    return Err("Provide 'script' or 'path'".into());
+                };
+                self.run_fit_script(&script)
+            }
+            "studio_export" => {
+                let out_path = PathBuf::from(args["out_path"].as_str().ok_or("Missing 'out_path'")?);
+                let sidecar = args["sidecar_textures"].as_bool().unwrap_or(true);
+                let ws = self.armor_set.active().map(|c| &c.workspace).ok_or("No active piece to export")?;
+                let (nv, nt, nm) = io_glb::export_glb_and_config(ws, &out_path)?;
+                let mut tex_n = 0usize;
+                if sidecar {
+                    if let Some(dir) = out_path.parent() {
+                        let stem = out_path.file_stem().unwrap_or_default().to_string_lossy();
+                        tex_n = export_workspace_textures(ws, dir, &stem);
+                    }
+                }
+                Ok(json!({ "exported": out_path.display().to_string(), "verts": nv, "tris": nt, "morphs": nm, "textures": tex_n }))
+            }
+            other => Err(format!("Unknown MCP tool '{other}'")),
+        }
+    }
+
+    fn run_fit_script(&mut self, script: &FitScript) -> Result<Value, String> {
+        let mut logs = Vec::new();
+        for (idx, step) in script.steps.iter().enumerate() {
+            let (tname, targs) = mcp_bridge::script_step_to_tool(step);
+            self.execute_live_mcp_tool(tname, targs)
+                .map_err(|e| format!("Step {} ({tname}) failed: {e}", idx + 1))?;
+            let line = format!("[{}/{}] {} -> ok", idx + 1, script.steps.len(), tname);
+            logs.push(line.clone());
+            self.mcp_log.push(line);
+        }
+        if self.mcp_log.len() > 40 {
+            let drain = self.mcp_log.len() - 40;
+            self.mcp_log.drain(..drain);
+        }
+        self.measure_active_diagnostics();
+        let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
+        self.set_status(format!("Ran script '{}' ({} steps completed).", script.name, script.steps.len()), false);
+        Ok(json!({ "script": script.name, "steps_ok": logs.len(), "logs": logs, "state": state }))
     }
 
     fn split_active_into_parts(&mut self) {
@@ -836,6 +1187,19 @@ impl StudioApp {
 
         if fname.to_ascii_lowercase().ends_with(".jbmanim.json") {
             self.import_animation_file(&path);
+            return;
+        }
+        if fname.to_ascii_lowercase().ends_with(".jbmscript.json") {
+            match scripting::load_script_file(&path) {
+                Ok(sc) => {
+                    self.script_editor_text = serde_json::to_string_pretty(&sc).unwrap_or_default();
+                    self.inspector = InspectorTab::ScriptMcp;
+                    if let Err(e) = self.run_fit_script(&sc) {
+                        self.set_status(e, true);
+                    }
+                }
+                Err(e) => self.set_status(e, true),
+            }
             return;
         }
         if fname.to_ascii_lowercase().ends_with(".jbmset.json") {
@@ -1399,6 +1763,22 @@ impl StudioApp {
                 }
             }
         }
+        // Process any incoming live MCP Bridge requests (from Antigravity / Claude / Cursor / Python!)
+        while let Ok(req) = self.mcp_rx.try_recv() {
+            any = true;
+            let tname = req.tool_name.clone();
+            let res = self.execute_live_mcp_tool(&req.tool_name, req.args);
+            let summary = match &res {
+                Ok(_) => format!("MCP {tname} -> OK"),
+                Err(e) => format!("MCP {tname} -> ERR: {e}"),
+            };
+            self.mcp_log.push(summary);
+            if self.mcp_log.len() > 40 {
+                let drain = self.mcp_log.len() - 40;
+                self.mcp_log.drain(..drain);
+            }
+            let _ = req.reply_tx.send(res);
+        }
         if any || self.busy || self.bodies_loading || self.armor_loading || self.update_checking || self.morphs_syncing || self.rsdw_syncing {
             ctx.request_repaint();
         }
@@ -1797,17 +2177,18 @@ impl StudioApp {
             .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::same(11)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for (t, label) in [
-                        (InspectorTab::TransformCut, "1. Fit"),
-                        (InspectorTab::Sculpt, "2. Sculpt"),
-                        (InspectorTab::Morphs, "3. Morphs"),
-                        (InspectorTab::ShadersJbm, "4. Colors"),
-                        (InspectorTab::Export, "5. Export"),
+                        (InspectorTab::TransformCut, "Fit"),
+                        (InspectorTab::Sculpt, "Sculpt"),
+                        (InspectorTab::Morphs, "Morphs"),
+                        (InspectorTab::ShadersJbm, "Colors"),
+                        (InspectorTab::Export, "Export"),
+                        (InspectorTab::ScriptMcp, "Script/MCP"),
                     ] {
                         let active = self.inspector == t;
                         if ui
-                            .selectable_label(active, RichText::new(label).size(11.8).strong().color(if active { Color32::WHITE } else { MUTED }))
+                            .selectable_label(active, RichText::new(label).size(11.4).strong().color(if active { Color32::WHITE } else { MUTED }))
                             .clicked()
                         {
                             self.inspector = t;
@@ -1823,6 +2204,7 @@ impl StudioApp {
                     InspectorTab::Morphs => self.ui_tab_morphs(ui),
                     InspectorTab::ShadersJbm => self.ui_tab_shaders_jbm(ui),
                     InspectorTab::Export => self.ui_tab_export(ui),
+                    InspectorTab::ScriptMcp => self.ui_tab_script_mcp(ui),
                 });
             });
 
@@ -3071,13 +3453,27 @@ impl StudioApp {
                         }
                     });
                 }
-                ui.add_space(5.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Style:").size(11.0).color(MUTED));
+                    for &st in FitStyle::ALL {
+                        let short = match st {
+                            FitStyle::Balanced => "Balanced",
+                            FitStyle::RigidPlate => "Rigid Plate",
+                            FitStyle::TightCloth => "Tight Cloth",
+                        };
+                        if ui.selectable_label(self.fit_style == st, RichText::new(short).size(11.0).strong()).on_hover_text(st.label()).clicked() {
+                            self.fit_style = st;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
                 if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
-                        egui::Button::new(RichText::new("Smart Auto-Fit to Body (Orient + Conform + Morphs)").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
+                        egui::Button::new(RichText::new("Smart Auto-Fit (Slice-Cage + ARAP Anti-Warp)").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
                     )
-                    .on_hover_text("Automatically stands upright, finds best front facing, scales to body proportions, aligns to body surface, clears clipping & projects M429/M438 morphs")
+                    .on_hover_text("Auto-orients, scales, aligns 16 Z-slices to body silhouette, runs ARAP edge-preserving conform (minimizing warping!), clears clipping & projects M429/M438 morphs")
                     .clicked()
                 {
                     self.auto_fit_active_component();
@@ -3179,26 +3575,50 @@ impl StudioApp {
 
         ui.add_space(6.0);
 
-        // 1B. ADVANCED FORM SHAPE (AUTO-SEAT ARMOR ON BODY + RESTORE DETAILS)
+        // 1B. WARP-MINIMIZING ARAP CONFORM + LIVE FIT QUALITY SCORECARD
         egui::Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0, Color32::from_rgb(38, 76, 86)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                ui.label(RichText::new("FORM SHAPE (AUTO-SIT ON BODY)").color(AQUA).size(11.5).strong());
-                ui.label(RichText::new("Automatically seats loose armor snugly onto the character's contours while keeping spikes, straps, and bevels sharp.").size(11.0).color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("ARAP ANTI-WARP CONFORM & FIT SCORE").color(AQUA).size(11.2).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Measure").on_hover_text("Compute live clipping %, triangle warp %, and Fit Score").clicked() {
+                            self.measure_active_diagnostics();
+                        }
+                    });
+                });
+                if let Some(ref d) = self.last_diagnostics {
+                    ui.add_space(3.0);
+                    let score_col = if d.fit_score >= 85.0 {
+                        Color32::from_rgb(92, 232, 148)
+                    } else if d.fit_score >= 65.0 {
+                        GOLD
+                    } else {
+                        ERR_COL
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Score: {:.0}/100", d.fit_score)).size(12.2).strong().color(score_col));
+                        ui.label(RichText::new(format!("· Clip: {:.1}% · Warp: {:.1}% · Gap: {:.1}cm", d.clipping_pct, d.mean_stretch_pct, d.mean_clearance_cm)).size(10.8).color(MUTED));
+                    });
+                }
                 ui.add_space(4.0);
                 ui.add(egui::Slider::new(&mut self.form_clearance_cm, 0.15..=3.0).text("Clearance (cm)"));
-                ui.add(egui::Slider::new(&mut self.form_strength, 0.10..=1.0).text("Conform Strength"));
-                ui.add(egui::Slider::new(&mut self.form_max_pull_cm, 2.0..=30.0).text("Pull Reach (cm)"));
+                ui.add(egui::Slider::new(&mut self.arap_rigidity, 0.15..=0.95).text("Plate Rigidity"));
+                ui.add(egui::Slider::new(&mut self.form_strength, 0.05..=1.0).text("Conform Pull"));
                 ui.add(egui::Slider::new(&mut self.form_preserve_details, 0.0..=1.0).text("Preserve Details"));
                 ui.add_space(5.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(egui::Button::new(RichText::new("Form Shape to Body").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                        .add(egui::Button::new(RichText::new("ARAP Anti-Warp Conform").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                        .on_hover_text("Edge-length-preserving ARAP conform: hugs the body while minimizing polygon stretching and protecting rigid plates/spikes")
                         .clicked()
                     {
+                        self.run_arap_conform_active();
+                    }
+                    if ui.button("Form Shape").on_hover_text("Strong direct body-hugging Form Shape conform").clicked() {
                         self.run_form_shape_active();
                     }
                     if ui.button("Restore Details").on_hover_text("Pop original crisp buckles, ridges, and bevels back onto the conformed shape").clicked() {
@@ -3975,6 +4395,175 @@ impl StudioApp {
                     }
                 }
             });
+    }
+
+    fn ui_tab_script_mcp(&mut self, ui: &mut egui::Ui) {
+        // A. LIVE MCP SERVER BRIDGE (Connect Antigravity, Claude, Cursor, Codex, or Python live to the 3D Viewport!)
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, if self.mcp_bridge.is_some() { AQUA } else { Color32::from_rgb(38, 68, 92) }))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("LIVE MCP BRIDGE (JSON-RPC 2.0)").color(AQUA).size(11.3).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (lbl, col) = if self.mcp_bridge.is_some() {
+                            ("LIVE", Color32::from_rgb(92, 232, 148))
+                        } else {
+                            ("OFF", MUTED)
+                        };
+                        ui.label(RichText::new(lbl).size(10.8).strong().color(col));
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Exposes 11 Studio fitting & warp-analysis tools over localhost (127.0.0.1:{}/mcp) and stdio (--mcp) so AI agents or scripts can auto-fit, measure warp/clipping, and conform armor live.",
+                        self.mcp_port
+                    ))
+                    .size(10.8)
+                    .color(MUTED),
+                );
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if self.mcp_bridge.is_none() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Start Live MCP Bridge").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                            .clicked()
+                        {
+                            let ctx_wake = ui.ctx().clone();
+                            match LiveMcpBridge::start(
+                                self.mcp_port,
+                                self.mcp_tx.clone(),
+                                Box::new(move || ctx_wake.request_repaint()),
+                            ) {
+                                Ok(b) => {
+                                    let p = b.port;
+                                    self.mcp_bridge = Some(b);
+                                    self.mcp_log.push(format!("Bridge listening on http://127.0.0.1:{p}/mcp"));
+                                    self.set_status(format!("Live MCP Bridge active on 127.0.0.1:{p}/mcp (or run with --mcp)."), false);
+                                }
+                                Err(e) => self.set_status(e, true),
+                            }
+                        }
+                    } else if ui.button("Stop MCP Bridge").clicked() {
+                        self.mcp_bridge = None;
+                        self.mcp_log.push("Bridge stopped.".into());
+                        self.set_status("Stopped Live MCP Bridge.", false);
+                    }
+                    if ui
+                        .button("Copy MCP Config")
+                        .on_hover_text("Copy mcpServers JSON config for Antigravity, Claude Desktop, Cursor, or Codex")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(mcp_bridge::mcp_client_config_snippet());
+                        self.set_status("Copied MCP server config JSON to clipboard!", false);
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // B. EMBEDDED FITTING SCRIPTS & PRESET RECIPES (.jbmscript.json)
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, Color32::from_rgb(38, 68, 92)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(RichText::new("SMART FITTING SCRIPTS (.jbmscript.json)").color(GOLD).size(11.3).strong());
+                ui.add_space(4.0);
+                let mut picked_preset: Option<usize> = None;
+                for (i, sc) in self.builtin_scripts.iter().enumerate() {
+                    if ui
+                        .selectable_label(self.selected_script_idx == i, RichText::new(&sc.name).size(11.2).strong())
+                        .on_hover_text(&sc.description)
+                        .clicked()
+                    {
+                        picked_preset = Some(i);
+                    }
+                }
+                if let Some(i) = picked_preset {
+                    self.selected_script_idx = i;
+                    if let Ok(txt) = serde_json::to_string_pretty(&self.builtin_scripts[i]) {
+                        self.script_editor_text = txt;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("▶ Run Script").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                        .clicked()
+                    {
+                        match scripting::parse_script_json(&self.script_editor_text) {
+                            Ok(sc) => {
+                                if let Err(e) = self.run_fit_script(&sc) {
+                                    self.set_status(e, true);
+                                }
+                            }
+                            Err(e) => self.set_status(e, true),
+                        }
+                    }
+                    if ui.small_button("Load").on_hover_text("Load a .jbmscript.json recipe").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("JBM Fit Script", &["json"]).pick_file() {
+                            match scripting::load_script_file(&p) {
+                                Ok(sc) => {
+                                    self.script_editor_text = serde_json::to_string_pretty(&sc).unwrap_or_default();
+                                    self.set_status(format!("Loaded script '{}'.", sc.name), false);
+                                }
+                                Err(e) => self.set_status(e, true),
+                            }
+                        }
+                    }
+                    if ui.small_button("Save").on_hover_text("Save current script as .jbmscript.json").clicked() {
+                        if let Ok(sc) = scripting::parse_script_json(&self.script_editor_text) {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_file_name(format!("{}.jbmscript.json", sc.name.replace(' ', "_")))
+                                .add_filter("JBM Fit Script", &["json"])
+                                .save_file()
+                            {
+                                match scripting::save_script_file(&sc, &p) {
+                                    Ok(()) => self.set_status("Saved fitting script.", false),
+                                    Err(e) => self.set_status(e, true),
+                                }
+                            }
+                        } else {
+                            self.set_status("Fix JSON syntax errors before saving.", true);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("script_ed_scroll").max_height(175.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.script_editor_text)
+                            .code_editor()
+                            .desired_width(ui.available_width())
+                            .desired_rows(9),
+                    );
+                });
+            });
+
+        if !self.mcp_log.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgb(13, 24, 36))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("BRIDGE & SCRIPT LOG").color(MUTED).size(10.5).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear").clicked() {
+                                self.mcp_log.clear();
+                            }
+                        });
+                    });
+                    for line in self.mcp_log.iter().rev().take(8) {
+                        ui.label(RichText::new(line).size(10.5).color(AQUA));
+                    }
+                });
+        }
     }
 
     fn ui_mod_converter(&mut self, ui: &mut egui::Ui) {

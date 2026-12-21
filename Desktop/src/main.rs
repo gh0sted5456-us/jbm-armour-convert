@@ -9,9 +9,11 @@ mod io_glb;
 mod jbm_config;
 mod jbm_morphs;
 mod math;
+mod mcp_bridge;
 mod mesh;
 mod renderer;
 mod runtime;
+mod scripting;
 mod smart_fit;
 mod updater;
 
@@ -29,7 +31,13 @@ fn is_cli_flag(flag: &str) -> bool {
 
 fn main() {
     if let Err(e) = start() {
-        if is_ui_check() || is_cli_flag("--verify-portable") || is_cli_flag("--install") || is_cli_flag("--uninstall") {
+        if is_ui_check()
+            || is_cli_flag("--verify-portable")
+            || is_cli_flag("--install")
+            || is_cli_flag("--uninstall")
+            || is_cli_flag("--mcp")
+            || is_cli_flag("--run-script")
+        {
             eprintln!("{e}");
             std::process::exit(7);
         }
@@ -77,6 +85,20 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         updater::uninstall_self()?;
         println!("Uninstalled JBM Armour Studio shortcuts and registration.");
         return Ok(());
+    }
+    if is_cli_flag("--mcp") {
+        let port = env::args()
+            .skip_while(|a| a != "--port")
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(mcp_bridge::DEFAULT_MCP_PORT);
+        return mcp_bridge::run_stdio_mcp_server(port);
+    }
+    if is_cli_flag("--run-script") {
+        let p = env::args_os()
+            .nth(2)
+            .ok_or("Usage: --run-script <path-to-script.jbmscript.json>")?;
+        return mcp_bridge::run_cli_script(std::path::Path::new(&p));
     }
 
     let root = runtime::prepare()?;
