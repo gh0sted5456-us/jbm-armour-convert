@@ -3,6 +3,7 @@ mod animation;
 mod app;
 mod armor_set;
 mod bvh;
+mod cmd_console;
 mod conversion;
 mod io_fbx;
 mod io_glb;
@@ -11,6 +12,7 @@ mod jbm_morphs;
 mod math;
 mod mcp_bridge;
 mod mesh;
+mod project;
 mod renderer;
 mod runtime;
 mod scripting;
@@ -37,6 +39,7 @@ fn main() {
             || is_cli_flag("--uninstall")
             || is_cli_flag("--mcp")
             || is_cli_flag("--run-script")
+            || is_cli_flag("--cmd")
         {
             eprintln!("{e}");
             std::process::exit(7);
@@ -99,6 +102,13 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             .nth(2)
             .ok_or("Usage: --run-script <path-to-script.jbmscript.json>")?;
         return mcp_bridge::run_cli_script(std::path::Path::new(&p));
+    }
+    if is_cli_flag("--cmd") {
+        let args: Vec<String> = env::args().skip(2).collect();
+        if args.is_empty() {
+            return Err("Usage: --cmd \"<command>\" (e.g. --cmd \"clean\" or --cmd \"help\")".into());
+        }
+        return mcp_bridge::run_cli_command(&args.join(" "), mcp_bridge::DEFAULT_MCP_PORT);
     }
 
     let root = runtime::prepare()?;

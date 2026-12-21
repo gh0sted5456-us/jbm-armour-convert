@@ -2,8 +2,9 @@ use crate::bvh::Bvh;
 use crate::jbm_config::{ArmorSlot, JbmArmorConfig, MaterialSlotConfig};
 use crate::math::{Aabb, Mat4, Vec2, Vec3};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const JBM3_MORPH_SCALE: f32 = 0.005;
 
@@ -28,7 +29,7 @@ pub struct SparseMorph {
     pub deltas: Vec<[f32; 3]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransformLayer {
     pub translate: [f32; 3],
     pub rotate_deg: [f32; 3],
@@ -241,6 +242,173 @@ impl Mesh3D {
         self.recompute_bounds();
         self.rebuild_bvh();
         self.gpu_version += 1;
+    }
+
+    /// Cleans up mesh geometry: strips cut/deleted triangles, removes degenerate/zero-area
+    /// and duplicate triangles, optionally removes tiny stray floating debris islands
+    /// (<24 tris & <1% of mesh), compacts unused vertices (remapping morphs & UVs),
+    /// recomputes smooth normals, bounds, and BVH.
+    /// Returns `(removed_tris, removed_debris_islands, removed_unused_verts)`.
+    pub fn cleanup_mesh(&mut self, remove_tiny_islands: bool) -> (usize, usize, usize) {
+        let orig_nt = self.indices.len() / 3;
+        let orig_nv = self.base_pos.len();
+        if orig_nt == 0 || orig_nv == 0 {
+            return (0, 0, 0);
+        }
+
+        // 1. Keep only non-deleted, non-degenerate, non-duplicate triangles
+        let mut seen_tris: HashSet<(u32, u32, u32)> = HashSet::with_capacity(orig_nt);
+        let mut kept_tris: Vec<usize> = Vec::with_capacity(orig_nt);
+        for t in 0..orig_nt {
+            if self.deleted_tris.get(t).copied().unwrap_or(false) {
+                continue;
+            }
+            let ia = self.indices[t * 3];
+            let ib = self.indices[t * 3 + 1];
+            let ic = self.indices[t * 3 + 2];
+            if ia == ib || ib == ic || ic == ia {
+                continue;
+            }
+            let a = self.base_pos[ia as usize];
+            let b = self.base_pos[ib as usize];
+            let c = self.base_pos[ic as usize];
+            if (b - a).cross(c - a).len_sq() < 1e-10 {
+                continue;
+            }
+            let mut key = [ia, ib, ic];
+            key.sort_unstable();
+            if !seen_tris.insert((key[0], key[1], key[2])) {
+                continue;
+            }
+            kept_tris.push(t);
+        }
+
+        // 2. Optionally prune tiny stray floating debris islands (e.g. Meshy scan artifacts)
+        let mut removed_islands = 0usize;
+        if remove_tiny_islands && kept_tris.len() > 64 {
+            // Spatially weld on 1 mm grid so UV seams don't break real armor parts
+            let mut cell_tris: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+            let quant = |p: Vec3| -> (i32, i32, i32) {
+                ((p.x * 10.0).round() as i32, (p.y * 10.0).round() as i32, (p.z * 10.0).round() as i32)
+            };
+            for (ki, &t) in kept_tris.iter().enumerate() {
+                for k in 0..3 {
+                    let p = self.base_pos[self.indices[t * 3 + k] as usize];
+                    cell_tris.entry(quant(p)).or_default().push(ki);
+                }
+            }
+            let mut visited = vec![false; kept_tris.len()];
+            let mut islands: Vec<Vec<usize>> = Vec::new();
+            let mut queue = VecDeque::new();
+            for start in 0..kept_tris.len() {
+                if visited[start] { continue; }
+                visited[start] = true;
+                queue.push_back(start);
+                let mut island = Vec::new();
+                while let Some(cur) = queue.pop_front() {
+                    island.push(cur);
+                    let t = kept_tris[cur];
+                    for k in 0..3 {
+                        let p = self.base_pos[self.indices[t * 3 + k] as usize];
+                        if let Some(nbrs) = cell_tris.get(&quant(p)) {
+                            for &nb in nbrs {
+                                if !visited[nb] {
+                                    visited[nb] = true;
+                                    queue.push_back(nb);
+                                }
+                            }
+                        }
+                    }
+                }
+                islands.push(island);
+            }
+            if islands.len() > 1 {
+                let largest = islands.iter().map(|i| i.len()).max().unwrap_or(0);
+                let min_keep = ((kept_tris.len() as f32 * 0.008) as usize).clamp(4, 24);
+                let mut keep_flag = vec![true; kept_tris.len()];
+                for isl in &islands {
+                    if isl.len() < largest && isl.len() < min_keep {
+                        removed_islands += 1;
+                        for &ki in isl {
+                            keep_flag[ki] = false;
+                        }
+                    }
+                }
+                if removed_islands > 0 {
+                    kept_tris = kept_tris
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(ki, t)| if keep_flag[ki] { Some(t) } else { None })
+                        .collect();
+                }
+            }
+        }
+
+        let removed_tris = orig_nt.saturating_sub(kept_tris.len());
+        if kept_tris.is_empty() {
+            return (0, 0, 0);
+        }
+
+        // 3. Compact vertices & remap indices, UVs, and morphs
+        let mut old_to_new: Vec<u32> = vec![u32::MAX; orig_nv];
+        let mut new_base = Vec::with_capacity(orig_nv);
+        let mut new_work = Vec::with_capacity(orig_nv);
+        let mut new_uvs = Vec::with_capacity(orig_nv);
+        let mut new_idx = Vec::with_capacity(kept_tris.len() * 3);
+        let mut new_tmat = Vec::with_capacity(kept_tris.len());
+
+        for &t in &kept_tris {
+            for k in 0..3 {
+                let ov = self.indices[t * 3 + k] as usize;
+                let nv = if old_to_new[ov] == u32::MAX {
+                    let id = new_base.len() as u32;
+                    old_to_new[ov] = id;
+                    new_base.push(self.base_pos[ov]);
+                    new_work.push(self.working_pos[ov]);
+                    new_uvs.push(self.uvs.get(ov).copied().unwrap_or(Vec2::ZERO));
+                    id
+                } else {
+                    old_to_new[ov]
+                };
+                new_idx.push(nv);
+            }
+            new_tmat.push(self.tri_materials.get(t).copied().unwrap_or(0));
+        }
+
+        let removed_verts = orig_nv.saturating_sub(new_base.len());
+        let mut new_morphs = Vec::with_capacity(self.morphs.len());
+        for m in &self.morphs {
+            let mut mi = Vec::new();
+            let mut md = Vec::new();
+            for (&ov, &d) in m.indices.iter().zip(m.deltas.iter()) {
+                if let Some(&nv) = old_to_new.get(ov as usize) {
+                    if nv != u32::MAX {
+                        mi.push(nv);
+                        md.push(d);
+                    }
+                }
+            }
+            if !mi.is_empty() {
+                new_morphs.push(SparseMorph { name: m.name.clone(), indices: mi, deltas: md });
+            }
+        }
+        let new_nt = new_idx.len() / 3;
+        self.base_pos = new_base;
+        self.working_pos = new_work;
+        self.uvs = new_uvs;
+        self.indices = new_idx;
+        self.tri_materials = new_tmat;
+        self.morph_index = new_morphs.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect();
+        self.morphs = new_morphs;
+        self.deleted_tris = vec![false; new_nt];
+        self.selected_tris = vec![false; new_nt];
+        self.base_norm = compute_smooth_normals(&self.base_pos, &self.indices, None);
+        self.working_norm = compute_smooth_normals(&self.working_pos, &self.indices, None);
+        self.neighbors = None;
+        self.recompute_bounds();
+        self.rebuild_bvh();
+        self.gpu_version += 1;
+        (removed_tris, removed_islands, removed_verts)
     }
 
     /// Creates an X-mirrored copy (L <-> R) with flipped triangle winding so normals stay outward.
@@ -1161,27 +1329,414 @@ impl ArmorWorkspace {
         idx
     }
 
-    pub fn paint_select_faces(&mut self, center: Vec3, radius: f32, select: bool, symmetry_x: bool) {
+    /// Smart Paint-Select brush:
+    /// - `smart_normal`: only paints faces oriented similarly to the surface under the cursor (`dot > 0.18`),
+    ///   preventing accidental bleed-through onto back walls or across sharp 90° armor creases.
+    /// - `same_material`: restricts painting to triangles sharing the seed triangle's material/dye slot.
+    pub fn smart_paint_select_faces(
+        &mut self,
+        center: Vec3,
+        hit_normal: Vec3,
+        seed_tri: Option<usize>,
+        radius: f32,
+        select: bool,
+        symmetry_x: bool,
+        smart_normal: bool,
+        same_material: bool,
+    ) -> usize {
         let r2 = radius * radius;
         let nt = self.mesh.indices.len() / 3;
+        let hn = hit_normal.normalize_or_zero();
+        let mir_hn = Vec3::new(-hn.x, hn.y, hn.z).normalize_or_zero();
+        let centers: Vec<(Vec3, Vec3)> = if symmetry_x {
+            vec![(center, hn), (Vec3::new(-center.x, center.y, center.z), mir_hn)]
+        } else {
+            vec![(center, hn)]
+        };
+        let seed_mat = if same_material {
+            seed_tri.and_then(|st| self.mesh.tri_materials.get(st).copied())
+        } else {
+            None
+        };
+        let mut changed = 0usize;
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] {
+                continue;
+            }
+            if let Some(sm) = seed_mat {
+                if self.mesh.tri_materials.get(t).copied().unwrap_or(0) != sm {
+                    continue;
+                }
+            }
+            let ia = self.mesh.indices[t * 3] as usize;
+            let ib = self.mesh.indices[t * 3 + 1] as usize;
+            let ic = self.mesh.indices[t * 3 + 2] as usize;
+            let pa = self.mesh.working_pos[ia];
+            let pb = self.mesh.working_pos[ib];
+            let pc = self.mesh.working_pos[ic];
+            let c = (pa + pb + pc) * (1.0 / 3.0);
+            let tri_norm = if smart_normal {
+                let fnrm = (pb - pa).cross(pc - pa).normalize_or_zero();
+                if fnrm.len_sq() > 1e-6 {
+                    fnrm
+                } else {
+                    (self.mesh.working_norm[ia] + self.mesh.working_norm[ib] + self.mesh.working_norm[ic]).normalize_or_zero()
+                }
+            } else {
+                Vec3::ZERO
+            };
+            let hit = centers.iter().any(|&(p, nref)| {
+                if (c - p).len_sq() >= r2 {
+                    return false;
+                }
+                if smart_normal && nref.len_sq() > 0.25 {
+                    tri_norm.dot(nref) > 0.18
+                } else {
+                    true
+                }
+            });
+            if hit && self.mesh.selected_tris[t] != select {
+                self.mesh.selected_tris[t] = select;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.mesh.gpu_version += 1;
+        }
+        changed
+    }
+
+    /// Flood-selects (or deselects) an entire spatially-connected sub-part/island starting from `seed_tri`!
+    /// Welds UV seams on a 1.5 mm grid so belts, buckles, pauldrons, or straps select cleanly in 1 Shift+Click.
+    pub fn select_connected_island(&mut self, seed_tri: usize, select: bool) -> usize {
+        let nt = self.mesh.indices.len() / 3;
+        if seed_tri >= nt || self.mesh.deleted_tris[seed_tri] {
+            return 0;
+        }
+        let quant = |p: Vec3| -> (i32, i32, i32) {
+            ((p.x / 0.15).round() as i32, (p.y / 0.15).round() as i32, (p.z / 0.15).round() as i32)
+        };
+        let mut cell_tris: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] { continue; }
+            for k in 0..3 {
+                let p = self.mesh.working_pos[self.mesh.indices[t * 3 + k] as usize];
+                cell_tris.entry(quant(p)).or_default().push(t);
+            }
+        }
+        let mut visited = vec![false; nt];
+        let mut queue = VecDeque::new();
+        visited[seed_tri] = true;
+        queue.push_back(seed_tri);
+        let mut count = 0usize;
+        while let Some(t) = queue.pop_front() {
+            if self.mesh.selected_tris[t] != select {
+                self.mesh.selected_tris[t] = select;
+                count += 1;
+            }
+            for k in 0..3 {
+                let p = self.mesh.working_pos[self.mesh.indices[t * 3 + k] as usize];
+                if let Some(nbrs) = cell_tris.get(&quant(p)) {
+                    for &nb in nbrs {
+                        if !visited[nb] && !self.mesh.deleted_tris[nb] {
+                            visited[nb] = true;
+                            queue.push_back(nb);
+                        }
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            self.mesh.gpu_version += 1;
+        }
+        count
+    }
+
+    /// Grows the current face selection outward by 1 triangle ring (spatially welded).
+    pub fn grow_face_selection(&mut self) -> usize {
+        let nt = self.mesh.indices.len() / 3;
+        let quant = |p: Vec3| -> (i32, i32, i32) {
+            ((p.x / 0.15).round() as i32, (p.y / 0.15).round() as i32, (p.z / 0.15).round() as i32)
+        };
+        let mut sel_cells: HashSet<(i32, i32, i32)> = HashSet::new();
+        for t in 0..nt {
+            if !self.mesh.deleted_tris[t] && self.mesh.selected_tris[t] {
+                for k in 0..3 {
+                    sel_cells.insert(quant(self.mesh.working_pos[self.mesh.indices[t * 3 + k] as usize]));
+                }
+            }
+        }
+        if sel_cells.is_empty() {
+            return 0;
+        }
+        let mut added = 0usize;
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] || self.mesh.selected_tris[t] {
+                continue;
+            }
+            if (0..3).any(|k| sel_cells.contains(&quant(self.mesh.working_pos[self.mesh.indices[t * 3 + k] as usize]))) {
+                self.mesh.selected_tris[t] = true;
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.mesh.gpu_version += 1;
+        }
+        added
+    }
+
+    pub fn invert_face_selection(&mut self) -> usize {
+        let mut count = 0usize;
+        for t in 0..self.mesh.selected_tris.len() {
+            if !self.mesh.deleted_tris[t] {
+                self.mesh.selected_tris[t] = !self.mesh.selected_tris[t];
+                if self.mesh.selected_tris[t] {
+                    count += 1;
+                }
+            } else {
+                self.mesh.selected_tris[t] = false;
+            }
+        }
+        self.mesh.gpu_version += 1;
+        count
+    }
+
+    pub fn clear_face_selection(&mut self) {
+        if self.mesh.selected_tris.iter().any(|&s| s) {
+            self.mesh.selected_tris.fill(false);
+            self.mesh.gpu_version += 1;
+        }
+    }
+
+    /// Detaches all currently painted/selected triangles into a brand-new standalone `Mesh3D`
+    /// at their exact live world positions, and hides/cuts them from this source mesh (undoable!).
+    pub fn detach_selected_as_mesh(&mut self, new_name: String) -> Option<Mesh3D> {
+        let sel_count = self.mesh.selected_tri_count();
+        if sel_count == 0 {
+            return None;
+        }
+        let nt = self.mesh.indices.len() / 3;
+        let mut old_to_new: HashMap<u32, u32> = HashMap::new();
+        let mut pos = Vec::new();
+        let mut uvs = Vec::new();
+        let mut idx = Vec::with_capacity(sel_count * 3);
+        let mut tmat = Vec::with_capacity(sel_count);
+
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] || !self.mesh.selected_tris[t] {
+                continue;
+            }
+            for k in 0..3 {
+                let ov = self.mesh.indices[t * 3 + k];
+                let nv = *old_to_new.entry(ov).or_insert_with(|| {
+                    let id = pos.len() as u32;
+                    pos.push(self.mesh.working_pos[ov as usize]);
+                    uvs.push(self.mesh.uvs.get(ov as usize).copied().unwrap_or(Vec2::ZERO));
+                    id
+                });
+                idx.push(nv);
+            }
+            tmat.push(self.mesh.tri_materials.get(t).copied().unwrap_or(0));
+        }
+        if idx.is_empty() {
+            return None;
+        }
+        self.push_undo();
+        for t in 0..nt {
+            if self.mesh.selected_tris[t] {
+                self.mesh.deleted_tris[t] = true;
+                self.mesh.selected_tris[t] = false;
+            }
+        }
+        self.mesh.rebuild_bvh();
+        self.mesh.gpu_version += 1;
+
+        let norms = compute_smooth_normals(&pos, &idx, None);
+        Some(Mesh3D::new(new_name, pos, norms, uvs, idx, tmat, self.mesh.materials.clone(), Vec::new()))
+    }
+
+    /// Bakes neutral edits into base geometry and runs `Mesh3D::cleanup_mesh`.
+    pub fn cleanup_geometry(&mut self, remove_tiny_islands: bool) -> (usize, usize, usize) {
+        self.bake_neutral_into_base();
+        let res = self.mesh.cleanup_mesh(remove_tiny_islands);
+        self.neutral = TransformLayer::default();
+        self.morph_edits.clear();
+        self.undo.clear();
+        self.redo.clear();
+        res
+    }
+
+    /// Hard-clamps vertices on `target` layer so NONE can sit inside or closer than `clearance_cm`
+    /// to the character body skin! Returns the number of vertices clamped outward.
+    pub fn clamp_layer_to_skin(
+        &mut self,
+        body: &Mesh3D,
+        target: &str,
+        clearance_cm: f32,
+        only_verts: Option<&[u32]>,
+    ) -> usize {
+        if body.bvh.is_none() {
+            return 0;
+        }
+        let cur_pos = &self.mesh.working_pos;
+        let deltas: Vec<(u32, [f32; 3])> = if let Some(verts) = only_verts {
+            verts
+                .par_iter()
+                .filter_map(|&vi| {
+                    let p = *cur_pos.get(vi as usize)?;
+                    let clamped = clamp_point_outside_body(p, body, clearance_cm)?;
+                    let d = clamped - p;
+                    if d.len_sq() > 1e-7 { Some((vi, d.to_array())) } else { None }
+                })
+                .collect()
+        } else {
+            cur_pos
+                .par_iter()
+                .enumerate()
+                .filter_map(|(i, &p)| {
+                    let clamped = clamp_point_outside_body(p, body, clearance_cm)?;
+                    let d = clamped - p;
+                    if d.len_sq() > 1e-7 { Some((i as u32, d.to_array())) } else { None }
+                })
+                .collect()
+        };
+        if deltas.is_empty() {
+            return 0;
+        }
+        let count = deltas.len();
+        let layer = self.layer_mut(target);
+        for (vi, d) in deltas {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
+        count
+    }
+
+    /// Skin-Safe Paint Brushes (`SkinClean` and `SkinPush`):
+    /// - **`SkinClean`**: Cleans/smooths bumpy or wrinkled armor AND lifts any skin-clipping verts
+    ///   outward, while strictly clamping every touched vertex at `body_skin + clearance_cm` so it
+    ///   NEVER passes inside the body! Holding `Alt` gently seats loose floating armor down toward
+    ///   the skin — stopping dead at `skin + clearance_cm`.
+    /// - **`SkinPush`**: Pushes armor smoothly outward along surface normals; holding `Alt` pushes
+    ///   armor INWARD toward the body — **hard-clamped so it NEVER goes further than the body skin
+    ///   (`body_skin + clearance_cm`)!**
+    pub fn apply_skin_safe_brush(
+        &mut self,
+        body: &Mesh3D,
+        target: &str,
+        target_scale: f32,
+        mode: SculptMode,
+        center: Vec3,
+        radius: f32,
+        strength: f32,
+        clearance_cm: f32,
+        invert: bool,
+        symmetry_x: bool,
+    ) {
+        let Some(body_bvh) = body.bvh.as_ref() else { return; };
+        let r2 = radius * radius;
         let centers = if symmetry_x {
             vec![center, Vec3::new(-center.x, center.y, center.z)]
         } else {
             vec![center]
         };
-        for t in 0..nt {
-            if self.mesh.deleted_tris[t] {
-                continue;
-            }
-            let ia = self.mesh.indices[t * 3] as usize;
-            let ib = self.mesh.indices[t * 3 + 1] as usize;
-            let ic = self.mesh.indices[t * 3 + 2] as usize;
-            let c = (self.mesh.working_pos[ia] + self.mesh.working_pos[ib] + self.mesh.working_pos[ic]) * (1.0 / 3.0);
-            if centers.iter().any(|&p| (c - p).len_sq() < r2) {
-                self.mesh.selected_tris[t] = select;
-            }
+        if mode == SculptMode::SkinClean {
+            self.mesh.ensure_neighbors();
         }
-        self.mesh.gpu_version += 1;
+        let pos = self.mesh.working_pos.clone();
+        let norm = self.mesh.working_norm.clone();
+        let nbrs_opt = if mode == SculptMode::SkinClean { self.mesh.neighbors.clone() } else { None };
+        let nv = pos.len();
+        let clr = clearance_cm.max(0.15);
+
+        let deltas: Vec<(u32, [f32; 3])> = (0..nv)
+            .into_par_iter()
+            .filter_map(|i| {
+                let p = pos[i];
+                let mut w = 0.0f32;
+                for &c in &centers {
+                    let d2 = (p - c).len_sq();
+                    if d2 < r2 {
+                        w = w.max(brush_falloff(d2.sqrt(), radius));
+                    }
+                }
+                if w <= 1e-4 {
+                    return None;
+                }
+                let mut desired = match mode {
+                    SculptMode::SkinClean => {
+                        // Smooth bumpy/wrinkled geometry with Laplacian neighbor average
+                        let mut smooth_p = p;
+                        if let Some(ref nbrs) = nbrs_opt {
+                            let nb = &nbrs[i];
+                            if !nb.is_empty() {
+                                let mut avg = Vec3::ZERO;
+                                for &j in nb {
+                                    avg += pos[j as usize];
+                                }
+                                avg = avg / (nb.len() as f32);
+                                smooth_p = p + (avg - p) * (w * strength * 0.58);
+                            }
+                        }
+                        // If Alt held: also gently pull floating armor down toward skin surface
+                        if invert {
+                            if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, smooth_p) {
+                                let bn = interp_body_normal(body, hit.tri_idx, hit.bary);
+                                let seat = hit.point + bn * clr;
+                                let signed = (smooth_p - hit.point).dot(bn);
+                                if signed > clr && signed < 14.0 {
+                                    smooth_p += (seat - smooth_p) * (w * strength * 0.42 * target_scale);
+                                }
+                            }
+                        }
+                        smooth_p
+                    }
+                    SculptMode::SkinPush => {
+                        let sign = if invert { -1.0 } else { 1.0 };
+                        // When pushing inward (Alt), push directly along body normal when near skin so it lands cleanly!
+                        let dir = if invert {
+                            if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) {
+                                if hit.dist_sq < 25.0 * 25.0 {
+                                    interp_body_normal(body, hit.tri_idx, hit.bary)
+                                } else {
+                                    norm[i]
+                                }
+                            } else {
+                                norm[i]
+                            }
+                        } else {
+                            norm[i]
+                        };
+                        p + dir * (w * strength * 0.72 * sign * target_scale)
+                    }
+                    _ => p,
+                };
+
+                // HARD SKIN-STOP BARRIER: Never allow armor vertex to move inside or closer than `clr` to body skin!
+                if let Some(clamped) = clamp_point_outside_body(desired, body, clr) {
+                    desired = clamped;
+                }
+                let d = desired - p;
+                if d.len_sq() > 1e-7 {
+                    Some((i as u32, d.to_array()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if deltas.is_empty() {
+            return;
+        }
+        let layer = self.layer_mut(target);
+        for (vi, d) in deltas {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
     }
 
     pub fn apply_sculpt_brush(
@@ -1349,9 +1904,43 @@ pub enum SculptMode {
     Grab,
     Stretch,
     Smooth,
+    SkinClean,
+    SkinPush,
     FormShape,
     RestoreDetails,
     SelectFaces,
+}
+
+#[inline]
+fn interp_body_normal(body: &Mesh3D, tri_idx: usize, bary: [f32; 3]) -> Vec3 {
+    let ia = body.indices[tri_idx * 3] as usize;
+    let ib = body.indices[tri_idx * 3 + 1] as usize;
+    let ic = body.indices[tri_idx * 3 + 2] as usize;
+    (body.working_norm[ia] * bary[0]
+        + body.working_norm[ib] * bary[1]
+        + body.working_norm[ic] * bary[2])
+        .normalize_or_zero()
+}
+
+/// Hard skin-stop barrier: if `p` penetrates inside or closer than `clearance_cm` to `body`,
+/// returns the clamped position sitting exactly at `body_skin + bn * clearance_cm`.
+/// Returns `None` if `p` is already safely outside the skin.
+pub fn clamp_point_outside_body(p: Vec3, body: &Mesh3D, clearance_cm: f32) -> Option<Vec3> {
+    let body_bvh = body.bvh.as_ref()?;
+    let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, p)?;
+    if hit.dist_sq > (clearance_cm + 18.0).powi(2) {
+        return None;
+    }
+    let bn = interp_body_normal(body, hit.tri_idx, hit.bary);
+    if bn.len_sq() < 0.25 {
+        return None;
+    }
+    let signed = (p - hit.point).dot(bn);
+    if signed < clearance_cm && signed > -18.0 {
+        Some(hit.point + bn * clearance_cm)
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -1568,5 +2157,101 @@ mod tests {
         // Restore details should cleanly execute without panicking
         let restored = ws.restore_all_details("neutral", 0.8);
         assert!(restored > 0);
+    }
+
+    #[test]
+    fn skin_push_and_skin_clean_never_cross_inside_body_skin() {
+        // Flat body chest plane at Y = 10.0 facing +Y
+        let mut bpos = Vec::new();
+        let mut bidx = Vec::new();
+        for z in 0..=4 {
+            for x in 0..=4 {
+                bpos.push(Vec3::new((x as f32 - 2.0) * 10.0, 10.0, 110.0 + z as f32 * 8.0));
+            }
+        }
+        for z in 0..4 {
+            for x in 0..4 {
+                let i0 = (z * 5 + x) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + 5;
+                let i3 = i2 + 1;
+                bidx.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+            }
+        }
+        let bnrm = vec![Vec3::new(0.0, 1.0, 0.0); bpos.len()];
+        let body = Mesh3D::new("Body".into(), bpos, bnrm, vec![Vec2::ZERO; 25], bidx.clone(), vec![0; 32], vec![], vec![]);
+
+        // Armor sheet at Y = 12.0 (2 cm outside skin)
+        let mut apos = Vec::new();
+        for z in 0..=4 {
+            for x in 0..=4 {
+                // Deliberately put one clipping dip at center (Y = 8.5, inside body!)
+                let y = if x == 2 && z == 2 { 8.5 } else { 12.0 };
+                apos.push(Vec3::new((x as f32 - 2.0) * 6.0, y, 114.0 + z as f32 * 6.0));
+            }
+        }
+        let anrm = vec![Vec3::new(0.0, 1.0, 0.0); apos.len()];
+        let amesh = Mesh3D::new("Plate".into(), apos, anrm, vec![Vec2::ZERO; 25], bidx, vec![0; 32], vec![], vec![]);
+        let mut ws = ArmorWorkspace::from_mesh(amesh, ArmorSlot::Torso, 'F', None);
+        let clearance = 0.55;
+
+        // 1. SkinClean must lift the buried center vertex (Y=8.5) out to >= 10.55!
+        ws.apply_skin_safe_brush(&body, "neutral", 1.0, SculptMode::SkinClean, Vec3::new(0.0, 11.0, 126.0), 25.0, 0.9, clearance, false, false);
+        ws.evaluate(false, &HashMap::new(), true);
+        assert!(
+            ws.mesh.working_pos[12].y >= 10.0 + clearance - 0.02,
+            "SkinClean failed to lift buried vert above skin: y={}",
+            ws.mesh.working_pos[12].y
+        );
+
+        // 2. Repeated aggressive inward SkinPush (invert=true) MUST STOP DEAD at body skin + clearance!
+        for _ in 0..15 {
+            ws.apply_skin_safe_brush(&body, "neutral", 1.0, SculptMode::SkinPush, Vec3::new(0.0, 11.0, 126.0), 25.0, 1.0, clearance, true, false);
+            ws.evaluate(false, &HashMap::new(), true);
+        }
+        for (i, p) in ws.mesh.working_pos.iter().enumerate() {
+            assert!(
+                p.y >= 10.0 + clearance - 0.03,
+                "SkinPush inward penetrated body skin at vert {i}: y={} (min allowed {})",
+                p.y,
+                10.0 + clearance
+            );
+        }
+    }
+
+    #[test]
+    fn smart_paint_select_detach_and_cleanup_work_cleanly() {
+        // Two separate quads: Front (+Y normal, mat 0) and Back (-Y normal, mat 1) + 1 degenerate tri
+        let pos = vec![
+            Vec3::new(-4.0, 10.0, 120.0), Vec3::new(4.0, 10.0, 120.0), Vec3::new(4.0, 10.0, 128.0), Vec3::new(-4.0, 10.0, 128.0),
+            Vec3::new(-4.0, 9.0, 120.0), Vec3::new(4.0, 9.0, 120.0), Vec3::new(4.0, 9.0, 128.0), Vec3::new(-4.0, 9.0, 128.0),
+            Vec3::new(99.0, 99.0, 99.0), // unused orphan vertex
+        ];
+        // Front faces +Y (0,2,1 -> normal +Y? Wait: (p2-p0)x(p1-p0) = (8,0,8)x(8,0,0) = (0,64,0) = +Y)
+        // Back faces -Y: (4,5,6) -> (8,0,0)x(8,0,8) = (0,-64,0) = -Y
+        let idx = vec![
+            0, 2, 1,  0, 3, 2, // Front (+Y, mat 0)
+            4, 5, 6,  4, 6, 7, // Back (-Y, mat 1)
+            0, 0, 1,           // Degenerate tri
+        ];
+        let tmat = vec![0, 0, 1, 1, 0];
+        let mesh = Mesh3D::new("TwoSided".into(), pos, vec![], vec![], idx, tmat, vec![], vec![]);
+        let mut ws = ArmorWorkspace::from_mesh(mesh, ArmorSlot::Torso, 'F', None);
+
+        // Smart normal paint at front center must select ONLY the 2 front (+Y) tris, NOT the back wall 1 cm behind!
+        let painted = ws.smart_paint_select_faces(Vec3::new(0.0, 10.0, 124.0), Vec3::new(0.0, 1.0, 0.0), Some(0), 10.0, true, false, true, false);
+        assert_eq!(painted, 2);
+        assert_eq!(ws.mesh.selected_tri_count(), 2);
+
+        // Detach selected into a new standalone Mesh3D
+        let detached = ws.detach_selected_as_mesh("FrontPlate".into()).expect("detach should produce mesh");
+        assert_eq!(detached.active_tri_count(), 2);
+        assert_eq!(detached.base_pos.len(), 4);
+
+        // Cleanup source mesh should strip the 2 detached/deleted tris + 1 degenerate tri + compact unused verts!
+        let (rem_tris, _rem_isl, rem_verts) = ws.cleanup_geometry(false);
+        assert_eq!(rem_tris, 3, "Expected 2 deleted + 1 degenerate removed");
+        assert!(rem_verts >= 5, "Expected unused vertices compacted, removed={rem_verts}");
+        assert_eq!(ws.mesh.active_tri_count(), 2);
     }
 }

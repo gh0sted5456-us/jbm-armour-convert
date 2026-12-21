@@ -1,9 +1,12 @@
 use crate::armor_set::{ArmorSet, BodyAnchor};
+use crate::cmd_console::{self, StudioCommand};
 use crate::io_fbx;
 use crate::io_glb;
 use crate::mesh::{ArmorWorkspace, Mesh3D, parse_jbm3};
+use crate::project::{ProjectCaptureState, StudioProject};
+use crate::renderer::StudioLighting;
 use crate::scripting::{self, FitScript};
-use crate::smart_fit;
+use crate::smart_fit::{self, FitStyle};
 use crate::updater;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -188,6 +191,17 @@ pub fn mcp_tools_list() -> Value {
                     "sidecar_textures": { "type": "boolean" }
                 },
                 "required": ["out_path"]
+            }
+        },
+        {
+            "name": "studio_command",
+            "description": "Run a Studio Cmd> console command (e.g. 'clean', 'clean-clip all', 'detach LeftPauldron', 'smart-fit rigid all', 'decimate 12000', 'save C:/path/set.jbmproj', 'open C:/path/set.jbmproj', 'help').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Studio command line string to execute" }
+                },
+                "required": ["command"]
             }
         }
     ])
@@ -649,13 +663,156 @@ impl HeadlessSession {
                 let (nv, nt, nm) = io_glb::export_glb_and_config(ws, &out_path)?;
                 Ok(json!({ "exported": out_path.display().to_string(), "verts": nv, "tris": nt, "morphs": nm }))
             }
+            "studio_command" => {
+                let cmd_str = args["command"].as_str().ok_or("Missing 'command'")?;
+                let cmd = cmd_console::parse_command(cmd_str)?;
+                self.execute_studio_command(cmd)
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
+        }
+    }
+
+    pub fn execute_studio_command(&mut self, cmd: StudioCommand) -> Result<Value, String> {
+        let sex = self.sex();
+        let jbm_f = self.jbm_f();
+        match cmd {
+            StudioCommand::Help => Ok(json!({ "help": cmd_console::CMD_HELP_TEXT })),
+            StudioCommand::List => self.execute_tool("studio_get_state", json!({})),
+            StudioCommand::Select(q) => {
+                if let Ok(i) = q.parse::<u64>() {
+                    self.execute_tool("studio_select_piece", json!({ "index": i }))
+                } else {
+                    self.execute_tool("studio_select_piece", json!({ "name": q }))
+                }
+            }
+            StudioCommand::Clean { remove_tiny_islands, all } => {
+                let body_opt = self.active_body().cloned();
+                let idxs: Vec<usize> = if all {
+                    (0..self.armor_set.components.len()).collect()
+                } else {
+                    self.armor_set.active_idx.into_iter().collect()
+                };
+                if idxs.is_empty() { return Err("No active piece to clean.".into()); }
+                let (mut rt, mut ri, mut rv) = (0, 0, 0);
+                for i in idxs {
+                    let c = &mut self.armor_set.components[i];
+                    let (t, isl, v) = c.workspace.cleanup_geometry(remove_tiny_islands);
+                    if let Some(ref b) = body_opt {
+                        c.workspace.project_jbm_morphs_from_body(b, sex);
+                    }
+                    c.workspace.evaluate(jbm_f, &self.sliders, true);
+                    rt += t; ri += isl; rv += v;
+                }
+                Ok(json!({ "removed_tris": rt, "removed_islands": ri, "removed_verts": rv }))
+            }
+            StudioCommand::CleanClip { all, clearance_cm } => {
+                let body = self.active_body().cloned().ok_or("No body loaded")?;
+                let head = self.active_head().cloned();
+                let clr = clearance_cm.unwrap_or(0.55);
+                let idxs: Vec<usize> = if all {
+                    (0..self.armor_set.components.len()).filter(|&i| self.armor_set.components[i].visible).collect()
+                } else {
+                    self.armor_set.active_idx.into_iter().collect()
+                };
+                let mut total = 0usize;
+                for i in idxs {
+                    let c = &mut self.armor_set.components[i];
+                    let ref_m = if c.anchor == BodyAnchor::Head { head.as_ref().unwrap_or(&body) } else { &body };
+                    c.workspace.push_undo();
+                    total += c.workspace.clamp_layer_to_skin(ref_m, "neutral", clr, None);
+                    c.workspace.evaluate(jbm_f, &self.sliders, true);
+                }
+                Ok(json!({ "clamped_verts": total, "clearance_cm": clr }))
+            }
+            StudioCommand::SmartFit { style, all } => {
+                let st = style.map(|s| match s {
+                    FitStyle::Balanced => "balanced",
+                    FitStyle::RigidPlate => "rigid_plate",
+                    FitStyle::TightCloth => "tight_cloth",
+                }).unwrap_or("balanced");
+                self.execute_tool("studio_smart_fit", json!({ "style": st, "fit_all": all }))
+            }
+            StudioCommand::Arap { rigidity, clearance_cm, all } => {
+                self.execute_tool("studio_conform_arap", json!({
+                    "rigidity": rigidity.unwrap_or(0.72),
+                    "clearance_cm": clearance_cm.unwrap_or(0.55),
+                    "fit_all": all,
+                }))
+            }
+            StudioCommand::Decimate(tris) => {
+                let body_opt = self.active_body().cloned();
+                let c = self.armor_set.active_mut().ok_or("No active piece")?;
+                c.workspace.bake_neutral_into_base();
+                let after = c.workspace.mesh.decimate(tris);
+                c.workspace.neutral = Default::default();
+                if let Some(ref b) = body_opt {
+                    c.workspace.project_jbm_morphs_from_body(b, sex);
+                }
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                Ok(json!({ "tris": after }))
+            }
+            StudioCommand::SplitParts => self.execute_tool("studio_split_parts", json!({})),
+            StudioCommand::Measure => self.execute_tool("studio_get_state", json!({})),
+            StudioCommand::Save { path } => {
+                let p = PathBuf::from(path.ok_or("Specify a path: save <file.jbmproj>")?);
+                let proj = StudioProject::capture(ProjectCaptureState {
+                    armor_set: &self.armor_set,
+                    body_mode: &self.body_mode,
+                    sliders: &self.sliders,
+                    fit_style: FitStyle::Balanced,
+                    form_clearance_cm: 0.55,
+                    arap_rigidity: 0.72,
+                    form_strength: 0.85,
+                    form_preserve_details: 0.85,
+                    skin_stop_clamp: true,
+                    lighting: StudioLighting::default(),
+                    show_highlight: false,
+                    highlight_strength: 0.78,
+                    show_stretch_map: false,
+                    show_outline: true,
+                    show_skeleton: false,
+                });
+                let bytes = proj.save_to_path(&p)?;
+                Ok(json!({ "saved": p.display().to_string(), "bytes": bytes, "components": self.armor_set.components.len() }))
+            }
+            StudioCommand::Load(path) => {
+                let proj = StudioProject::load_from_path(Path::new(&path))?;
+                self.body_mode = proj.body_mode.clone();
+                self.sliders = proj.sliders.clone();
+                self.refresh_body();
+                let body_opt = self.active_body().cloned();
+                self.armor_set = proj.into_armor_set(body_opt.as_ref(), self.sex(), self.jbm_f());
+                self.execute_tool("studio_get_state", json!({}))
+            }
+            StudioCommand::Export(p) => self.execute_tool("studio_export", json!({ "out_path": p })),
+            StudioCommand::BodyMode(bm) => self.execute_tool("studio_set_morphs", json!({ "body_mode": bm })),
+            StudioCommand::MorphPreset(p) => self.execute_tool("studio_set_morphs", json!({ "preset": p })),
+            StudioCommand::ClearAll => {
+                self.armor_set.components.clear();
+                self.armor_set.active_idx = None;
+                Ok(json!({ "cleared": true }))
+            }
+            other => Ok(json!({ "note": format!("Command '{other:?}' is interactive/GUI-only or requires an active GUI viewport.") })),
         }
     }
 }
 
 pub fn parse_anchor_name(s: &str) -> Option<BodyAnchor> {
     let l = s.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return None;
+    }
+    match l.as_str() {
+        "dress" | "tunic" | "robe" | "bodice" => return Some(BodyAnchor::DressTunic),
+        "lshoulder" | "leftshoulder" => return Some(BodyAnchor::LeftShoulder),
+        "rshoulder" | "rightshoulder" => return Some(BodyAnchor::RightShoulder),
+        "lbracer" | "leftbracer" => return Some(BodyAnchor::LeftBracer),
+        "rbracer" | "rightbracer" => return Some(BodyAnchor::RightBracer),
+        "lboot" | "leftboot" => return Some(BodyAnchor::LeftBoot),
+        "rboot" | "rightboot" => return Some(BodyAnchor::RightBoot),
+        "full" | "fullbody" => return Some(BodyAnchor::FullBody),
+        _ => {}
+    }
     for &a in BodyAnchor::ALL {
         if format!("{a:?}").to_ascii_lowercase() == l || a.label().to_ascii_lowercase().contains(&l) {
             return Some(a);
@@ -799,6 +956,26 @@ pub fn run_stdio_mcp_server(port: u16) -> Result<(), Box<dyn std::error::Error>>
 pub fn run_cli_script(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut sess = HeadlessSession::load_from_appdata();
     let res = sess.execute_tool("studio_run_script", json!({ "path": path.display().to_string() }))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+/// Runs a Studio `Cmd>` command from the CLI (`--cmd "<command>"`).
+/// Automatically forwards to a live open GUI window on `127.0.0.1:port` if running,
+/// otherwise executes headlessly!
+pub fn run_cli_command(command: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "studio_command", "arguments": { "command": command } }
+    });
+    if let Some(resp) = forward_to_live_gui(port, &req) {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    let mut sess = HeadlessSession::load_from_appdata();
+    let res = sess.execute_tool("studio_command", json!({ "command": command }))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }

@@ -5,6 +5,7 @@ use crate::animation::{
 };
 use crate::armor_set::{ArmorSet, BodyAnchor, detect_set_name};
 use crate::bvh::RayHit;
+use crate::cmd_console::{self, StudioCommand};
 use crate::conversion::{self, Input};
 use crate::io_fbx;
 use crate::io_glb;
@@ -13,6 +14,7 @@ use crate::jbm_morphs::{self, VanillaArmorEntry};
 use crate::math::Vec3;
 use crate::mcp_bridge::{self, DEFAULT_MCP_PORT, LiveBridgeRequest, LiveMcpBridge};
 use crate::mesh::{ArmorWorkspace, Mesh3D, SculptMode, brush_falloff, parse_jbm3};
+use crate::project::{ProjectCaptureState, StudioProject};
 use crate::renderer::{
     Camera, LightPreset, RenderMeshInput, StudioGpuState, StudioLighting, ViewportCallback,
     build_render_input,
@@ -180,6 +182,9 @@ pub struct StudioApp {
     brush_radius: f32,
     brush_strength: f32,
     symmetry_x: bool,
+    skin_stop_clamp: bool,
+    smart_select_normal: bool,
+    smart_select_material: bool,
     uniform_scale: bool,
     hover_hit: Option<RayHit>,
     grab_state: Option<GrabState>,
@@ -190,6 +195,16 @@ pub struct StudioApp {
     move_whole_set: bool,
     magnet_snap: bool,
     hover_armor_idx: Option<usize>,
+
+    // Full Lossless Project Save (.jbmproj) & Interactive Studio Cmd> Command Line
+    current_project_path: Option<PathBuf>,
+    show_cmd_bar: bool,
+    cmd_input: String,
+    cmd_history: Vec<String>,
+    cmd_hist_idx: Option<usize>,
+    cmd_last_output: String,
+    cmd_last_err: bool,
+    cmd_focus_next: bool,
 
     // Advanced Form Shape (body-hugging conform) + ARAP Anti-Warp + Fit Scorecard
     fit_style: FitStyle,
@@ -325,6 +340,9 @@ impl StudioApp {
             brush_radius: 8.0,
             brush_strength: 0.35,
             symmetry_x: true,
+            skin_stop_clamp: true,
+            smart_select_normal: true,
+            smart_select_material: false,
             uniform_scale: true,
             hover_hit: None,
             grab_state: None,
@@ -335,6 +353,14 @@ impl StudioApp {
             move_whole_set: false,
             magnet_snap: false,
             hover_armor_idx: None,
+            current_project_path: None,
+            show_cmd_bar: true,
+            cmd_input: String::new(),
+            cmd_history: Vec::new(),
+            cmd_hist_idx: None,
+            cmd_last_output: String::new(),
+            cmd_last_err: false,
+            cmd_focus_next: false,
             fit_style: FitStyle::Balanced,
             arap_rigidity: 0.68,
             arap_iters: 4,
@@ -1055,7 +1081,599 @@ impl StudioApp {
                 }
                 Ok(json!({ "exported": out_path.display().to_string(), "verts": nv, "tris": nt, "morphs": nm, "textures": tex_n }))
             }
+            "studio_command" => {
+                let cmd_str = args["command"].as_str().ok_or("Missing 'command'")?;
+                let out = self.execute_console_line(cmd_str)?;
+                Ok(json!({ "output": out }))
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
+        }
+    }
+
+    fn body_mode_str(&self) -> &'static str {
+        match self.body_mode {
+            BodyMode::VanillaFemale => "vanilla_female",
+            BodyMode::JbmFemale => "jbm_female",
+            BodyMode::VanillaMale => "vanilla_male",
+        }
+    }
+
+    fn save_studio_project_to(&mut self, path: &Path) -> Result<String, String> {
+        let proj = StudioProject::capture(ProjectCaptureState {
+            armor_set: &self.armor_set,
+            body_mode: self.body_mode_str(),
+            sliders: &self.sliders,
+            fit_style: self.fit_style,
+            form_clearance_cm: self.form_clearance_cm,
+            arap_rigidity: self.arap_rigidity,
+            form_strength: self.form_strength,
+            form_preserve_details: self.form_preserve_details,
+            skin_stop_clamp: self.skin_stop_clamp,
+            lighting: self.lighting,
+            show_highlight: self.show_highlight,
+            highlight_strength: self.highlight_strength,
+            show_stretch_map: self.show_stretch_map,
+            show_outline: self.show_outline,
+            show_skeleton: self.show_skeleton,
+        });
+        let bytes = proj.save_to_path(path)?;
+        self.current_project_path = Some(path.to_path_buf());
+        let fname = path.file_name().unwrap_or_default().to_string_lossy();
+        let kb = bytes as f32 / 1024.0;
+        let msg = format!(
+            "Saved project '{}' ({} pcs · {kb:.0} KB — full geometry, sculpts, cuts, colors & settings).",
+            fname,
+            self.armor_set.components.len()
+        );
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn save_studio_project_quick(&mut self) {
+        if let Some(p) = self.current_project_path.clone() {
+            if let Err(e) = self.save_studio_project_to(&p) {
+                self.set_status(e, true);
+            }
+        } else {
+            self.save_studio_project_as_dialog();
+        }
+    }
+
+    fn save_studio_project_as_dialog(&mut self) {
+        let default_name = format!("{}.jbmproj", self.armor_set.name.trim());
+        if let Some(p) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("JBM Studio Project (.jbmproj)", &["jbmproj"])
+            .add_filter("JBM Studio Project JSON (.jbmproj.json)", &["json"])
+            .save_file()
+        {
+            if let Err(e) = self.save_studio_project_to(&p) {
+                self.set_status(e, true);
+            }
+        }
+    }
+
+    fn open_studio_project_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("JBM Studio Projects (.jbmproj, .jbmproj.json, .jbmset.json)", &["jbmproj", "json"])
+            .pick_file()
+        {
+            let lower = p.to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(".jbmset.json") {
+                self.load_armor_set_project(&p);
+            } else if let Err(e) = self.load_studio_project_file(&p) {
+                self.set_status(e, true);
+            }
+        }
+    }
+
+    fn load_studio_project_file(&mut self, path: &Path) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let proj = StudioProject::load_from_path(path)?;
+        self.body_mode = match proj.body_mode.to_ascii_lowercase().as_str() {
+            "vanilla_male" | "male" => BodyMode::VanillaMale,
+            "vanilla_female" => BodyMode::VanillaFemale,
+            _ => BodyMode::JbmFemale,
+        };
+        self.sliders = proj.sliders.clone();
+        self.fit_style = FitStyle::from_str(&proj.fit_style);
+        self.form_clearance_cm = proj.form_clearance_cm.clamp(0.15, 3.0);
+        self.arap_rigidity = proj.arap_rigidity.clamp(0.10, 0.98);
+        self.form_strength = proj.form_strength.clamp(0.05, 1.0);
+        self.form_preserve_details = proj.form_preserve_details.clamp(0.0, 1.0);
+        self.skin_stop_clamp = proj.skin_stop_clamp;
+        self.lighting = proj.lighting;
+        self.show_highlight = proj.show_highlight;
+        self.highlight_strength = proj.highlight_strength.clamp(0.15, 1.0);
+        self.show_stretch_map = proj.show_stretch_map;
+        self.show_outline = proj.show_outline;
+        self.show_skeleton = proj.show_skeleton;
+        self.refresh_body_deform();
+
+        let body_opt = self.active_body().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        self.armor_set = proj.into_armor_set(body_opt.as_ref(), sex, jbm_f);
+        self.current_project_path = Some(path.to_path_buf());
+        self.skin_cache.clear();
+        self.render_cache.clear();
+        self.tab = WorkspaceTab::Studio3D;
+        if self.sculpt_mode == SculptMode::Orbit && !self.armor_set.components.is_empty() {
+            self.sculpt_mode = SculptMode::MoveGizmo;
+        }
+        self.camera.frame("full");
+        self.camera_preset_label = "Full";
+        self.measure_active_diagnostics();
+        let fname = path.file_name().unwrap_or_default().to_string_lossy();
+        let msg = format!(
+            "Opened project '{}' ({} pcs, {} tris).",
+            fname,
+            self.armor_set.components.len(),
+            self.armor_set.total_visible_tris()
+        );
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn detach_selected_piece(&mut self, custom_name: Option<String>) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(idx) = self.armor_set.active_idx else {
+            return Err("No active piece selected.".into());
+        };
+        let (src_name, src_file, src_group) = {
+            let c = &self.armor_set.components[idx];
+            (c.name.clone(), c.source_file.clone(), c.set_group.clone())
+        };
+        let new_name = custom_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{src_name}_Part"));
+        let detached = self.armor_set.components[idx]
+            .workspace
+            .detach_selected_as_mesh(new_name.clone())
+            .ok_or("No faces painted/selected to detach. Use Smart Paint Select (B) first!")?;
+
+        let nt = detached.active_tri_count();
+        let anchor = smart_fit::classify_armor_geometry(&detached, &new_name);
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let body_opt = self.active_body().cloned();
+        let mut ws = ArmorWorkspace::from_mesh(detached, anchor.default_slot(), sex, None);
+        ws.config.asset_name = new_name.clone();
+        if let Some(ref body) = body_opt {
+            ws.project_jbm_morphs_from_body(body, sex);
+        }
+        ws.evaluate(jbm_f, &self.sliders, true);
+        let new_idx = self.armor_set.add_component(new_name.clone(), anchor, src_file, ws);
+        self.armor_set.components[new_idx].set_group = src_group;
+        self.skin_cache.clear();
+        let msg = format!("Detached {nt} tris as new selectable piece '{new_name}' ({}).", anchor.label());
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn clean_geometry_pieces(&mut self, remove_tiny_islands: bool, all: bool) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let idxs: Vec<usize> = if all {
+            (0..self.armor_set.components.len()).collect()
+        } else {
+            self.armor_set.active_idx.into_iter().collect()
+        };
+        if idxs.is_empty() {
+            return Err("No armor piece loaded to clean.".into());
+        }
+        let body_opt = self.active_body().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let (mut rt, mut ri, mut rv) = (0usize, 0usize, 0usize);
+        for i in &idxs {
+            let c = &mut self.armor_set.components[*i];
+            let (t, isl, v) = c.workspace.cleanup_geometry(remove_tiny_islands);
+            if let Some(ref body) = body_opt {
+                c.workspace.project_jbm_morphs_from_body(body, sex);
+            }
+            c.workspace.evaluate(jbm_f, &self.sliders, true);
+            rt += t;
+            ri += isl;
+            rv += v;
+        }
+        self.skin_cache.clear();
+        self.measure_active_diagnostics();
+        let msg = format!(
+            "Cleaned {} piece(s): removed {rt} cut/degenerate/duplicate tris, {ri} tiny debris island(s), compacted {rv} unused verts.",
+            idxs.len()
+        );
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn clean_clipping_pieces(&mut self, all: bool, clearance_override: Option<f32>) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(body) = self.active_body().cloned() else {
+            return Err("Character body model is still loading.".into());
+        };
+        let head = self.active_head().cloned();
+        let clr = clearance_override.unwrap_or(self.form_clearance_cm).clamp(0.15, 3.0);
+        let jbm_f = self.body_mode.is_jbm_f();
+        let target = self.edit_target.clone();
+        let idxs: Vec<usize> = if all {
+            (0..self.armor_set.components.len())
+                .filter(|&i| self.armor_set.components[i].visible)
+                .collect()
+        } else {
+            self.armor_set.active_idx.into_iter().collect()
+        };
+        if idxs.is_empty() {
+            return Err("No armor piece loaded.".into());
+        }
+        let mut total = 0usize;
+        for i in &idxs {
+            let c = &mut self.armor_set.components[*i];
+            let ref_m = if c.anchor == BodyAnchor::Head { head.as_ref().unwrap_or(&body) } else { &body };
+            c.workspace.push_undo();
+            total += c.workspace.clamp_layer_to_skin(ref_m, &target, clr, None);
+            c.workspace.evaluate(jbm_f, &self.sliders, true);
+        }
+        self.measure_active_diagnostics();
+        let msg = format!("Skin-Stop cleaned {total} clipping vertices across {} piece(s) to {clr:.2} cm clearance.", idxs.len());
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn execute_console_line(&mut self, raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        if self.cmd_history.last().map(|s| s.as_str()) != Some(trimmed) {
+            self.cmd_history.push(trimmed.to_string());
+            if self.cmd_history.len() > 60 {
+                self.cmd_history.remove(0);
+            }
+        }
+        self.cmd_hist_idx = None;
+        let cmd = match cmd_console::parse_command(trimmed) {
+            Ok(c) => c,
+            Err(e) => {
+                self.cmd_last_output = e.clone();
+                self.cmd_last_err = true;
+                self.set_status(e.clone(), true);
+                return Err(e);
+            }
+        };
+        let res = self.run_studio_command(cmd);
+        match &res {
+            Ok(msg) => {
+                self.cmd_last_output = msg.clone();
+                self.cmd_last_err = false;
+            }
+            Err(e) => {
+                self.cmd_last_output = e.clone();
+                self.cmd_last_err = true;
+                self.set_status(e.clone(), true);
+            }
+        }
+        res
+    }
+
+    fn run_studio_command(&mut self, cmd: StudioCommand) -> Result<String, String> {
+        let jbm_f = self.body_mode.is_jbm_f();
+        match cmd {
+            StudioCommand::Help => Ok(cmd_console::CMD_HELP_TEXT.to_string()),
+            StudioCommand::List => {
+                if self.armor_set.components.is_empty() {
+                    return Ok("Scene has 0 armor components. Drop a .glb/.fbx or run 'open <file.jbmproj>'.".into());
+                }
+                let lines: Vec<String> = self
+                    .armor_set
+                    .components
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let star = if self.armor_set.active_idx == Some(i) { "*" } else { " " };
+                        format!("{star}[{i}] {} ({}, {} tris)", c.name, c.anchor.label(), c.workspace.mesh.active_tri_count())
+                    })
+                    .collect();
+                Ok(lines.join("  |  "))
+            }
+            StudioCommand::Select(q) => {
+                if let Ok(i) = q.parse::<usize>() {
+                    if i < self.armor_set.components.len() {
+                        self.armor_set.active_idx = Some(i);
+                        self.measure_active_diagnostics();
+                        let n = self.armor_set.components[i].name.clone();
+                        return Ok(format!("Selected [{i}] '{n}'."));
+                    }
+                    return Err(format!("Index {i} out of range (0..{}).", self.armor_set.components.len()));
+                }
+                let ql = q.to_ascii_lowercase();
+                if let Some(i) = self.armor_set.components.iter().position(|c| c.name.to_ascii_lowercase().contains(&ql)) {
+                    self.armor_set.active_idx = Some(i);
+                    self.measure_active_diagnostics();
+                    let n = self.armor_set.components[i].name.clone();
+                    Ok(format!("Selected [{i}] '{n}'."))
+                } else {
+                    Err(format!("No piece matching '{q}'."))
+                }
+            }
+            StudioCommand::Clean { remove_tiny_islands, all } => self.clean_geometry_pieces(remove_tiny_islands, all),
+            StudioCommand::CleanClip { all, clearance_cm } => self.clean_clipping_pieces(all, clearance_cm),
+            StudioCommand::DeleteSelected => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                let n = ws.delete_selected_faces();
+                ws.evaluate(jbm_f, &self.sliders, true);
+                let msg = format!("Deleted {n} selected triangles.");
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::KeepSelected => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                let n = ws.keep_only_selected_faces();
+                ws.evaluate(jbm_f, &self.sliders, true);
+                let msg = format!("Kept selected faces, cut {n} outer triangles.");
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::DetachSelected { name } => self.detach_selected_piece(name),
+            StudioCommand::RestoreCut => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.restore_cut_faces();
+                ws.evaluate(jbm_f, &self.sliders, true);
+                let msg = "Restored all cut/deleted triangles.".to_string();
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::GrowSelection => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                let n = ws.grow_face_selection();
+                Ok(format!("Grew selection by +{n} triangles ({} total).", ws.mesh.selected_tri_count()))
+            }
+            StudioCommand::InvertSelection => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                let n = ws.invert_face_selection();
+                Ok(format!("Inverted selection ({n} triangles selected)."))
+            }
+            StudioCommand::ClearSelection => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                ws.clear_face_selection();
+                Ok("Cleared painted face selection.".into())
+            }
+            StudioCommand::SmartFit { style, all } => {
+                if let Some(st) = style {
+                    self.fit_style = st;
+                }
+                if all {
+                    self.smart_fit_entire_set();
+                } else {
+                    self.auto_fit_active_component();
+                }
+                Ok(self.status_msg.clone())
+            }
+            StudioCommand::Arap { rigidity, clearance_cm, all } => {
+                if let Some(r) = rigidity { self.arap_rigidity = r; }
+                if let Some(c) = clearance_cm { self.form_clearance_cm = c; }
+                if all {
+                    self.execute_live_mcp_tool("studio_conform_arap", json!({ "fit_all": true }))?;
+                    Ok("Ran ARAP Anti-Warp Conform on all visible pieces.".into())
+                } else {
+                    self.run_arap_conform_active();
+                    Ok(self.status_msg.clone())
+                }
+            }
+            StudioCommand::FormShape => {
+                self.run_form_shape_active();
+                Ok(self.status_msg.clone())
+            }
+            StudioCommand::RestoreDetails => {
+                self.run_restore_details_active();
+                Ok(self.status_msg.clone())
+            }
+            StudioCommand::Snap(anchor) => {
+                if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }
+                let sex = self.body_mode.sex();
+                let male = self.body_mode == BodyMode::VanillaMale;
+                let style = self.fit_style;
+                let body_opt = self.active_body().cloned();
+                let head_opt = self.active_head().cloned();
+                let comp = self.armor_set.active_mut().ok_or("No active piece.")?;
+                comp.anchor = anchor;
+                if let Some(ref body) = body_opt {
+                    let rep = smart_fit::smart_fit_to_body_styled(
+                        &mut comp.workspace, body, head_opt.as_ref(), anchor, sex, jbm_f, &self.sliders, self.form_clearance_cm, style, true,
+                    );
+                    self.last_diagnostics = Some(rep.diagnostics);
+                } else {
+                    let (tmin, tmax, fit_w) = anchor.target_box(male);
+                    comp.workspace.push_undo();
+                    comp.workspace.snap_to_box(tmin, tmax, fit_w);
+                    comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                }
+                self.frame_anchor(anchor);
+                let msg = format!("Snapped & fitted active piece to {}.", anchor.label());
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::Decimate(tris) => {
+                if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }
+                let sex = self.body_mode.sex();
+                let body_opt = self.active_body().cloned();
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                let before = ws.mesh.active_tri_count();
+                ws.bake_neutral_into_base();
+                let after = ws.mesh.decimate(tris);
+                ws.neutral = Default::default();
+                ws.morph_edits.clear();
+                ws.undo.clear();
+                ws.redo.clear();
+                if let Some(ref b) = body_opt {
+                    ws.project_jbm_morphs_from_body(b, sex);
+                }
+                ws.evaluate(jbm_f, &self.sliders, true);
+                self.skin_cache.clear();
+                let msg = format!("Decimated {before} -> {after} tris & re-projected JBM morphs.");
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::SplitParts => {
+                self.split_active_into_parts();
+                Ok(self.status_msg.clone())
+            }
+            StudioCommand::Bake => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.push_undo();
+                ws.bake_neutral_into_base();
+                ws.evaluate(jbm_f, &self.sliders, true);
+                Ok("Baked neutral transforms & sculpt deltas into base geometry.".into())
+            }
+            StudioCommand::Mirror => {
+                let idx = self.armor_set.active_idx.ok_or("No active piece.")?;
+                let ni = self.armor_set.mirror_component_lr(idx).ok_or("Could not mirror component.")?;
+                self.refresh_armor_deform(true);
+                let n = self.armor_set.components[ni].name.clone();
+                Ok(format!("Created mirrored L/R twin '{n}'."))
+            }
+            StudioCommand::CenterX => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.push_undo();
+                ws.neutral.translate[0] = -ws.mesh.center.x;
+                ws.evaluate(jbm_f, &self.sliders, true);
+                Ok("Centered active piece on X = 0.".into())
+            }
+            StudioCommand::Upright => {
+                let comp = self.armor_set.active_mut().ok_or("No active piece.")?;
+                comp.flipped_yz = !comp.flipped_yz;
+                comp.workspace.mesh.flip_yz_upright();
+                comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                Ok("Flipped Y <-> Z upright.".into())
+            }
+            StudioCommand::Move(v) => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.push_undo();
+                ws.neutral.translate[0] += v[0];
+                ws.neutral.translate[1] += v[1];
+                ws.neutral.translate[2] += v[2];
+                ws.evaluate(jbm_f, &self.sliders, true);
+                Ok(format!("Moved by ({:.1}, {:.1}, {:.1}) cm.", v[0], v[1], v[2]))
+            }
+            StudioCommand::Rotate(r) => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.push_undo();
+                for k in 0..3 { ws.neutral.rotate_deg[k] = (ws.neutral.rotate_deg[k] + r[k]) % 360.0; }
+                ws.evaluate(jbm_f, &self.sliders, true);
+                Ok(format!("Rotated by ({:.0}°, {:.0}°, {:.0}°).", r[0], r[1], r[2]))
+            }
+            StudioCommand::Scale(s) => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.push_undo();
+                for k in 0..3 { ws.neutral.scale[k] = (ws.neutral.scale[k] * s[k]).clamp(0.05, 4.0); }
+                ws.evaluate(jbm_f, &self.sliders, true);
+                Ok(format!("Scaled by ({:.2}, {:.2}, {:.2}).", s[0], s[1], s[2]))
+            }
+            StudioCommand::Inflate(cm) => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                ws.push_undo();
+                ws.neutral.inflate = (ws.neutral.inflate + cm).clamp(-4.0, 6.0);
+                let cur = ws.neutral.inflate;
+                ws.evaluate(jbm_f, &self.sliders, true);
+                Ok(format!("Inflate now {:.2} cm.", cur))
+            }
+            StudioCommand::BodyMode(bm) => {
+                self.body_mode = match bm.as_str() {
+                    "vanilla_male" => BodyMode::VanillaMale,
+                    "vanilla_female" => BodyMode::VanillaFemale,
+                    _ => BodyMode::JbmFemale,
+                };
+                self.refresh_body_deform();
+                self.refresh_armor_deform(true);
+                Ok(format!("Switched character body to {bm}."))
+            }
+            StudioCommand::MorphPreset(p) => {
+                mcp_bridge::apply_morph_preset_map(&mut self.sliders, &p);
+                self.refresh_body_deform();
+                self.refresh_armor_deform(true);
+                Ok(format!("Applied morph preset '{p}'."))
+            }
+            StudioCommand::SetToggle { key, val } => {
+                let next = match key.as_str() {
+                    "highlight" => { self.show_highlight = val.unwrap_or(!self.show_highlight); self.show_highlight }
+                    "stretch" => { self.show_stretch_map = val.unwrap_or(!self.show_stretch_map); self.show_stretch_map }
+                    "outline" => { self.show_outline = val.unwrap_or(!self.show_outline); self.show_outline }
+                    "skeleton" => { self.show_skeleton = val.unwrap_or(!self.show_skeleton); self.show_skeleton }
+                    "skin_stop" => { self.skin_stop_clamp = val.unwrap_or(!self.skin_stop_clamp); self.skin_stop_clamp }
+                    _ => return Err(format!("Unknown toggle '{key}'")),
+                };
+                Ok(format!("{key} = {}", if next { "ON" } else { "OFF" }))
+            }
+            StudioCommand::Camera(cam) => {
+                self.camera.frame(&cam);
+                Ok(format!("Camera framed to '{cam}'."))
+            }
+            StudioCommand::Measure => {
+                self.measure_active_diagnostics();
+                if let Some(ref d) = self.last_diagnostics {
+                    Ok(format!(
+                        "Fit Score {:.0}/100 · Clip {:.1}% · Mean Warp {:.1}% · Max Warp {:.1}% · Gap {:.2} cm",
+                        d.fit_score, d.clipping_pct, d.mean_stretch_pct, d.max_stretch_pct, d.mean_clearance_cm
+                    ))
+                } else {
+                    Err("Load an armor piece and wait for body to measure.".into())
+                }
+            }
+            StudioCommand::Save { path } => {
+                if let Some(p) = path {
+                    self.save_studio_project_to(Path::new(&p))
+                } else if let Some(p) = self.current_project_path.clone() {
+                    self.save_studio_project_to(&p)
+                } else {
+                    self.save_studio_project_as_dialog();
+                    Ok("Opened Save Project dialog.".into())
+                }
+            }
+            StudioCommand::Load(path) => self.load_studio_project_file(Path::new(&path)),
+            StudioCommand::Export(p) => {
+                let out_path = PathBuf::from(&p);
+                let ws = self.active_ws().ok_or("No active piece to export.")?;
+                let (nv, nt, nm) = io_glb::export_glb_and_config(ws, &out_path)?;
+                let msg = format!("Exported {} ({nv}v, {nt}t, {nm} morphs).", out_path.display());
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::Undo => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                if ws.do_undo() {
+                    ws.evaluate(jbm_f, &self.sliders, true);
+                    Ok("Undid last edit.".into())
+                } else {
+                    Ok("Nothing to undo.".into())
+                }
+            }
+            StudioCommand::Redo => {
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                if ws.do_redo() {
+                    ws.evaluate(jbm_f, &self.sliders, true);
+                    Ok("Redid edit.".into())
+                } else {
+                    Ok("Nothing to redo.".into())
+                }
+            }
+            StudioCommand::ClearAll => {
+                self.stash_current_mod_workspace();
+                self.armor_set.components.clear();
+                self.armor_set.active_idx = None;
+                self.current_project_path = None;
+                self.skin_cache.clear();
+                self.last_diagnostics = None;
+                let msg = "Cleared all armor pieces from scene.".to_string();
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
         }
     }
 
@@ -1201,7 +1819,14 @@ impl StudioApp {
             }
             return;
         }
-        if fname.to_ascii_lowercase().ends_with(".jbmset.json") {
+        let lower_fname = fname.to_ascii_lowercase();
+        if lower_fname.ends_with(".jbmproj") || lower_fname.ends_with(".jbmproj.json") {
+            if let Err(e) = self.load_studio_project_file(&path) {
+                self.set_status(e, true);
+            }
+            return;
+        }
+        if lower_fname.ends_with(".jbmset.json") {
             self.load_armor_set_project(&path);
             return;
         }
@@ -1827,6 +2452,8 @@ impl StudioApp {
                 }
                 color = match self.sculpt_mode {
                     SculptMode::SelectFaces => [1.0, 0.80, 0.28, 0.95],
+                    SculptMode::SkinClean => [0.35, 0.98, 0.72, 0.95],
+                    SculptMode::SkinPush => [0.32, 0.84, 1.0, 0.95],
                     SculptMode::FormShape => [0.32, 0.96, 0.56, 0.95],
                     SculptMode::RestoreDetails => [0.96, 0.62, 1.0, 0.95],
                     _ => [0.55, 0.96, 0.86, 0.95],
@@ -1880,13 +2507,35 @@ impl StudioApp {
                             .clicked()
                         {
                             if let Some(paths) = rfd::FileDialog::new()
-                                .add_filter("3D Armor Meshes / Sets", &["glb", "gltf", "fbx", "json"])
+                                .add_filter("3D Armor Meshes / Projects", &["glb", "gltf", "fbx", "jbmproj", "json"])
                                 .pick_files()
                             {
                                 for p in paths {
                                     self.handle_dropped_path(p);
                                 }
                             }
+                        }
+                        if ui
+                            .button("Open")
+                            .on_hover_text("Open a saved .jbmproj studio project (Ctrl+O)")
+                            .clicked()
+                        {
+                            self.open_studio_project_dialog();
+                        }
+                        if ui
+                            .button("Save As")
+                            .on_hover_text("Save full studio project as .jbmproj (Ctrl+Shift+S)")
+                            .clicked()
+                        {
+                            self.save_studio_project_as_dialog();
+                        }
+                        let save_lbl = if self.current_project_path.is_some() { "💾 Save" } else { "💾 Save Project" };
+                        if ui
+                            .button(RichText::new(save_lbl).color(AQUA).strong())
+                            .on_hover_text("Save full studio project (geometry, sculpts, cuts, colors, sliders & lighting) — Ctrl+S")
+                            .clicked()
+                        {
+                            self.save_studio_project_quick();
                         }
                         if self.mod_input.is_some() && ui.button("Licenses").clicked() {
                             self.show_licenses = true;
@@ -1959,30 +2608,17 @@ impl StudioApp {
                 }
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    if ui.small_button("Save Set").on_hover_text("Save .jbmset.json project").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name(format!("{}.jbmset.json", self.armor_set.name))
-                            .add_filter("JBM Armor Set (.jbmset.json)", &["json"])
-                            .save_file()
-                        {
-                            match self.armor_set.save_project(&p) {
-                                Ok(()) => self.set_status(format!("Saved Armor Set project {}", p.file_name().unwrap_or_default().to_string_lossy()), false),
-                                Err(e) => self.set_status(e, true),
-                            }
-                        }
+                    if ui.small_button("Save Proj").on_hover_text("Save lossless .jbmproj project (Ctrl+S)").clicked() {
+                        self.save_studio_project_quick();
                     }
-                    if ui.small_button("Load Set").on_hover_text("Open a saved .jbmset.json project").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("JBM Armor Set (.jbmset.json)", &["json"])
-                            .pick_file()
-                        {
-                            self.load_armor_set_project(&p);
-                        }
+                    if ui.small_button("Open Proj").on_hover_text("Open saved .jbmproj or .jbmset.json project (Ctrl+O)").clicked() {
+                        self.open_studio_project_dialog();
                     }
                     if !self.armor_set.components.is_empty() && ui.small_button("Clear").clicked() {
                         self.stash_current_mod_workspace();
                         self.armor_set.components.clear();
                         self.armor_set.active_idx = None;
+                        self.current_project_path = None;
                         self.skin_cache.clear();
                         self.set_status("Cleared Armor Set components.", false);
                     }
@@ -2438,10 +3074,11 @@ impl StudioApp {
                             }
                             ui.separator();
                             for (mode, label, tip) in [
-                                (SculptMode::Grab, "Grab", "Local sculpt Grab brush (G) — pull soft regions of armor"),
-                                (SculptMode::Push, "Push", "Push armor outward (Alt: pull inward)"),
+                                (SculptMode::SkinClean, "SkinClean", "Skin-Safe Clean Brush (C) — smooths bumps & lifts clipping, NEVER goes inside skin! (Alt: seat down to skin)"),
+                                (SculptMode::SkinPush, "SkinPush", "Skin-Stop Push Brush (P) — pushes armor outward, or Alt-drag inward STOPPING DEAD at body skin!"),
+                                (SculptMode::SelectFaces, "PaintSel", "Smart Paint-Select Brush (B) — paint faces to Delete or Detach as a separate piece · Shift+Click: Select Whole Island · Alt: Erase"),
+                                (SculptMode::Grab, "Grab", "Local sculpt Grab brush (G) — pull soft regions (protected by Skin Stop)"),
                                 (SculptMode::FormShape, "Form", "Form Shape brush (F) — paint to seat armor snugly onto body (Alt: loosen)"),
-                                (SculptMode::Smooth, "Smooth", "Smooth bumpy folds and transitions"),
                                 (SculptMode::RestoreDetails, "Restore", "Restore Details brush (D) — restore crisp armor relief (Alt: erase sculpt)"),
                             ] {
                                 if ui.selectable_label(self.sculpt_mode == mode, RichText::new(label).size(11.0).strong()).on_hover_text(tip).clicked() {
@@ -2453,6 +3090,19 @@ impl StudioApp {
                                 .on_hover_text("Move / rotate / scale all pieces in the active armor set together");
                             ui.checkbox(&mut self.magnet_snap, RichText::new("Magnet").size(10.8))
                                 .on_hover_text("Magnetic Body-Snap while dragging (or hold Ctrl while dragging any piece onto the body)");
+                            if ui
+                                .selectable_label(
+                                    self.show_cmd_bar,
+                                    RichText::new("Cmd>").size(10.8).strong().color(if self.show_cmd_bar { GOLD } else { MUTED }),
+                                )
+                                .on_hover_text("Toggle Studio Command Line bar (Hotkey: /)")
+                                .clicked()
+                            {
+                                self.show_cmd_bar = !self.show_cmd_bar;
+                                if self.show_cmd_bar {
+                                    self.cmd_focus_next = true;
+                                }
+                            }
                             if !self.armor_set.components.is_empty()
                                 && ui
                                     .add(egui::Button::new(RichText::new("Smart Fit").size(10.8).strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
@@ -2468,12 +3118,89 @@ impl StudioApp {
                         });
                     });
 
+                // Contextual 1-line Brush Bar whenever a Paint / Skin-Safe / Sculpt brush is active!
+                let is_brush_mode = !matches!(
+                    self.sculpt_mode,
+                    SculptMode::Orbit | SculptMode::MoveGizmo | SculptMode::RotateGizmo | SculptMode::ScaleGizmo
+                );
+                if is_brush_mode {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(18, 36, 54))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 86, 108)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().slider_width = 66.0;
+                                if self.sculpt_mode == SculptMode::SelectFaces {
+                                    let sel_n = self.active_ws().map(|w| w.mesh.selected_tri_count()).unwrap_or(0);
+                                    ui.label(RichText::new(format!("PAINT SELECT ({sel_n} tris):")).size(10.8).strong().color(GOLD));
+                                    ui.add(egui::Slider::new(&mut self.brush_radius, 1.5..=25.0).text("Size").fixed_decimals(1));
+                                    ui.checkbox(&mut self.smart_select_normal, RichText::new("Smart Normal").size(10.6))
+                                        .on_hover_text("Only paint faces facing the same direction (never bleeds through back walls or sharp creases)");
+                                    ui.checkbox(&mut self.smart_select_material, RichText::new("Same Mat").size(10.6))
+                                        .on_hover_text("Restrict brush painting to triangles with the same material/dye slot");
+                                    ui.checkbox(&mut self.symmetry_x, RichText::new("Sym X").size(10.6));
+                                    ui.separator();
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Delete Sel").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::DeleteSelected);
+                                    }
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Detach Piece").size(10.6).strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                                        .on_hover_text("Extract painted faces into a brand-new standalone selectable armor piece!")
+                                        .clicked()
+                                    {
+                                        if let Err(e) = self.detach_selected_piece(None) {
+                                            self.set_status(e, true);
+                                        }
+                                    }
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Keep Only").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::KeepSelected);
+                                    }
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Grow").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::GrowSelection);
+                                    }
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Clear").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::ClearSelection);
+                                    }
+                                } else {
+                                    let bname = match self.sculpt_mode {
+                                        SculptMode::SkinClean => "SKIN-SAFE CLEAN:",
+                                        SculptMode::SkinPush => "SKIN-STOP PUSH:",
+                                        SculptMode::Grab => "GRAB:",
+                                        SculptMode::FormShape => "FORM SHAPE:",
+                                        SculptMode::RestoreDetails => "RESTORE DETAILS:",
+                                        SculptMode::Smooth => "SMOOTH:",
+                                        SculptMode::Stretch => "STRETCH:",
+                                        _ => "PUSH:",
+                                    };
+                                    ui.label(RichText::new(bname).size(10.8).strong().color(AQUA));
+                                    ui.add(egui::Slider::new(&mut self.brush_radius, 1.5..=25.0).text("Size").fixed_decimals(1));
+                                    ui.add(egui::Slider::new(&mut self.brush_strength, 0.05..=1.0).text("Str").fixed_decimals(2));
+                                    ui.add(egui::Slider::new(&mut self.form_clearance_cm, 0.15..=2.5).text("Skin Gap").fixed_decimals(2));
+                                    let stop_col = if self.skin_stop_clamp { Color32::from_rgb(92, 232, 148) } else { MUTED };
+                                    ui.checkbox(&mut self.skin_stop_clamp, RichText::new("Skin Stop").size(10.8).strong().color(stop_col))
+                                        .on_hover_text("Hard barrier: prevents ANY brush from pushing armor closer than Skin Gap to the body skin!");
+                                    ui.checkbox(&mut self.symmetry_x, RichText::new("Sym X").size(10.6));
+                                    if ui.small_button("Clean Clip").on_hover_text("Instantly lift all clipping vertices on active piece outside the skin").clicked() {
+                                        let _ = self.clean_clipping_pieces(false, None);
+                                    }
+                                }
+                            });
+                        });
+                }
+
                 ui.add_space(4.0);
 
-                // Reserve space at bottom of CentralPanel for the sleek Animation & Pose Playback Bar
+                // Reserve space at bottom of CentralPanel for optional Cmd> Command Bar + Animation Bar
                 let anim_bar_h = 40.0;
+                let cmd_bar_h = if self.show_cmd_bar {
+                    if self.cmd_last_output.contains('\n') { 108.0 } else { 38.0 }
+                } else {
+                    0.0
+                };
                 let mut avail = ui.available_size();
-                avail.y = (avail.y - anim_bar_h - 6.0).max(160.0);
+                avail.y = (avail.y - anim_bar_h - cmd_bar_h - 10.0).max(160.0);
                 let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
                 self.handle_viewport_input(&ctx, rect, &resp);
 
@@ -2608,9 +3335,12 @@ impl StudioApp {
                         SculptMode::MoveGizmo => "Drag ANY armor piece directly onto the body · Hold Ctrl (or Magnet): Snap to Body · Drag background / Right-drag: Orbit",
                         SculptMode::RotateGizmo => "Rotate (E): Drag armor or Red X / Green Y / Blue Z rings · Drag background / Right-drag: Orbit · Ctrl+Z: Undo",
                         SculptMode::ScaleGizmo => "Scale (R): Drag X/Y/Z cubes or Center diamond · Drag background / Right-drag: Orbit · Ctrl+Z: Undo",
+                        SculptMode::SkinClean => "Skin-Safe Clean (C): Paint to smooth bumps & lift clipping · Alt: Seat gently down to skin (NEVER crosses skin!) · [ / ]: Size",
+                        SculptMode::SkinPush => "Skin-Stop Push (P): Paint to push outward · Alt+Paint: Push inward STOPPING DEAD at body skin! · [ / ]: Size",
+                        SculptMode::SelectFaces => "Smart Paint-Select (B): Drag to paint faces · Shift+Click: Select Whole Island · Alt+Paint: Erase · Detach or Delete in Brush Bar!",
                         SculptMode::FormShape => "Form Shape Brush (F): Paint to conform armor onto body · Alt: Loosen · [ / ]: Brush Size",
                         SculptMode::RestoreDetails => "Restore Details Brush (D): Paint to restore crisp armor relief · Alt: Erase Sculpt · [ / ]: Brush Size",
-                        _ => "Click any armor piece to select · W/E/R: Move/Rotate/Scale · G/F/D: Grab/Form/Restore · Ctrl+Z: Undo",
+                        _ => "Click any piece to select · W/E/R: Move/Rotate/Scale · C/P/B: SkinClean/SkinPush/PaintSel · /: Cmd> · Ctrl+S: Save",
                     }
                 };
                 ui.painter().text(
@@ -2620,6 +3350,80 @@ impl StudioApp {
                     egui::FontId::proportional(11.0),
                     Color32::from_rgba_unmultiplied(205, 226, 240, 175),
                 );
+
+                // Interactive Studio Cmd> Command Line Bar (for instant cleanup, batch ops, detach, save/open)
+                if self.show_cmd_bar {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(12, 23, 35))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 66, 90)))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            let mut run_cmd: Option<String> = None;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Cmd>").size(11.5).strong().color(GOLD));
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.cmd_input)
+                                        .hint_text("clean · clean-clip all · detach · smart-fit rigid · decimate 12000 · save · help")
+                                        .desired_width((ui.available_width() - 235.0).max(150.0)),
+                                );
+                                if self.cmd_focus_next {
+                                    te.request_focus();
+                                    self.cmd_focus_next = false;
+                                }
+                                if te.has_focus() {
+                                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        run_cmd = Some(std::mem::take(&mut self.cmd_input));
+                                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmd_history.is_empty() {
+                                        let next = match self.cmd_hist_idx {
+                                            None => self.cmd_history.len() - 1,
+                                            Some(idx) => idx.saturating_sub(1),
+                                        };
+                                        self.cmd_hist_idx = Some(next);
+                                        self.cmd_input = self.cmd_history[next].clone();
+                                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                                        if let Some(idx) = self.cmd_hist_idx {
+                                            if idx + 1 < self.cmd_history.len() {
+                                                self.cmd_hist_idx = Some(idx + 1);
+                                                self.cmd_input = self.cmd_history[idx + 1].clone();
+                                            } else {
+                                                self.cmd_hist_idx = None;
+                                                self.cmd_input.clear();
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.small_button("Run").clicked() && !self.cmd_input.trim().is_empty() {
+                                    run_cmd = Some(std::mem::take(&mut self.cmd_input));
+                                }
+                                if ui.small_button("clean").on_hover_text("Strip cut/degenerate/duplicate tris & stray floating debris islands").clicked() {
+                                    run_cmd = Some("clean".into());
+                                }
+                                if ui.small_button("clean-clip").on_hover_text("Lift all clipping vertices outside the body skin").clicked() {
+                                    run_cmd = Some("clean-clip".into());
+                                }
+                                if ui.small_button("help").on_hover_text("Show all Cmd> commands").clicked() {
+                                    run_cmd = Some("help".into());
+                                }
+                            });
+                            if !self.cmd_last_output.is_empty() && self.cmd_last_output.contains('\n') {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let col = if self.cmd_last_err { ERR_COL } else { Color32::from_rgb(190, 224, 236) };
+                                    ui.label(RichText::new(&self.cmd_last_output).size(10.0).monospace().color(col));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.cmd_last_output.clear();
+                                        }
+                                    });
+                                });
+                            }
+                            if let Some(c) = run_cmd {
+                                let _ = self.execute_console_line(&c);
+                            }
+                        });
+                }
 
                 ui.add_space(5.0);
                 // Bottom Animation & Pose Preview Bar
@@ -3034,9 +3838,16 @@ impl StudioApp {
                 if i.key_pressed(egui::Key::W) { self.sculpt_mode = SculptMode::MoveGizmo; }
                 if i.key_pressed(egui::Key::E) { self.sculpt_mode = SculptMode::RotateGizmo; }
                 if i.key_pressed(egui::Key::R) { self.sculpt_mode = SculptMode::ScaleGizmo; }
+                if i.key_pressed(egui::Key::C) { self.sculpt_mode = SculptMode::SkinClean; }
+                if i.key_pressed(egui::Key::P) { self.sculpt_mode = SculptMode::SkinPush; }
+                if i.key_pressed(egui::Key::B) { self.sculpt_mode = SculptMode::SelectFaces; }
                 if i.key_pressed(egui::Key::G) { self.sculpt_mode = SculptMode::Grab; }
                 if i.key_pressed(egui::Key::F) { self.sculpt_mode = SculptMode::FormShape; }
                 if i.key_pressed(egui::Key::D) { self.sculpt_mode = SculptMode::RestoreDetails; }
+                if i.key_pressed(egui::Key::Slash) {
+                    self.show_cmd_bar = true;
+                    self.cmd_focus_next = true;
+                }
                 if i.key_pressed(egui::Key::OpenBracket) { self.brush_radius = (self.brush_radius - 1.5).max(1.5); }
                 if i.key_pressed(egui::Key::CloseBracket) { self.brush_radius = (self.brush_radius + 1.5).min(25.0); }
             }
@@ -3293,7 +4104,32 @@ impl StudioApp {
             self.hover_hit = None;
         }
 
-        // Handle active sculpt / grab / form-shape / restore-details / face-select strokes on Left-drag
+        // Smart Paint-Select: Shift+Click flood-selects an entire connected island (belt, buckle, pauldron, strap)!
+        if self.sculpt_mode == SculptMode::SelectFaces
+            && shift
+            && resp.clicked_by(egui::PointerButton::Primary)
+            && self.show_armor
+            && self.active_anim_idx == 0
+        {
+            if let Some(hit) = self.hover_hit {
+                let res = self.armor_set.active_mut().map(|c| {
+                    let n = c.workspace.select_connected_island(hit.tri_idx, !alt);
+                    (n, c.workspace.mesh.selected_tri_count())
+                });
+                if let Some((n, total)) = res {
+                    self.set_status(
+                        format!(
+                            "{} connected island ({n} tris · {total} total selected).",
+                            if alt { "Deselected" } else { "Selected" }
+                        ),
+                        false,
+                    );
+                }
+            }
+            return;
+        }
+
+        // Handle active sculpt / grab / skin-safe / form-shape / restore-details / smart-paint-select strokes on Left-drag
         if self.sculpt_mode != SculptMode::Orbit && !shift && self.show_armor && self.active_anim_idx == 0 {
             let primary_down = resp.dragged_by(egui::PointerButton::Primary)
                 || (resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down()));
@@ -3332,32 +4168,60 @@ impl StudioApp {
                     if w.abs() > 0.05 { 1.0 / w } else { 1.0 }
                 };
                 let jbm_f = self.body_mode.is_jbm_f();
+                let anchor = self.armor_set.active().map(|c| c.anchor).unwrap_or(BodyAnchor::Torso);
+                let ref_body_for_brush = if self.sculpt_mode == SculptMode::SelectFaces {
+                    None
+                } else if anchor == BodyAnchor::Head {
+                    self.active_head().or_else(|| self.active_body()).cloned()
+                } else {
+                    self.active_body().cloned()
+                };
                 if self.sculpt_mode == SculptMode::Grab {
                     if let (Some(gs), Some(ws)) = (self.grab_state.as_ref(), self.armor_set.active_mut().map(|c| &mut c.workspace)) {
                         if delta.length_sq() > 0.0 {
                             let mv = (gs.right * (delta.x * gs.px_scale) - gs.up * (delta.y * gs.px_scale)) * target_scale;
                             let layer = ws.layer_mut(&self.edit_target);
+                            let mut touched: Vec<u32> = Vec::with_capacity(gs.verts.len() + gs.mirror_verts.len());
                             for &(vi, w) in &gs.verts {
                                 let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
                                 e[0] += mv.x * w; e[1] += mv.y * w; e[2] += mv.z * w;
+                                touched.push(vi);
                             }
                             if self.symmetry_x {
                                 for &(vi, w) in &gs.mirror_verts {
                                     let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
                                     e[0] -= mv.x * w; e[1] += mv.y * w; e[2] += mv.z * w;
+                                    touched.push(vi);
                                 }
                             }
                             ws.evaluate(jbm_f, &self.sliders, false);
+                            if self.skin_stop_clamp {
+                                if let Some(ref body) = ref_body_for_brush {
+                                    if ws.clamp_layer_to_skin(body, &self.edit_target, self.form_clearance_cm, Some(&touched)) > 0 {
+                                        ws.evaluate(jbm_f, &self.sliders, false);
+                                    }
+                                }
+                            }
                         }
                     }
+                } else if matches!(self.sculpt_mode, SculptMode::SkinClean | SculptMode::SkinPush) {
+                    if let (Some(hit), Some(body), Some(ws)) = (self.hover_hit, ref_body_for_brush, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
+                        ws.apply_skin_safe_brush(
+                            &body,
+                            &self.edit_target,
+                            target_scale,
+                            self.sculpt_mode,
+                            hit.pos,
+                            self.brush_radius,
+                            self.brush_strength,
+                            self.form_clearance_cm,
+                            alt,
+                            self.symmetry_x,
+                        );
+                        ws.evaluate(jbm_f, &self.sliders, false);
+                    }
                 } else if self.sculpt_mode == SculptMode::FormShape {
-                    let anchor = self.armor_set.active().map(|c| c.anchor).unwrap_or(BodyAnchor::Torso);
-                    let ref_body = if anchor == BodyAnchor::Head {
-                        self.active_head().or_else(|| self.active_body()).cloned()
-                    } else {
-                        self.active_body().cloned()
-                    };
-                    if let (Some(hit), Some(body), Some(ws)) = (self.hover_hit, ref_body, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
+                    if let (Some(hit), Some(body), Some(ws)) = (self.hover_hit, ref_body_for_brush, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
                         ws.apply_form_shape_brush(
                             &body,
                             &self.edit_target,
@@ -3371,10 +4235,30 @@ impl StudioApp {
                             self.symmetry_x,
                         );
                         ws.evaluate(jbm_f, &self.sliders, false);
+                        if self.skin_stop_clamp {
+                            let r2 = (self.brush_radius + 1.5).powi(2);
+                            let mir = Vec3::new(-hit.pos.x, hit.pos.y, hit.pos.z);
+                            let touched: Vec<u32> = ws.mesh.working_pos.iter().enumerate()
+                                .filter(|(_, p)| (**p - hit.pos).len_sq() < r2 || (self.symmetry_x && (**p - mir).len_sq() < r2))
+                                .map(|(i, _)| i as u32)
+                                .collect();
+                            if ws.clamp_layer_to_skin(&body, &self.edit_target, self.form_clearance_cm, Some(&touched)) > 0 {
+                                ws.evaluate(jbm_f, &self.sliders, false);
+                            }
+                        }
                     }
                 } else if self.sculpt_mode == SculptMode::SelectFaces {
                     if let (Some(hit), Some(ws)) = (self.hover_hit, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
-                        ws.paint_select_faces(hit.pos, self.brush_radius, !alt, self.symmetry_x);
+                        ws.smart_paint_select_faces(
+                            hit.pos,
+                            hit.normal,
+                            Some(hit.tri_idx),
+                            self.brush_radius,
+                            !alt,
+                            self.symmetry_x,
+                            self.smart_select_normal,
+                            self.smart_select_material,
+                        );
                     }
                 } else if let (Some(hit), Some(ws)) = (self.hover_hit, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
                     ws.apply_sculpt_brush(
@@ -3388,6 +4272,19 @@ impl StudioApp {
                         self.symmetry_x,
                     );
                     ws.evaluate(jbm_f, &self.sliders, false);
+                    if self.skin_stop_clamp {
+                        if let Some(ref body) = ref_body_for_brush {
+                            let r2 = (self.brush_radius + 1.5).powi(2);
+                            let mir = Vec3::new(-hit.pos.x, hit.pos.y, hit.pos.z);
+                            let touched: Vec<u32> = ws.mesh.working_pos.iter().enumerate()
+                                .filter(|(_, p)| (**p - hit.pos).len_sq() < r2 || (self.symmetry_x && (**p - mir).len_sq() < r2))
+                                .map(|(i, _)| i as u32)
+                                .collect();
+                            if ws.clamp_layer_to_skin(body, &self.edit_target, self.form_clearance_cm, Some(&touched)) > 0 {
+                                ws.evaluate(jbm_f, &self.sliders, false);
+                            }
+                        }
+                    }
                 }
             } else if self.sculpt_stroke_active {
                 self.sculpt_stroke_active = false;
@@ -3870,16 +4767,18 @@ impl StudioApp {
         });
         ui.add_space(4.0);
 
-        ui.label(RichText::new("SCULPT & FORM BRUSHES").color(GOLD).size(11.5).strong());
+        ui.label(RichText::new("SKIN-SAFE & SMART PAINT BRUSHES").color(GOLD).size(11.5).strong());
         ui.horizontal_wrapped(|ui| {
             for (m, label) in [
+                (SculptMode::SkinClean, "Skin Clean (C)"),
+                (SculptMode::SkinPush, "Skin Push (P)"),
+                (SculptMode::SelectFaces, "Smart Paint Select (B)"),
                 (SculptMode::Grab, "Grab (G)"),
                 (SculptMode::Push, "Push / Pull"),
                 (SculptMode::Stretch, "Stretch"),
                 (SculptMode::FormShape, "Form Shape (F)"),
                 (SculptMode::Smooth, "Smooth"),
                 (SculptMode::RestoreDetails, "Restore Details (D)"),
-                (SculptMode::SelectFaces, "Select Faces"),
             ] {
                 if ui.selectable_label(self.sculpt_mode == m, label).clicked() {
                     self.sculpt_mode = m;
@@ -3888,18 +4787,53 @@ impl StudioApp {
         });
         ui.add(egui::Slider::new(&mut self.brush_radius, 1.5..=25.0).text("Radius (cm)"));
         ui.add(egui::Slider::new(&mut self.brush_strength, 0.05..=1.0).text("Strength"));
+        ui.add(egui::Slider::new(&mut self.form_clearance_cm, 0.15..=2.5).text("Skin Clearance (cm)"));
+        ui.checkbox(&mut self.skin_stop_clamp, RichText::new("Skin Stop Barrier (Never Push Inside Skin)").color(Color32::from_rgb(92, 232, 148)));
         ui.checkbox(&mut self.symmetry_x, "Mirror Left / Right (X Symmetry)");
-        ui.label(RichText::new("Alt+Push/FormShape inverts · Alt+Restore Details erases sculpt back to base · [ / ] adjusts radius.").size(11.0).color(MUTED));
+        ui.label(RichText::new("Skin Push + Alt pushes inward stopping dead at body skin · Paint Select + Shift+Click selects whole island · [ / ] adjusts radius.").size(11.0).color(MUTED));
+
+        if self.sculpt_mode == SculptMode::SelectFaces {
+            let sel_n = self.active_ws().map(|w| w.mesh.selected_tri_count()).unwrap_or(0);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.smart_select_normal, "Smart Normal");
+                ui.checkbox(&mut self.smart_select_material, "Same Material");
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(sel_n > 0, egui::Button::new("Detach as New Piece")).clicked() {
+                    if let Err(e) = self.detach_selected_piece(None) { self.set_status(e, true); }
+                }
+                if ui.add_enabled(sel_n > 0, egui::Button::new("Delete Sel")).clicked() {
+                    let _ = self.run_studio_command(StudioCommand::DeleteSelected);
+                }
+                if ui.add_enabled(sel_n > 0, egui::Button::new("Grow")).clicked() {
+                    let _ = self.run_studio_command(StudioCommand::GrowSelection);
+                }
+                if ui.add_enabled(sel_n > 0, egui::Button::new("Invert")).clicked() {
+                    let _ = self.run_studio_command(StudioCommand::InvertSelection);
+                }
+                if ui.add_enabled(sel_n > 0, egui::Button::new("Clear")).clicked() {
+                    let _ = self.run_studio_command(StudioCommand::ClearSelection);
+                }
+            });
+        }
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .add(egui::Button::new(RichText::new("Form Shape to Body").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                .add(egui::Button::new(RichText::new("Clean Mesh Geometry").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                .on_hover_text("Strip cut/degenerate/duplicate triangles, remove tiny floating debris islands & compact vertices")
                 .clicked()
             {
+                let _ = self.clean_geometry_pieces(true, false);
+            }
+            if ui.button("Clean Clipping").on_hover_text("Lift all clipping vertices cleanly outside body skin").clicked() {
+                let _ = self.clean_clipping_pieces(false, None);
+            }
+            if ui.button("Form Shape").clicked() {
                 self.run_form_shape_active();
             }
-            if ui.button("Restore All Details").clicked() {
+            if ui.button("Restore Details").clicked() {
                 self.run_restore_details_active();
             }
         });
@@ -4896,6 +5830,20 @@ impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_bg(&ctx);
+
+        // Global Project Save / Open shortcuts (Ctrl+S, Ctrl+Shift+S, Ctrl+O)
+        let (want_save, want_save_as, want_open) = ctx.input(|i| {
+            let s = i.modifiers.ctrl && i.key_pressed(egui::Key::S);
+            let o = i.modifiers.ctrl && i.key_pressed(egui::Key::O);
+            (s && !i.modifiers.shift, s && i.modifiers.shift, o)
+        });
+        if want_save {
+            self.save_studio_project_quick();
+        } else if want_save_as {
+            self.save_studio_project_as_dialog();
+        } else if want_open {
+            self.open_studio_project_dialog();
+        }
 
         // Handle native OS drag-and-drop (supports dropping multiple Meshy .glb/.fbx files at once!)
         let dropped: Vec<PathBuf> = ctx.input(|i| {

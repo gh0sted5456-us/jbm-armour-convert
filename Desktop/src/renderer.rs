@@ -3,6 +3,7 @@ use crate::math::{Mat4, Ray, Vec3};
 use crate::mesh::{Mesh3D, TextureData};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -17,7 +18,7 @@ pub(crate) struct GpuVertex {
     stretch: f32,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightPreset {
     StudioBright,
     NeutralDaylight,
@@ -43,7 +44,7 @@ impl LightPreset {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct StudioLighting {
     pub preset: LightPreset,
     pub exposure: f32,
