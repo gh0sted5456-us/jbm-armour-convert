@@ -5,8 +5,19 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-/// Load a `.glb` (glTF 2.0 binary) or `.gltf` file into a Dragonwilds Z-up cm `Mesh3D`.
+/// Load a `.glb` (glTF 2.0 binary) or `.gltf` file into a single merged Dragonwilds Z-up cm `Mesh3D`.
 pub fn load_glb_or_gltf(path: &Path) -> Result<Mesh3D, String> {
+    let mut parts = load_glb_internal(path, false)?;
+    parts.pop().ok_or_else(|| "No triangle geometry found in GLB/glTF.".into())
+}
+
+/// Load a `.glb`/`.gltf` file, automatically keeping multi-node armor sets (2..=16 named mesh nodes
+/// such as Helmet / Chest / Legs / Pauldrons) as separate selectable components sharing one exact scale!
+pub fn load_glb_or_gltf_parts(path: &Path) -> Result<Vec<Mesh3D>, String> {
+    load_glb_internal(path, true)
+}
+
+fn load_glb_internal(path: &Path, split_nodes: bool) -> Result<Vec<Mesh3D>, String> {
     let bytes = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let (doc, bin_chunk): (Value, Vec<u8>) = if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
         let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -251,26 +262,57 @@ pub fn load_glb_or_gltf(path: &Path) -> Result<Mesh3D, String> {
     };
 
     let meshes_json = doc.get("meshes").and_then(|v| v.as_array()).ok_or("glTF contains no meshes.")?;
-    let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
+    let mut mesh_instances: Vec<(usize, Mat4, Option<String>)> = Vec::new();
     for (ni, n) in nodes_json.iter().enumerate() {
         if let Some(mi) = n.get("mesh").and_then(|v| v.as_u64()) {
-            mesh_instances.push((mi as usize, node_worlds[ni]));
+            let nname = n
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    meshes_json
+                        .get(mi as usize)
+                        .and_then(|m| m.get("name"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                });
+            mesh_instances.push((mi as usize, node_worlds[ni], nname));
         }
     }
     if mesh_instances.is_empty() {
         for mi in 0..meshes_json.len() {
-            mesh_instances.push((mi, Mat4::IDENTITY));
+            let mname = meshes_json
+                .get(mi)
+                .and_then(|m| m.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            mesh_instances.push((mi, Mat4::IDENTITY, mname));
         }
     }
 
-    let mut positions = Vec::new();
-    let mut uvs = Vec::new();
-    let mut indices = Vec::new();
-    let mut tri_materials = Vec::new();
+    let keep_separate = split_nodes && mesh_instances.len() >= 2 && mesh_instances.len() <= 16;
+    struct RawPart {
+        name: Option<String>,
+        positions: Vec<Vec3>,
+        uvs: Vec<Vec2>,
+        indices: Vec<u32>,
+        tri_materials: Vec<u32>,
+    }
+    let mut raw_parts: Vec<RawPart> = Vec::new();
+    if !keep_separate {
+        raw_parts.push(RawPart { name: None, positions: Vec::new(), uvs: Vec::new(), indices: Vec::new(), tri_materials: Vec::new() });
+    }
 
-    for (mi, world) in mesh_instances {
+    for (mi, world, nname) in mesh_instances {
         let Some(mesh_obj) = meshes_json.get(mi) else { continue; };
         let Some(prims) = mesh_obj.get("primitives").and_then(|v| v.as_array()) else { continue; };
+        if keep_separate {
+            raw_parts.push(RawPart { name: nname, positions: Vec::new(), uvs: Vec::new(), indices: Vec::new(), tri_materials: Vec::new() });
+        }
+        let dst = raw_parts.last_mut().unwrap();
         for prim in prims {
             if prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4) != 4 {
                 continue;
@@ -283,13 +325,13 @@ pub fn load_glb_or_gltf(path: &Path) -> Result<Mesh3D, String> {
                 .and_then(|v| v.as_u64())
                 .and_then(|a| read_vec2(a as usize).ok())
                 .unwrap_or_else(|| vec![Vec2::ZERO; prim_pos.len()]);
-            let base_v = positions.len() as u32;
+            let base_v = dst.positions.len() as u32;
             for p in &prim_pos {
-                positions.push(world.transform_point(*p));
+                dst.positions.push(world.transform_point(*p));
             }
-            uvs.extend_from_slice(&prim_uv[..prim_pos.len().min(prim_uv.len())]);
-            while uvs.len() < positions.len() {
-                uvs.push(Vec2::ZERO);
+            dst.uvs.extend_from_slice(&prim_uv[..prim_pos.len().min(prim_uv.len())]);
+            while dst.uvs.len() < dst.positions.len() {
+                dst.uvs.push(Vec2::ZERO);
             }
             let prim_idx = if let Some(ia) = prim.get("indices").and_then(|v| v.as_u64()) {
                 read_indices(ia as usize)?
@@ -298,47 +340,76 @@ pub fn load_glb_or_gltf(path: &Path) -> Result<Mesh3D, String> {
             };
             let mat_i = prim.get("material").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             for tri in prim_idx.chunks_exact(3) {
-                indices.push(base_v + tri[0]);
-                indices.push(base_v + tri[1]);
-                indices.push(base_v + tri[2]);
-                tri_materials.push(mat_i.min(materials.len().saturating_sub(1) as u32));
+                dst.indices.push(base_v + tri[0]);
+                dst.indices.push(base_v + tri[1]);
+                dst.indices.push(base_v + tri[2]);
+                dst.tri_materials.push(mat_i.min(materials.len().saturating_sub(1) as u32));
             }
         }
     }
 
-    if positions.is_empty() || indices.is_empty() {
+    raw_parts.retain(|p| !p.positions.is_empty() && !p.indices.is_empty());
+    if raw_parts.is_empty() {
         return Err("No triangle geometry found in GLB/glTF.".into());
     }
 
     // glTF 2.0 is Y-up right-handed in meters (front = +Z).
-    // Convert to Dragonwilds Z-up cm (front = +Y): (x, y, z)_gltf -> (-x, z, y) * scale
-    // Auto-detect meters (< 6 units tall) vs already centimeters.
+    // Compute unified scene scale across all parts so multi-node armor sets keep exact relative alignment!
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
-    for p in &positions {
-        min_y = min_y.min(p.y); max_y = max_y.max(p.y);
-        min_z = min_z.min(p.z); max_z = max_z.max(p.z);
+    for part in &raw_parts {
+        for p in &part.positions {
+            min_y = min_y.min(p.y); max_y = max_y.max(p.y);
+            min_z = min_z.min(p.z); max_z = max_z.max(p.z);
+        }
     }
     let y_span = max_y - min_y;
     let z_span = max_z - min_z;
     let already_z_up = doc.get("extras").and_then(|e| e.get("jbmSpace")).and_then(|v| v.as_str()) == Some("UE_ZUP_CM");
     if !already_z_up {
         let scale = if y_span.max(z_span) < 6.0 { 100.0 } else { 1.0 };
-        for p in &mut positions {
-            let (gx, gy, gz) = (p.x, p.y, p.z);
-            *p = Vec3::new(-gx * scale, gz * scale, gy * scale);
+        for part in &mut raw_parts {
+            for p in &mut part.positions {
+                let (gx, gy, gz) = (p.x, p.y, p.z);
+                *p = Vec3::new(-gx * scale, gz * scale, gy * scale);
+            }
         }
     }
 
-    let name = path
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("CustomArmor")
         .to_string();
-    let normals = compute_smooth_normals(&positions, &indices, None);
-    Ok(Mesh3D::new(name, positions, normals, uvs, indices, tri_materials, materials, Vec::new()))
+    let multi = raw_parts.len() > 1;
+    let mut out = Vec::with_capacity(raw_parts.len());
+    for (idx, part) in raw_parts.into_iter().enumerate() {
+        let name = if !multi {
+            stem.clone()
+        } else if let Some(pn) = part.name {
+            if pn.to_ascii_lowercase().contains(&stem.to_ascii_lowercase()) {
+                pn
+            } else {
+                format!("{stem}_{pn}")
+            }
+        } else {
+            format!("{stem}_Part{}", idx + 1)
+        };
+        let normals = compute_smooth_normals(&part.positions, &part.indices, None);
+        out.push(Mesh3D::new(
+            name,
+            part.positions,
+            normals,
+            part.uvs,
+            part.indices,
+            part.tri_materials,
+            materials.clone(),
+            Vec::new(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Export the edited armor (with vanilla-compatible neutral geometry, material/dye slots, embedded PNG

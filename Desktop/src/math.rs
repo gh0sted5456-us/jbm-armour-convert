@@ -32,6 +32,14 @@ impl Vec3 {
         Self { x, y, z }
     }
     #[inline]
+    pub const fn splat(v: f32) -> Self {
+        Self { x: v, y: v, z: v }
+    }
+    #[inline]
+    pub fn max_comp(self) -> f32 {
+        self.x.max(self.y).max(self.z)
+    }
+    #[inline]
     pub fn from_array(a: [f32; 3]) -> Self {
         Self { x: a[0], y: a[1], z: a[2] }
     }
@@ -109,6 +117,11 @@ impl Mul<f32> for Vec3 {
     type Output = Self;
     #[inline]
     fn mul(self, s: f32) -> Self { Self::new(self.x * s, self.y * s, self.z * s) }
+}
+impl Mul<Vec3> for Vec3 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, o: Vec3) -> Self { Self::new(self.x * o.x, self.y * o.y, self.z * o.z) }
 }
 impl Div<f32> for Vec3 {
     type Output = Self;

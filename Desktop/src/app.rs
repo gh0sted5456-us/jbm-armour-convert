@@ -17,6 +17,7 @@ use crate::renderer::{
     build_render_input,
 };
 use crate::runtime;
+use crate::smart_fit;
 use crate::updater::{self, AppUpdateInfo, MorphSyncResult, RsdwSyncResult, StudioConfig};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use serde_json::{Value, json};
@@ -182,6 +183,10 @@ pub struct StudioApp {
     sculpt_stroke_active: bool,
     gizmo_hover: GizmoAxis,
     gizmo_dragging: GizmoAxis,
+    gizmo_dragging_orbit: bool,
+    move_whole_set: bool,
+    magnet_snap: bool,
+    hover_armor_idx: Option<usize>,
 
     // Advanced Form Shape (body-hugging conform) parameters
     form_clearance_cm: f32,
@@ -303,6 +308,10 @@ impl StudioApp {
             sculpt_stroke_active: false,
             gizmo_hover: GizmoAxis::None,
             gizmo_dragging: GizmoAxis::None,
+            gizmo_dragging_orbit: false,
+            move_whole_set: false,
+            magnet_snap: false,
+            hover_armor_idx: None,
             form_clearance_cm: 0.60,
             form_strength: 0.85,
             form_max_pull_cm: 14.0,
@@ -617,42 +626,142 @@ impl StudioApp {
     }
 
     fn auto_fit_active_component(&mut self) {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
         let Some(anchor) = self.armor_set.active().map(|c| c.anchor) else { return; };
-        let male = self.body_mode == BodyMode::VanillaMale;
         let sex = self.body_mode.sex();
         let jbm_f = self.body_mode.is_jbm_f();
-        let (tmin, tmax, fit_w) = anchor.target_box(male);
-        let ref_clip = if anchor == BodyAnchor::Head {
-            self.active_head().or_else(|| self.active_body()).cloned()
-        } else {
-            self.active_body().cloned()
-        };
-        let morph_body = self.active_body().cloned();
+        let body_opt = self.active_body().cloned();
+        let head_opt = self.active_head().cloned();
 
-        let (pushed, nm) = if let Some(comp) = self.armor_set.active_mut() {
-            let ws = &mut comp.workspace;
-            ws.push_undo();
-            ws.config.slot = anchor.default_slot();
-            ws.config.sex = sex;
-            ws.snap_to_box(tmin, tmax, fit_w);
-            ws.evaluate(jbm_f, &self.sliders, false);
-            let pushed = if let Some(ref b) = ref_clip {
-                let m = ws.config.clearance_cm;
-                ws.auto_push_out_clipping(b, "neutral", m)
-            } else {
-                0
-            };
-            if let Some(ref b) = morph_body {
-                ws.project_jbm_morphs_from_body(b, sex);
+        if let Some(ref body) = body_opt {
+            let res = self.armor_set.active_mut().map(|comp| {
+                let rep = smart_fit::smart_fit_to_body(
+                    &mut comp.workspace,
+                    body,
+                    head_opt.as_ref(),
+                    anchor,
+                    sex,
+                    jbm_f,
+                    &self.sliders,
+                    self.form_clearance_cm,
+                    true,
+                );
+                if rep.flipped_upright {
+                    comp.flipped_yz = !comp.flipped_yz;
+                }
+                (comp.name.clone(), rep)
+            });
+            if let Some((cname, rep)) = res {
+                self.skin_cache.clear();
+                self.frame_anchor(anchor);
+                self.set_status(
+                    format!(
+                        "Smart-Fitted '{cname}' -> {} (yaw {:.0}°, pushed {} verts, {} M429/M438 morphs).",
+                        anchor.label(),
+                        rep.yaw_deg,
+                        rep.pushed_verts,
+                        rep.morphs_projected
+                    ),
+                    false,
+                );
             }
-            ws.evaluate(jbm_f, &self.sliders, true);
-            (pushed, ws.mesh.morphs.len())
-        } else {
+            return;
+        }
+        // Fallback when character body isn't loaded yet
+        let male = self.body_mode == BodyMode::VanillaMale;
+        let (tmin, tmax, fit_w) = anchor.target_box(male);
+        if let Some(comp) = self.armor_set.active_mut() {
+            comp.workspace.push_undo();
+            comp.workspace.config.slot = anchor.default_slot();
+            comp.workspace.config.sex = sex;
+            comp.workspace.snap_to_box(tmin, tmax, fit_w);
+            comp.workspace.evaluate(jbm_f, &self.sliders, true);
+        }
+        self.frame_anchor(anchor);
+        self.set_status(format!("Snapped to {} (load Dragonwilds body for surface-aware Smart Fit).", anchor.label()), false);
+    }
+
+    fn smart_fit_entire_set(&mut self) {
+        if self.armor_set.components.is_empty() {
+            return;
+        }
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let Some(body) = self.active_body().cloned() else {
+            self.set_status("Character body model is still loading.", true);
             return;
         };
-        self.frame_anchor(anchor);
+        let head = self.active_head().cloned();
+        let mut fitted = 0usize;
+        let mut total_pushed = 0usize;
+        for comp in &mut self.armor_set.components {
+            if !comp.visible {
+                continue;
+            }
+            let rep = smart_fit::smart_fit_to_body(
+                &mut comp.workspace,
+                &body,
+                head.as_ref(),
+                comp.anchor,
+                sex,
+                jbm_f,
+                &self.sliders,
+                self.form_clearance_cm,
+                true,
+            );
+            if rep.flipped_upright {
+                comp.flipped_yz = !comp.flipped_yz;
+            }
+            total_pushed += rep.pushed_verts;
+            fitted += 1;
+        }
+        self.skin_cache.clear();
+        self.camera.frame("full");
+        self.camera_preset_label = "Full";
         self.set_status(
-            format!("Auto-fitted to {}: pushed {pushed} clipping verts, projected {nm} M429/M438 morphs.", anchor.label()),
+            format!("Smart-Fitted entire set ({fitted} pieces, {total_pushed} vertices conformed/cleared, M429/M438 morphs projected)."),
+            false,
+        );
+    }
+
+    fn split_active_into_parts(&mut self) {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(idx) = self.armor_set.active_idx else { return; };
+        let Some(comp) = self.armor_set.components.get(idx) else { return; };
+        let base_name = comp.name.clone();
+        let src_file = comp.source_file.clone();
+        let parts = smart_fit::split_armor_into_parts(&comp.workspace.mesh, &base_name);
+        if parts.len() < 2 {
+            self.set_status("Mesh could not be split into multiple distinct armor parts.", true);
+            return;
+        }
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let body_opt = self.active_body().cloned();
+        let count = parts.len();
+        self.armor_set.remove_component(idx);
+        for (pname, anchor, mesh) in parts {
+            let mut ws = ArmorWorkspace::from_mesh(mesh, anchor.default_slot(), sex, None);
+            ws.config.asset_name = pname.clone();
+            if let Some(ref body) = body_opt {
+                ws.project_jbm_morphs_from_body(body, sex);
+            }
+            ws.evaluate(jbm_f, &self.sliders, true);
+            self.armor_set.add_component(pname, anchor, src_file.clone(), ws);
+        }
+        self.skin_cache.clear();
+        self.sculpt_mode = SculptMode::MoveGizmo;
+        self.camera.frame("full");
+        self.camera_preset_label = "Full";
+        self.set_status(
+            format!("Split '{base_name}' into {count} selectable parts! Click & drag any piece in the viewport or click Smart Fit Set."),
             false,
         );
     }
@@ -752,10 +861,22 @@ impl StudioApp {
             return;
         }
         if matches!(ext.as_str(), "glb" | "gltf") {
-            // Single-pass load: import mesh once (and any embedded animations), or fall back to animation-only GLB!
-            match io_glb::load_glb_or_gltf(&path) {
-                Ok(mesh) => {
-                    self.ingest_raw_3d_mesh(&path, mesh);
+            // Single-pass load: automatically keeps multi-node armor sets as separate grabbable parts!
+            match io_glb::load_glb_or_gltf_parts(&path) {
+                Ok(parts) => {
+                    let multi = parts.len() > 1;
+                    let n_parts = parts.len();
+                    for mesh in parts {
+                        self.ingest_raw_3d_mesh(&path, mesh);
+                    }
+                    if multi {
+                        self.camera.frame("full");
+                        self.camera_preset_label = "Full";
+                        self.set_status(
+                            format!("Imported {n_parts} armor parts from '{}'. Click & drag any piece or click Smart Fit Set!", fname),
+                            false,
+                        );
+                    }
                     if let Ok(clips) = load_glb_animations(&path) {
                         let n = clips.len();
                         self.animations.extend(clips);
@@ -785,45 +906,70 @@ impl StudioApp {
 
     fn ingest_raw_3d_mesh(&mut self, path: &Path, mesh: Mesh3D) {
         self.stash_current_mod_workspace();
-        let comp_name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| mesh.name.clone());
-        let anchor = BodyAnchor::infer_from_name(&comp_name);
+        let comp_name = if !mesh.name.trim().is_empty() && mesh.name != "CustomArmor" {
+            mesh.name.clone()
+        } else {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "CustomArmor".into())
+        };
+        let anchor = smart_fit::classify_armor_geometry(&mesh, &comp_name);
         let slot = anchor.default_slot();
         let sex = self.body_mode.sex();
         let male = self.body_mode == BodyMode::VanillaMale;
+        let jbm_f = self.body_mode.is_jbm_f();
         let nv = mesh.base_pos.len();
         let nt = mesh.active_tri_count();
         let mut ws = ArmorWorkspace::from_mesh(mesh, slot, sex, None);
         ws.config.asset_name = comp_name.clone();
 
-        // Auto-snap Meshy / external assets neatly onto the inferred anatomical anchor box
+        // Check if mesh is already accurately placed in Dragonwilds cm world space vs external (Meshy/Blender/etc.)
         let (tmin, tmax, fit_w) = anchor.target_box(male);
         let t_center = (tmin + tmax) * 0.5;
         let t_h = (tmax.z - tmin.z).max(1.0);
         let cur_h = ws.mesh.bounds.extent().z.max(1e-3);
         let h_ratio = cur_h / t_h;
-        if (ws.mesh.center - t_center).len() > 28.0 || h_ratio < 0.55 || h_ratio > 1.85 {
-            ws.snap_to_box(tmin, tmax, fit_w);
-            ws.bake_neutral_into_base();
-        }
+        let needs_smart_align = (ws.mesh.center - t_center).len() > 28.0 || h_ratio < 0.55 || h_ratio > 1.85;
+        let body_opt = self.active_body().cloned();
+        let head_opt = self.active_head().cloned();
 
-        if let Some(body) = self.active_body().cloned() {
-            ws.project_jbm_morphs_from_body(&body, sex);
+        if needs_smart_align {
+            if let Some(ref body) = body_opt {
+                smart_fit::smart_fit_to_body(
+                    &mut ws,
+                    body,
+                    head_opt.as_ref(),
+                    anchor,
+                    sex,
+                    jbm_f,
+                    &self.sliders,
+                    self.form_clearance_cm,
+                    false,
+                );
+                ws.bake_neutral_into_base();
+            } else {
+                ws.snap_to_box(tmin, tmax, fit_w);
+                ws.bake_neutral_into_base();
+            }
+        } else if let Some(ref body) = body_opt {
+            ws.project_jbm_morphs_from_body(body, sex);
         }
-        ws.evaluate(self.body_mode.is_jbm_f(), &self.sliders, true);
+        ws.evaluate(jbm_f, &self.sliders, true);
         let nm = ws.mesh.morphs.len();
         let idx = self.armor_set.add_component(comp_name.clone(), anchor, Some(path.to_path_buf()), ws);
         let det_set = self.armor_set.components[idx].set_group.clone();
         self.decimate_target_tris = (nt / 3).clamp(2_000, 20_000);
         self.tab = WorkspaceTab::Studio3D;
         self.edit_target = "neutral".into();
+        // Switch straight into Move (W) mode so users can immediately click & drag any armor piece onto the body!
+        if self.sculpt_mode == SculptMode::Orbit {
+            self.sculpt_mode = SculptMode::MoveGizmo;
+        }
         self.frame_anchor(anchor);
         self.set_status(
             format!(
-                "Imported '{comp_name}' -> Set '{det_set}' ({nv}v, {nt}t) · {} · {nm} JBM morphs.",
+                "Imported '{comp_name}' -> Set '{det_set}' ({nv}v, {nt}t, {nm} morphs) · {} · Drag armor directly or click Smart Fit!",
                 anchor.label()
             ),
             false,
@@ -1691,12 +1837,12 @@ impl StudioApp {
                     .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for (bm, label) in [
-                                (BodyMode::VanillaFemale, "Vanilla ♀"),
-                                (BodyMode::JbmFemale, "JBM ♀"),
-                                (BodyMode::VanillaMale, "Vanilla ♂"),
+                            for (bm, label, tip) in [
+                                (BodyMode::VanillaFemale, "Van ♀", "Vanilla Female Body"),
+                                (BodyMode::JbmFemale, "JBM ♀", "JBM Female Body"),
+                                (BodyMode::VanillaMale, "Van ♂", "Vanilla Male Body"),
                             ] {
-                                if ui.selectable_label(self.body_mode == bm, RichText::new(label).size(12.0).strong()).clicked() {
+                                if ui.selectable_label(self.body_mode == bm, RichText::new(label).size(11.6).strong()).on_hover_text(tip).clicked() {
                                     self.body_mode = bm;
                                     self.refresh_body_deform();
                                     self.refresh_armor_deform(true);
@@ -1761,7 +1907,7 @@ impl StudioApp {
                                         }
                                     }
                                 }
-                                if ui.selectable_label(self.show_skeleton, RichText::new("Skeleton").size(11.5)).on_hover_text("Show 3D X-ray Dragonwilds humanoid skeleton").clicked() {
+                                if ui.selectable_label(self.show_skeleton, RichText::new("Bones").size(11.5)).on_hover_text("Show 3D X-ray Dragonwilds humanoid skeleton").clicked() {
                                     self.show_skeleton = !self.show_skeleton;
                                 }
                                 if ui.selectable_label(self.show_outline, RichText::new("Outline").size(11.5)).on_hover_text("Show crisp 3D mesh selection & silhouette outlines").clicked() {
@@ -1891,34 +2037,51 @@ impl StudioApp {
 
                 ui.add_space(4.0);
 
-                // Quick 3D Viewport Tool Ribbon: Orbit / Move / Rotate / Scale / Grab / Push / Form Shape / Smooth / Restore Details
+                // Quick 3D Viewport Tool Ribbon: Orbit / Move / Rotate / Scale / Brushes + Smart Fit / Move Set / Magnet
                 egui::Frame::new()
                     .fill(Color32::from_rgb(13, 25, 39))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 3.5;
                             for (mode, label, tip) in [
-                                (SculptMode::Orbit, "Orbit (Q)", "Orbit camera (Right-drag also orbits anytime)"),
-                                (SculptMode::MoveGizmo, "Move (W)", "3D Move/Drag Gizmo — drag X/Y/Z arrows or center handle"),
-                                (SculptMode::RotateGizmo, "Rotate (E)", "3D Rotate Gizmo — drag X/Y/Z rings or center"),
-                                (SculptMode::ScaleGizmo, "Scale (R)", "3D Scale Gizmo — drag X/Y/Z cubes or center diamond"),
+                                (SculptMode::Orbit, "Orbit", "Orbit camera (Q) — click any piece to select; Right-drag orbits anytime"),
+                                (SculptMode::MoveGizmo, "Move", "Move (W) — Click & drag ANY armor piece directly onto the body, or drag X/Y/Z arrows · Drag background to orbit"),
+                                (SculptMode::RotateGizmo, "Rotate", "Rotate (E) — Drag X/Y/Z rings or drag armor directly"),
+                                (SculptMode::ScaleGizmo, "Scale", "Scale (R) — Drag X/Y/Z cubes or center diamond"),
                             ] {
-                                if ui.selectable_label(self.sculpt_mode == mode, RichText::new(label).size(11.3).strong()).on_hover_text(tip).clicked() {
+                                if ui.selectable_label(self.sculpt_mode == mode, RichText::new(label).size(11.0).strong()).on_hover_text(tip).clicked() {
                                     self.sculpt_mode = mode;
                                 }
                             }
                             ui.separator();
                             for (mode, label, tip) in [
-                                (SculptMode::Grab, "Grab (G)", "Grab & drag armor mesh smoothly"),
+                                (SculptMode::Grab, "Grab", "Local sculpt Grab brush (G) — pull soft regions of armor"),
                                 (SculptMode::Push, "Push", "Push armor outward (Alt: pull inward)"),
-                                (SculptMode::FormShape, "Form Shape (F)", "Paint to seat armor snugly onto body (Alt: loosen)"),
+                                (SculptMode::FormShape, "Form", "Form Shape brush (F) — paint to seat armor snugly onto body (Alt: loosen)"),
                                 (SculptMode::Smooth, "Smooth", "Smooth bumpy folds and transitions"),
-                                (SculptMode::RestoreDetails, "Restore (D)", "Restore original crisp armor details (Alt: erase sculpt)"),
+                                (SculptMode::RestoreDetails, "Restore", "Restore Details brush (D) — restore crisp armor relief (Alt: erase sculpt)"),
                             ] {
-                                if ui.selectable_label(self.sculpt_mode == mode, RichText::new(label).size(11.3).strong()).on_hover_text(tip).clicked() {
+                                if ui.selectable_label(self.sculpt_mode == mode, RichText::new(label).size(11.0).strong()).on_hover_text(tip).clicked() {
                                     self.sculpt_mode = mode;
+                                }
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.move_whole_set, RichText::new("Set").size(10.8))
+                                .on_hover_text("Move / rotate / scale all pieces in the active armor set together");
+                            ui.checkbox(&mut self.magnet_snap, RichText::new("Magnet").size(10.8))
+                                .on_hover_text("Magnetic Body-Snap while dragging (or hold Ctrl while dragging any piece onto the body)");
+                            if !self.armor_set.components.is_empty()
+                                && ui
+                                    .add(egui::Button::new(RichText::new("Smart Fit").size(10.8).strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                                    .on_hover_text("Geometry-aware Smart Auto-Fit: auto-orients, scales, aligns to body surface, clears clipping & projects JBM morphs")
+                                    .clicked()
+                            {
+                                if self.move_whole_set {
+                                    self.smart_fit_entire_set();
+                                } else {
+                                    self.auto_fit_active_component();
                                 }
                             }
                         });
@@ -2061,12 +2224,12 @@ impl StudioApp {
                     "Drop Meshy .glb/.fbx files here · Right-drag: Orbit · Shift-drag: Pan · Wheel: Zoom"
                 } else {
                     match self.sculpt_mode {
-                        SculptMode::MoveGizmo => "Move Gizmo (W): Drag Red X / Green Y / Blue Z arrows or Center ring · Right-drag: Orbit · Ctrl+Z: Undo",
-                        SculptMode::RotateGizmo => "Rotate Gizmo (E): Drag Red X / Green Y / Blue Z rings or Center · Right-drag: Orbit · Ctrl+Z: Undo",
-                        SculptMode::ScaleGizmo => "Scale Gizmo (R): Drag X/Y/Z cubes to stretch or Center diamond for uniform scale · Ctrl+Z: Undo",
+                        SculptMode::MoveGizmo => "Drag ANY armor piece directly onto the body · Hold Ctrl (or Magnet): Snap to Body · Drag background / Right-drag: Orbit",
+                        SculptMode::RotateGizmo => "Rotate (E): Drag armor or Red X / Green Y / Blue Z rings · Drag background / Right-drag: Orbit · Ctrl+Z: Undo",
+                        SculptMode::ScaleGizmo => "Scale (R): Drag X/Y/Z cubes or Center diamond · Drag background / Right-drag: Orbit · Ctrl+Z: Undo",
                         SculptMode::FormShape => "Form Shape Brush (F): Paint to conform armor onto body · Alt: Loosen · [ / ]: Brush Size",
                         SculptMode::RestoreDetails => "Restore Details Brush (D): Paint to restore crisp armor relief · Alt: Erase Sculpt · [ / ]: Brush Size",
-                        _ => "Q/W/E/R: Orbit/Move/Rotate/Scale · G/F/D: Grab/Form/Restore · Right-drag: Orbit · Ctrl+Z: Undo",
+                        _ => "Click any armor piece to select · W/E/R: Move/Rotate/Scale · G/F/D: Grab/Form/Restore · Ctrl+Z: Undo",
                     }
                 };
                 ui.painter().text(
@@ -2405,6 +2568,66 @@ impl StudioApp {
         }
     }
 
+    fn screen_ray_at(&self, rect: egui::Rect, p: egui::Pos2) -> crate::math::Ray {
+        let aspect = rect.width().max(1.0) / rect.height().max(1.0);
+        let nx = ((p.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
+        let ny = 1.0 - ((p.y - rect.top()) / rect.height().max(1.0)) * 2.0;
+        self.camera.screen_ray(nx, ny, aspect)
+    }
+
+    /// Raycasts ALL visible armor pieces and returns the closest hit `(component_idx, RayHit)`.
+    fn pick_armor_under_cursor(&self, rect: egui::Rect, p: egui::Pos2) -> Option<(usize, RayHit)> {
+        if !self.show_armor {
+            return None;
+        }
+        let ray = self.screen_ray_at(rect, p);
+        let mut best: Option<(usize, RayHit)> = None;
+        for (i, comp) in self.armor_set.components.iter().enumerate() {
+            if !comp.visible {
+                continue;
+            }
+            let m = &comp.workspace.mesh;
+            if let Some(hit) = m.bvh.as_ref().and_then(|b| b.raycast(&m.working_pos, &m.working_norm, &m.indices, ray)) {
+                if best.is_none_or(|(_, bh)| hit.t < bh.t) {
+                    best = Some((i, hit));
+                }
+            }
+        }
+        best
+    }
+
+    /// Raycasts the active Dragonwilds character body and head for live magnetic body-snapping!
+    fn pick_body_under_cursor(&self, rect: egui::Rect, p: egui::Pos2) -> Option<RayHit> {
+        let ray = self.screen_ray_at(rect, p);
+        let mut best: Option<RayHit> = None;
+        for mesh in [self.active_body(), self.active_head()].into_iter().flatten() {
+            if let Some(hit) = mesh.bvh.as_ref().and_then(|b| b.raycast(&mesh.working_pos, &mesh.working_norm, &mesh.indices, ray)) {
+                if best.is_none_or(|bh| hit.t < bh.t) {
+                    best = Some(hit);
+                }
+            }
+        }
+        best
+    }
+
+    /// Returns the indices of components to transform together (active piece, or entire active detected set when `Move Set` is enabled).
+    fn transform_target_indices(&self) -> Vec<usize> {
+        let Some(ai) = self.armor_set.active_idx else { return Vec::new(); };
+        if !self.move_whole_set {
+            return vec![ai];
+        }
+        let Some(active_grp) = self.armor_set.components.get(ai).map(|c| c.set_group.to_ascii_lowercase()) else {
+            return vec![ai];
+        };
+        self.armor_set
+            .components
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.visible && c.set_group.to_ascii_lowercase() == active_grp)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn handle_viewport_input(&mut self, ctx: &egui::Context, rect: egui::Rect, resp: &egui::Response) {
         // Keyboard Undo/Redo + Quick Tool Hotkeys (Q/W/E/R/G/F/D/[ / ])
         let typing = ctx.egui_wants_keyboard_input();
@@ -2441,6 +2664,7 @@ impl StudioApp {
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
         let delta = resp.drag_delta();
         let shift = ctx.input(|i| i.modifiers.shift);
+        let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let alt = ctx.input(|i| i.modifiers.alt);
         let scroll = ctx.input(|i| if resp.hovered() { i.smooth_scroll_delta.y } else { 0.0 });
         if scroll.abs() > 0.01 {
@@ -2464,30 +2688,111 @@ impl StudioApp {
             self.camera.pitch = (self.camera.pitch + delta.y * 0.008).clamp(-1.45, 1.45);
             return;
         }
+        // In Orbit mode, clicking any armor piece directly in the viewport selects it!
+        if self.sculpt_mode == SculptMode::Orbit && resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = pointer_pos.filter(|p| rect.contains(*p)) {
+                if let Some((ci, _)) = self.pick_armor_under_cursor(rect, p) {
+                    self.armor_set.active_idx = Some(ci);
+                    self.edit_target = "neutral".into();
+                }
+            }
+        }
 
-        // Interactive 3D Transform Gizmo (Move / Rotate / Scale)
+        // Interactive Direct Armor Grab + 3D Transform Gizmo (Move / Rotate / Scale)
         let is_gizmo = matches!(
             self.sculpt_mode,
             SculptMode::MoveGizmo | SculptMode::RotateGizmo | SculptMode::ScaleGizmo
         );
         if is_gizmo {
             self.hover_hit = None;
-            if let Some(p) = pointer_pos.filter(|p| rect.contains(*p)) {
-                self.gizmo_hover = self.hit_test_gizmo(rect, p);
-            } else {
-                self.gizmo_hover = GizmoAxis::None;
+            let hovered_ptr = pointer_pos.filter(|p| rect.contains(*p));
+            if self.gizmo_dragging == GizmoAxis::None && !self.gizmo_dragging_orbit {
+                if let Some(p) = hovered_ptr {
+                    self.gizmo_hover = self.hit_test_gizmo(rect, p);
+                    self.hover_armor_idx = if self.gizmo_hover == GizmoAxis::None {
+                        self.pick_armor_under_cursor(rect, p).map(|(i, _)| i)
+                    } else {
+                        self.armor_set.active_idx
+                    };
+                } else {
+                    self.gizmo_hover = GizmoAxis::None;
+                    self.hover_armor_idx = None;
+                }
             }
+            if self.gizmo_dragging != GizmoAxis::None {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if self.gizmo_hover != GizmoAxis::None {
+                ctx.set_cursor_icon(egui::CursorIcon::Move);
+            } else if self.hover_armor_idx.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+
             let primary_down = resp.dragged_by(egui::PointerButton::Primary)
                 || (resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down()));
-            if primary_down && !shift && self.active_anim_idx == 0 {
-                if self.gizmo_dragging == GizmoAxis::None {
-                    let ax = if self.gizmo_hover != GizmoAxis::None { self.gizmo_hover } else { GizmoAxis::Free };
-                    self.gizmo_dragging = ax;
-                    if let Some(ws) = self.active_ws_mut() {
-                        ws.push_undo();
+            if primary_down && !shift {
+                if self.gizmo_dragging == GizmoAxis::None && !self.gizmo_dragging_orbit {
+                    if self.active_anim_idx == 0 && self.gizmo_hover != GizmoAxis::None {
+                        // Grabbed a 3D Gizmo X/Y/Z handle or center ring
+                        self.gizmo_dragging = self.gizmo_hover;
+                        for ci in self.transform_target_indices() {
+                            if let Some(c) = self.armor_set.components.get_mut(ci) {
+                                c.workspace.push_undo();
+                            }
+                        }
+                    } else if self.active_anim_idx == 0 && self.hover_armor_idx.is_some() {
+                        // Directly grabbed an armor piece right in the 3D viewport -> select it and drag freely!
+                        let picked = self.hover_armor_idx.unwrap();
+                        self.armor_set.active_idx = Some(picked);
+                        self.edit_target = "neutral".into();
+                        self.gizmo_dragging = GizmoAxis::Free;
+                        for ci in self.transform_target_indices() {
+                            if let Some(c) = self.armor_set.components.get_mut(ci) {
+                                c.workspace.push_undo();
+                            }
+                        }
+                    } else {
+                        // Dragging empty background smoothly orbits the camera without switching modes!
+                        self.gizmo_dragging_orbit = true;
                     }
                 }
-                if delta.length_sq() > 0.0 {
+                if self.gizmo_dragging_orbit {
+                    if delta.length_sq() > 0.0 {
+                        self.camera.yaw -= delta.x * 0.008;
+                        self.camera.pitch = (self.camera.pitch + delta.y * 0.008).clamp(-1.45, 1.45);
+                    }
+                    return;
+                }
+                if delta.length_sq() > 0.0 && self.active_anim_idx == 0 {
+                    // Magnetic Body-Snap: when dragging an armor piece with Magnet ON or holding Ctrl,
+                    // snap it directly onto the character body/head surface under the mouse cursor!
+                    if self.sculpt_mode == SculptMode::MoveGizmo
+                        && self.gizmo_dragging == GizmoAxis::Free
+                        && (self.magnet_snap || ctrl)
+                    {
+                        if let Some(p) = hovered_ptr {
+                            if let Some(body_hit) = self.pick_body_under_cursor(rect, p) {
+                                let target_idxs = self.transform_target_indices();
+                                let jbm_f = self.body_mode.is_jbm_f();
+                                let target = self.edit_target.clone();
+                                if let Some(cur_center) = self.active_ws().map(|w| w.live_center()) {
+                                    // Seat gently outside body surface along surface normal
+                                    let goal = body_hit.pos + body_hit.normal * (self.form_clearance_cm + 2.5);
+                                    let shift_vec = goal - cur_center;
+                                    for ci in target_idxs {
+                                        if let Some(c) = self.armor_set.components.get_mut(ci) {
+                                            let l = c.workspace.layer_mut(&target);
+                                            l.translate[0] += shift_vec.x;
+                                            l.translate[1] += shift_vec.y;
+                                            l.translate[2] += shift_vec.z;
+                                            c.workspace.evaluate(jbm_f, &self.sliders, false);
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
                     if let Some((c, len)) = self.gizmo_origin_and_len() {
                         let (_, _, right, up) = self.camera.basis();
                         let dist = (self.camera.eye() - c).len().max(20.0);
@@ -2513,72 +2818,80 @@ impl StudioApp {
                         };
                         let target = self.edit_target.clone();
                         let jbm_f = self.body_mode.is_jbm_f();
-                        if let Some(ws) = self.armor_set.active_mut().map(|comp| &mut comp.workspace) {
-                            match self.sculpt_mode {
-                                SculptMode::MoveGizmo => {
-                                    let l = ws.layer_mut(&target);
-                                    match self.gizmo_dragging {
-                                        GizmoAxis::X => l.translate[0] += axis_proj(Vec3::new(1.0, 0.0, 0.0)),
-                                        GizmoAxis::Y => l.translate[1] += axis_proj(Vec3::new(0.0, 1.0, 0.0)),
-                                        GizmoAxis::Z => l.translate[2] += axis_proj(Vec3::new(0.0, 0.0, 1.0)),
-                                        GizmoAxis::Free | GizmoAxis::None => {
-                                            let mv = right * (delta.x * px_cm) - up * (delta.y * px_cm);
-                                            l.translate[0] += mv.x;
-                                            l.translate[1] += mv.y;
-                                            l.translate[2] += mv.z;
-                                        }
-                                    }
-                                }
-                                SculptMode::RotateGizmo => {
-                                    let l = ws.layer_mut("neutral");
-                                    let deg = (delta.x - delta.y) * 0.55;
-                                    match self.gizmo_dragging {
-                                        GizmoAxis::X => l.rotate_deg[0] = (l.rotate_deg[0] + deg).clamp(-180.0, 180.0),
-                                        GizmoAxis::Y => l.rotate_deg[1] = (l.rotate_deg[1] + deg).clamp(-180.0, 180.0),
-                                        GizmoAxis::Z => l.rotate_deg[2] = (l.rotate_deg[2] - delta.x * 0.65).clamp(-180.0, 180.0),
-                                        GizmoAxis::Free | GizmoAxis::None => {
-                                            l.rotate_deg[2] = (l.rotate_deg[2] - delta.x * 0.55).clamp(-180.0, 180.0);
-                                            l.rotate_deg[0] = (l.rotate_deg[0] + delta.y * 0.55).clamp(-180.0, 180.0);
-                                        }
-                                    }
-                                }
-                                SculptMode::ScaleGizmo => {
-                                    let l = ws.layer_mut(&target);
-                                    match self.gizmo_dragging {
-                                        GizmoAxis::X => {
-                                            let d = axis_proj(Vec3::new(1.0, 0.0, 0.0)) * 0.025;
-                                            l.scale[0] = (l.scale[0] + d).clamp(0.05, 4.0);
-                                        }
-                                        GizmoAxis::Y => {
-                                            let d = axis_proj(Vec3::new(0.0, 1.0, 0.0)) * 0.025;
-                                            l.scale[1] = (l.scale[1] + d).clamp(0.05, 4.0);
-                                        }
-                                        GizmoAxis::Z => {
-                                            let d = axis_proj(Vec3::new(0.0, 0.0, 1.0)) * 0.025;
-                                            l.scale[2] = (l.scale[2] + d).clamp(0.05, 4.0);
-                                        }
-                                        GizmoAxis::Free | GizmoAxis::None => {
-                                            let f = (1.0 + (delta.x - delta.y) * 0.0045).clamp(0.85, 1.15);
-                                            for k in 0..3 {
-                                                l.scale[k] = (l.scale[k] * f).clamp(0.05, 4.0);
+                        let target_idxs = self.transform_target_indices();
+                        for ci in target_idxs {
+                            if let Some(ws) = self.armor_set.components.get_mut(ci).map(|comp| &mut comp.workspace) {
+                                match self.sculpt_mode {
+                                    SculptMode::MoveGizmo => {
+                                        let l = ws.layer_mut(&target);
+                                        match self.gizmo_dragging {
+                                            GizmoAxis::X => l.translate[0] += axis_proj(Vec3::new(1.0, 0.0, 0.0)),
+                                            GizmoAxis::Y => l.translate[1] += axis_proj(Vec3::new(0.0, 1.0, 0.0)),
+                                            GizmoAxis::Z => l.translate[2] += axis_proj(Vec3::new(0.0, 0.0, 1.0)),
+                                            GizmoAxis::Free | GizmoAxis::None => {
+                                                let mv = right * (delta.x * px_cm) - up * (delta.y * px_cm);
+                                                l.translate[0] += mv.x;
+                                                l.translate[1] += mv.y;
+                                                l.translate[2] += mv.z;
                                             }
                                         }
                                     }
+                                    SculptMode::RotateGizmo => {
+                                        let l = ws.layer_mut("neutral");
+                                        let deg = (delta.x - delta.y) * 0.55;
+                                        match self.gizmo_dragging {
+                                            GizmoAxis::X => l.rotate_deg[0] = (l.rotate_deg[0] + deg).clamp(-180.0, 180.0),
+                                            GizmoAxis::Y => l.rotate_deg[1] = (l.rotate_deg[1] + deg).clamp(-180.0, 180.0),
+                                            GizmoAxis::Z => l.rotate_deg[2] = (l.rotate_deg[2] - delta.x * 0.65).clamp(-180.0, 180.0),
+                                            GizmoAxis::Free | GizmoAxis::None => {
+                                                l.rotate_deg[2] = (l.rotate_deg[2] - delta.x * 0.55).clamp(-180.0, 180.0);
+                                                l.rotate_deg[0] = (l.rotate_deg[0] + delta.y * 0.55).clamp(-180.0, 180.0);
+                                            }
+                                        }
+                                    }
+                                    SculptMode::ScaleGizmo => {
+                                        let l = ws.layer_mut(&target);
+                                        match self.gizmo_dragging {
+                                            GizmoAxis::X => {
+                                                let d = axis_proj(Vec3::new(1.0, 0.0, 0.0)) * 0.025;
+                                                l.scale[0] = (l.scale[0] + d).clamp(0.05, 4.0);
+                                            }
+                                            GizmoAxis::Y => {
+                                                let d = axis_proj(Vec3::new(0.0, 1.0, 0.0)) * 0.025;
+                                                l.scale[1] = (l.scale[1] + d).clamp(0.05, 4.0);
+                                            }
+                                            GizmoAxis::Z => {
+                                                let d = axis_proj(Vec3::new(0.0, 0.0, 1.0)) * 0.025;
+                                                l.scale[2] = (l.scale[2] + d).clamp(0.05, 4.0);
+                                            }
+                                            GizmoAxis::Free | GizmoAxis::None => {
+                                                let f = (1.0 + (delta.x - delta.y) * 0.0045).clamp(0.85, 1.15);
+                                                for k in 0..3 {
+                                                    l.scale[k] = (l.scale[k] * f).clamp(0.05, 4.0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
+                                ws.evaluate(jbm_f, &self.sliders, false);
                             }
-                            ws.evaluate(jbm_f, &self.sliders, false);
                         }
                     }
                 }
-            } else if self.gizmo_dragging != GizmoAxis::None {
-                self.gizmo_dragging = GizmoAxis::None;
-                self.refresh_armor_deform(true);
+            } else {
+                if self.gizmo_dragging != GizmoAxis::None {
+                    self.gizmo_dragging = GizmoAxis::None;
+                    self.refresh_armor_deform(true);
+                }
+                self.gizmo_dragging_orbit = false;
             }
             return;
         }
         self.gizmo_hover = GizmoAxis::None;
         self.gizmo_dragging = GizmoAxis::None;
+        self.gizmo_dragging_orbit = false;
+        self.hover_armor_idx = None;
 
         // Compute BVH raycast hit on armor mesh for live brush ring & sculpting
         let aspect = rect.width().max(1.0) / rect.height().max(1.0);
@@ -2762,13 +3075,30 @@ impl StudioApp {
                 if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
-                        egui::Button::new(RichText::new("✨ Auto-Fit to Body (Snap + Anti-Clip + Morphs)").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
+                        egui::Button::new(RichText::new("Smart Auto-Fit to Body (Orient + Conform + Morphs)").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
                     )
+                    .on_hover_text("Automatically stands upright, finds best front facing, scales to body proportions, aligns to body surface, clears clipping & projects M429/M438 morphs")
                     .clicked()
                 {
-                    if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }
                     self.auto_fit_active_component();
                 }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Smart Fit Entire Set")
+                        .on_hover_text("Run geometry-aware Smart Auto-Fit across every visible piece in your Armor Set")
+                        .clicked()
+                    {
+                        self.smart_fit_entire_set();
+                    }
+                    if ui
+                        .button("Split Into Parts")
+                        .on_hover_text("Automatically split a combined armor set mesh into individually grabbable Helmet / Torso / Pauldrons / Legs pieces")
+                        .clicked()
+                    {
+                        self.split_active_into_parts();
+                    }
+                });
                 ui.add_space(6.0);
 
                 let cur_anchor = self.armor_set.active().map(|c| c.anchor).unwrap_or(BodyAnchor::Torso);

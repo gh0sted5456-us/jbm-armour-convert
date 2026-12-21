@@ -77,6 +77,7 @@ impl BodyAnchor {
     }
 
     /// Guess best anchor from a Meshy / GLB / FBX filename!
+    #[allow(dead_code)]
     pub fn infer_from_name(name: &str) -> Self {
         let s = name.to_ascii_lowercase();
         if s.contains("helm") || s.contains("head") || s.contains("hood") || s.contains("crown") || s.contains("mask") || s.contains("hat") {

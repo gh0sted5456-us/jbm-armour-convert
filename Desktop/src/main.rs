@@ -12,6 +12,7 @@ mod math;
 mod mesh;
 mod renderer;
 mod runtime;
+mod smart_fit;
 mod updater;
 
 use conversion::{convert, inspect};
