@@ -79,7 +79,8 @@ fn point_body_region(p: Vec3) -> u8 {
     0 // Center Torso / Pelvis
 }
 
-/// Computes exact quantitative fit, clipping, and triangle warp/stretch diagnostics for `mesh` vs `body`.
+/// Computes exact quantitative fit, clipping (both vertex AND triangle-centroid checks),
+/// and triangle warp/stretch diagnostics for `mesh` vs `body`.
 pub fn evaluate_fit_diagnostics(mesh: &Mesh3D, body: &Mesh3D) -> FitDiagnostics {
     let nv = mesh.working_pos.len();
     if nv == 0 {
@@ -87,13 +88,25 @@ pub fn evaluate_fit_diagnostics(mesh: &Mesh3D, body: &Mesh3D) -> FitDiagnostics 
     }
     let bvh = body.bvh.as_ref();
     let step = (nv / 2048).max(1);
-    let sample_idxs: Vec<usize> = (0..nv).step_by(step).collect();
+    let mut probe_pts: Vec<Vec3> = (0..nv).step_by(step).map(|vi| mesh.working_pos[vi]).collect();
+    // Also probe triangle centroids so coarse 10k-tri Meshy triangles slicing across curved breasts/hips
+    // are ALWAYS caught honestly!
+    let nt = mesh.indices.len() / 3;
+    let cstep = (nt / 2048).max(1);
+    for t in (0..nt).step_by(cstep) {
+        if mesh.deleted_tris[t] {
+            continue;
+        }
+        let a = mesh.working_pos[mesh.indices[t * 3] as usize];
+        let b = mesh.working_pos[mesh.indices[t * 3 + 1] as usize];
+        let c = mesh.working_pos[mesh.indices[t * 3 + 2] as usize];
+        probe_pts.push((a + b + c) * (1.0 / 3.0));
+    }
 
     let (clip_n, sum_clr, max_gap, valid_n) = if let Some(bvh) = bvh {
-        sample_idxs
+        probe_pts
             .par_iter()
-            .map(|&vi| {
-                let p = mesh.working_pos[vi];
+            .map(|&p| {
                 if let Some(hit) = bvh.nearest_surface(&body.working_pos, &body.indices, p) {
                     let ia = body.indices[hit.tri_idx * 3] as usize;
                     let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
@@ -103,7 +116,7 @@ pub fn evaluate_fit_diagnostics(mesh: &Mesh3D, body: &Mesh3D) -> FitDiagnostics 
                         + body.working_norm[ic] * hit.bary[2])
                         .normalize_or_zero();
                     let signed = (p - hit.point).dot(bn);
-                    let clip = if signed < -0.05 && signed > -10.0 { 1usize } else { 0 };
+                    let clip = if signed < -0.05 && signed > -18.0 { 1usize } else { 0 };
                     let gap = signed.max(0.0).min(25.0);
                     (clip, gap, gap, 1usize)
                 } else {
@@ -179,10 +192,10 @@ pub fn evaluate_fit_diagnostics(mesh: &Mesh3D, body: &Mesh3D) -> FitDiagnostics 
     }
 }
 
-/// Multi-Slice Z-Cage Silhouette Fit:
-/// Samples 16 horizontal cross-sections of both the armor core and live body, computes smooth
-/// spline-filtered `(cx, cy, sx, sy)` transforms per height band, and smoothly guides the armor
-/// onto the body's shoulder/chest/waist/hip silhouette WITHOUT collapsing plates, straps, or spikes!
+/// Multi-Slice Z-Cage Silhouette Fit (Full 99th-Percentile Bust/Hip Body Envelope):
+/// Samples 16 horizontal cross-sections of both the armor core and live body (capturing full front
+/// bust projection and outer hip contour), computes smooth spline-filtered `(cx, cy, sx, sy)` transforms
+/// per height band, and smoothly expands/shapes the armor around the body WITHOUT collapsing plates or spikes!
 pub fn apply_z_slice_cage_fit(
     ws: &mut ArmorWorkspace,
     body: &Mesh3D,
@@ -190,7 +203,10 @@ pub fn apply_z_slice_cage_fit(
     clearance_cm: f32,
     strength: f32,
 ) -> usize {
-    if !matches!(anchor, BodyAnchor::Torso | BodyAnchor::Legs | BodyAnchor::FullBody | BodyAnchor::WaistBelt) {
+    if !matches!(
+        anchor,
+        BodyAnchor::Torso | BodyAnchor::DressTunic | BodyAnchor::Legs | BodyAnchor::FullBody | BodyAnchor::WaistBelt
+    ) {
         return 0;
     }
     let nv = ws.mesh.working_pos.len();
@@ -202,10 +218,11 @@ pub fn apply_z_slice_cage_fit(
     let z_hi = ws.mesh.working_pos.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
     let z_span = (z_hi - z_lo).max(1.0);
     const SLICES: usize = 16;
-    let band_h = (z_span / SLICES as f32).max(3.0);
+    let band_h = (z_span / SLICES as f32).max(3.5);
 
-    // Per-slice core ellipse `(cx, cy, rx, ry)`
-    let slice_profile = |pts: &[Vec3], zc: f32, half_h: f32, torso_core_only: bool| -> Option<(f32, f32, f32, f32)> {
+    // Per-slice cross-section `(cx, cy, rx, ry)`: use true 1st..99th envelope on BODY (so full bust + hips
+    // are never chopped off!), and robust 8th..92nd core on ARMOR (ignoring decorative feathers/spikes).
+    let slice_profile = |pts: &[Vec3], zc: f32, half_h: f32, torso_core_only: bool, lo_f: f32, hi_f: f32| -> Option<(f32, f32, f32, f32)> {
         let mut xs = Vec::new();
         let mut ys = Vec::new();
         for &p in pts {
@@ -222,8 +239,8 @@ pub fn apply_z_slice_cage_fit(
         }
         xs.sort_by(|a, b| a.total_cmp(b));
         ys.sort_by(|a, b| a.total_cmp(b));
-        let il = (xs.len() as f32 * 0.10) as usize;
-        let ih = ((xs.len() as f32 * 0.90) as usize).min(xs.len() - 1);
+        let il = (xs.len() as f32 * lo_f) as usize;
+        let ih = ((xs.len() as f32 * hi_f) as usize).min(xs.len() - 1);
         let cx = (xs[il] + xs[ih]) * 0.5;
         let cy = (ys[il] + ys[ih]) * 0.5;
         let rx = ((xs[ih] - xs[il]) * 0.5).max(2.0);
@@ -237,15 +254,16 @@ pub fn apply_z_slice_cage_fit(
 
     for s in 0..SLICES {
         let zc = z_lo + ((s as f32 + 0.5) / SLICES as f32) * z_span;
-        let body_p = slice_profile(&body.working_pos, zc, band_h * 0.85, true);
-        let arm_p = slice_profile(&ws.mesh.working_pos, zc, band_h * 0.85, true);
+        let body_p = slice_profile(&body.working_pos, zc, band_h * 0.85, true, 0.01, 0.99);
+        let arm_p = slice_profile(&ws.mesh.working_pos, zc, band_h * 0.85, true, 0.08, 0.92);
         if let (Some((bcx, bcy, brx, bry)), Some((acx, acy, arx, ary))) = (body_p, arm_p) {
-            let target_rx = brx + clearance_cm + 0.85;
-            let target_ry = bry + clearance_cm + 0.85;
-            // Bounded scale ratios prevent extreme distortion on flared skirts or bulky pauldrons
-            let sx = (target_rx / arx).clamp(0.76, 1.32);
-            let sy = (target_ry / ary).clamp(0.76, 1.32);
-            shift_xy[s] = ((bcx - acx).clamp(-8.0, 8.0), (bcy - acy).clamp(-8.0, 8.0));
+            let target_rx = brx + clearance_cm + 1.10;
+            let target_ry = bry + clearance_cm + 1.25;
+            // Allow generous outward expansion (up to 1.60x) so narrow Meshy corsets expand cleanly over bust/hips,
+            // while keeping inward shrinking conservative (0.82x) so wide feather collars & skirts keep their flair!
+            let sx = (target_rx / arx).clamp(0.82, 1.60);
+            let sy = (target_ry / ary).clamp(0.82, 1.65);
+            shift_xy[s] = ((bcx - acx).clamp(-10.0, 10.0), (bcy - acy).clamp(-10.0, 10.0));
             scale_xy[s] = (sx, sy);
             anchor_xy[s] = (acx, acy);
         }
@@ -410,10 +428,10 @@ pub fn apply_arap_warp_free_conform(
                     + body.working_norm[ic] * hit.bary[2])
                     .normalize_or_zero();
                 let signed = (p - hit.point).dot(bn);
-                if signed < clearance_cm && signed > -7.5 {
-                    // Always push clipping vertices cleanly outside skin!
-                    let push = (clearance_cm - signed).min(3.5);
-                    p + bn * (push * 0.72)
+                if signed < clearance_cm && signed > -18.0 {
+                    // Always push clipping vertices cleanly outside skin (even deep chest/hip penetrations!)
+                    let push = (clearance_cm - signed).min(8.0);
+                    p + bn * (push * 0.78)
                 } else if signed > clearance_cm && signed < pull_reach && c_str > 0.02 {
                     // Gently seat floating loose shell, damped heavily by per-vertex rigidity so plates never collapse!
                     let flex = (1.0 - vert_rigidity[i]).max(0.02);
@@ -477,9 +495,9 @@ pub fn apply_arap_warp_free_conform(
                 let cur_det = p - avg / nb.len() as f32;
                 p += (orig_detail[i] - cur_det) * (det_w * 0.65);
             }
-            for _ in 0..2 {
+            for _ in 0..3 {
                 if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) {
-                    if hit.dist_sq < (clearance_cm + 4.0).powi(2) {
+                    if hit.dist_sq < (clearance_cm + 18.0).powi(2) {
                         let ia = body.indices[hit.tri_idx * 3] as usize;
                         let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
                         let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
@@ -488,8 +506,8 @@ pub fn apply_arap_warp_free_conform(
                             + body.working_norm[ic] * hit.bary[2])
                             .normalize_or_zero();
                         let signed = (p - hit.point).dot(bn);
-                        if signed < clearance_cm && signed > -7.5 {
-                            p += bn * (clearance_cm - signed + 0.05);
+                        if signed < clearance_cm && signed > -18.0 {
+                            p += bn * (clearance_cm - signed + 0.08);
                         }
                     }
                 }
@@ -497,6 +515,65 @@ pub fn apply_arap_warp_free_conform(
             p
         })
         .collect();
+
+    // Phase D: Bidirectional Skin-Poke Elimination!
+    // Catches curved body skin (breasts, ribcage, thighs) poking through the INTERIOR of coarse
+    // armor triangles even when triangle vertices themselves sit just outside the skin!
+    let mut final_pos = final_pos;
+    let nt = ws.mesh.indices.len() / 3;
+    for _pass in 0..2 {
+        let mut tri_pushes: Vec<(u32, Vec3)> = Vec::new();
+        // Check every armor triangle centroid against body BVH; if the triangle chord dips into skin,
+        // push all 3 vertices cleanly outward so curved breasts/ribs never poke through coarse faces!
+        let cent_pushes: Vec<(usize, Vec3)> = (0..nt)
+            .into_par_iter()
+            .filter(|&t| !ws.mesh.deleted_tris[t])
+            .filter_map(|t| {
+                let ia = ws.mesh.indices[t * 3] as usize;
+                let ib = ws.mesh.indices[t * 3 + 1] as usize;
+                let ic = ws.mesh.indices[t * 3 + 2] as usize;
+                let c = (final_pos[ia] + final_pos[ib] + final_pos[ic]) * (1.0 / 3.0);
+                let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, c)?;
+                if hit.dist_sq > (clearance_cm + 10.0).powi(2) {
+                    return None;
+                }
+                let ba = body.indices[hit.tri_idx * 3] as usize;
+                let bb = body.indices[hit.tri_idx * 3 + 1] as usize;
+                let bc = body.indices[hit.tri_idx * 3 + 2] as usize;
+                let bn = (body.working_norm[ba] * hit.bary[0]
+                    + body.working_norm[bb] * hit.bary[1]
+                    + body.working_norm[bc] * hit.bary[2])
+                    .normalize_or_zero();
+                let signed = (c - hit.point).dot(bn);
+                if signed < clearance_cm && signed > -14.0 {
+                    Some((t, bn * (clearance_cm - signed + 0.12)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if cent_pushes.is_empty() {
+            break;
+        }
+        let mut v_max_push: Vec<(Vec3, f32)> = vec![(Vec3::ZERO, 0.0); nv];
+        for (t, push) in cent_pushes {
+            let pm = push.len();
+            for k in 0..3 {
+                let vi = ws.mesh.indices[t * 3 + k] as usize;
+                if pm > v_max_push[vi].1 {
+                    v_max_push[vi] = (push, pm);
+                }
+            }
+        }
+        for (vi, (push, pm)) in v_max_push.into_iter().enumerate() {
+            if pm > 1e-4 {
+                tri_pushes.push((vi as u32, push));
+            }
+        }
+        for (vi, push) in tri_pushes {
+            final_pos[vi as usize] += push;
+        }
+    }
 
     let deltas: Vec<(u32, [f32; 3])> = (0..nv)
         .filter_map(|i| {
@@ -561,11 +638,43 @@ pub fn classify_armor_geometry(mesh: &Mesh3D, name: &str) -> BodyAnchor {
     if s.contains("cape") || s.contains("cloak") || s.contains("wings") || s.contains("backpack") {
         return BodyAnchor::BackCape;
     }
+    // Helper to check if a torso/top piece is tall enough to be a Dress/Tunic (collar -> mid-thigh skirt!)
+    let is_tall_dress = || -> bool {
+        if mesh.base_pos.len() < 4 {
+            return false;
+        }
+        let (p05, p95) = robust_percentile_bounds(&mesh.base_pos, 0.03, 0.97);
+        let ext = p95 - p05;
+        let h = ext.z.max(ext.y).max(1e-4);
+        let w = ext.x.max(ext.y.min(ext.z)).max(1e-4);
+        h / w > 1.28
+    };
+
+    if s.contains("dress") || s.contains("robe") || s.contains("gown") || s.contains("surcoat") {
+        return BodyAnchor::DressTunic;
+    }
+    if s.contains("top")
+        || s.contains("bodice")
+        || s.contains("corset")
+        || s.contains("shirt")
+        || s.contains("jacket")
+        || s.contains("coat")
+        || s.contains("jerkin")
+        || s.contains("breastplate")
+        || s.contains("brigandine")
+        || s.contains("chest")
+        || s.contains("cuirass")
+        || s.contains("platebody")
+        || s.contains("torso")
+        || s.contains("vest")
+        || s.contains("tunic")
+        || s.contains("hauberk")
+        || s.contains("chainbody")
+    {
+        return if is_tall_dress() { BodyAnchor::DressTunic } else { BodyAnchor::Torso };
+    }
     if s.contains("leg") || s.contains("pant") || s.contains("greave") || s.contains("chap") || s.contains("skirt") || s.contains("lower") {
         return BodyAnchor::Legs;
-    }
-    if s.contains("chest") || s.contains("cuirass") || s.contains("platebody") || s.contains("torso") || s.contains("vest") || s.contains("tunic") || s.contains("hauberk") || s.contains("chainbody") {
-        return BodyAnchor::Torso;
     }
 
     // Generic name (e.g. "Meshy_AI_Armor", "KnightSet", "model") -> inspect 3D geometry!
@@ -680,6 +789,12 @@ pub fn real_body_target_box(body: &Mesh3D, head: Option<&Mesh3D>, anchor: BodyAn
             }
             (fallback_min, fallback_max)
         }
+        BodyAnchor::DressTunic => {
+            if let Some((lo, hi)) = slice_box(34.0, 156.0, -25.0, 25.0) {
+                return (lo - Vec3::new(2.0, 2.0, 0.5), hi + Vec3::new(2.0, 2.2, 1.5));
+            }
+            (fallback_min, fallback_max)
+        }
         BodyAnchor::Legs => {
             if let Some((lo, hi)) = slice_box(2.0, 104.0, -24.0, 24.0) {
                 return (lo - Vec3::new(1.6, 1.6, 0.0), hi + Vec3::new(1.6, 1.8, 1.0));
@@ -779,11 +894,12 @@ pub fn smart_fit_to_body(
 }
 
 /// Full Geometry-Aware Warp-Minimizing Smart Auto-Fit with selectable `FitStyle`:
-/// 1. Auto-detects upright (Y-up vs Z-up) and best yaw facing (`0°/90°/180°/-90°`, `0°`-biased)
-/// 2. Computes spike-resistant percentile shell scale + Rayon coordinate-descent surface alignment
-/// 3. Runs Multi-Slice Z-Cage Silhouette Fit (hugs exact shoulders/waist/hips with zero plate collapse)
-/// 4. Runs ARAP Edge-Length-Preserving Conform + Rigid Feature Protection + Anti-Clip clearance
-/// 5. Projects all M429/M438 JBM morphs & computes quantitative `FitDiagnostics` scorecard!
+/// - If the user has ALREADY manually moved/scaled the piece onto the body (`keep_user_placement`),
+///   Smart Fit RESPECTS their chosen height & placement (never yanking it back to a hardcoded box!),
+///   and performs fine local X/Y alignment + Full-Bust/Hip Z-Slice Cage Fit + ARAP Anti-Warp Conform
+///   + Bidirectional Skin-Poke Elimination + M429/M438 Morph Projection right where they placed it!
+/// - Otherwise (fresh off-scale import or explicit Anchor Snap), runs full auto-orientation,
+///   spike-resistant scaling, anchor alignment, Z-Slice Cage, ARAP Conform, and morph projection.
 pub fn smart_fit_to_body_styled(
     ws: &mut ArmorWorkspace,
     body: &Mesh3D,
@@ -796,194 +912,268 @@ pub fn smart_fit_to_body_styled(
     style: FitStyle,
     do_conform: bool,
 ) -> SmartFitReport {
+    smart_fit_inner(ws, body, head, anchor, sex, jbm_f, sliders, clearance_cm, style, do_conform, false)
+}
+
+/// Runs Smart Auto-Fit while **preserving the user's current manual placement** on the body
+/// (only resetting & auto-snapping if the armor is far away from the body or off-scale).
+pub fn smart_fit_in_place(
+    ws: &mut ArmorWorkspace,
+    body: &Mesh3D,
+    head: Option<&Mesh3D>,
+    anchor: BodyAnchor,
+    sex: char,
+    jbm_f: bool,
+    sliders: &HashMap<String, f32>,
+    clearance_cm: f32,
+    style: FitStyle,
+    do_conform: bool,
+) -> SmartFitReport {
+    smart_fit_inner(ws, body, head, anchor, sex, jbm_f, sliders, clearance_cm, style, do_conform, true)
+}
+
+fn smart_fit_inner(
+    ws: &mut ArmorWorkspace,
+    body: &Mesh3D,
+    head: Option<&Mesh3D>,
+    anchor: BodyAnchor,
+    sex: char,
+    jbm_f: bool,
+    sliders: &HashMap<String, f32>,
+    clearance_cm: f32,
+    style: FitStyle,
+    do_conform: bool,
+    respect_user_placement: bool,
+) -> SmartFitReport {
     ws.push_undo();
-    // Reset prior neutral transform & sculpt so Smart Fit computes a clean, deterministic fit
-    ws.neutral.translate = [0.0; 3];
-    ws.neutral.rotate_deg = [0.0; 3];
-    ws.neutral.scale = [1.0, 1.0, 1.0];
-    ws.neutral.inflate = 0.0;
-    ws.neutral.sculpt.clear();
     ws.config.slot = anchor.default_slot();
     ws.config.sex = sex;
-
-    // 1. Auto-upright check (Y-up mesh that needs 90° X flip into Z-up)
-    let mut flipped_upright = false;
-    let raw_ext = ws.mesh.bounds.extent();
-    let expects_tall = matches!(
-        anchor,
-        BodyAnchor::FullBody | BodyAnchor::Torso | BodyAnchor::Legs | BodyAnchor::BackCape | BodyAnchor::LeftBoot | BodyAnchor::RightBoot
-    );
-    if expects_tall && raw_ext.y > raw_ext.z * 1.25 && raw_ext.y > raw_ext.x * 0.75 {
-        ws.mesh.flip_yz_upright();
-        flipped_upright = true;
-    }
 
     let ref_mesh = if anchor == BodyAnchor::Head {
         head.unwrap_or(body)
     } else {
         body
     };
-    let male = sex == 'M';
-    let (tmin, tmax) = real_body_target_box(body, head, anchor, male);
-    let t_ext = (tmax - tmin).max(Vec3::splat(2.0));
-    let t_center = (tmin + tmax) * 0.5;
 
-    // Sample up to 384 evenly distributed vertices for ultra-fast (<15ms) alignment scoring
-    let nv = ws.mesh.base_pos.len();
-    let step = (nv / 384).max(1);
-    let sample: Vec<Vec3> = ws.mesh.base_pos.iter().step_by(step).copied().collect();
+    // Check if the user already manually positioned/scaled the piece onto the body!
+    let live_c = ws.live_center();
+    let live_zmin = ws.mesh.working_pos.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
+    let live_zmax = ws.mesh.working_pos.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
+    let live_h = (live_zmax - live_zmin).max(0.0);
+    let on_body_already = respect_user_placement
+        && ws.neutral.has_effect()
+        && live_c.x.abs() < 42.0
+        && live_c.y.abs() < 42.0
+        && live_c.z > 8.0
+        && live_c.z < 195.0
+        && live_h > 14.0
+        && live_h < 220.0;
 
-    // 2. Test candidate yaw orientations (0°, 90°, 180°, -90°) using spike-resistant percentile bounds
-    let candidate_yaws: &[f32] = match anchor {
-        BodyAnchor::LeftShoulder | BodyAnchor::RightShoulder | BodyAnchor::LeftBracer | BodyAnchor::RightBracer => &[0.0, 180.0],
-        _ => &[0.0, 90.0, 180.0, -90.0],
-    };
+    let mut flipped_upright = false;
+    let mut best_yaw = ws.neutral.rotate_deg[2];
 
-    let mut best_score = f32::MAX;
-    let mut best_yaw = 0.0f32;
-    let mut best_scale = Vec3::ONE;
-    let mut best_tr = Vec3::ZERO;
-
-    for &yaw_deg in candidate_yaws {
-        let yaw_rad = yaw_deg.to_radians();
-        let (sy, cy) = yaw_rad.sin_cos();
-        let rot_pts: Vec<Vec3> = ws
-            .mesh
-            .base_pos
-            .iter()
-            .map(|&p| {
-                let d = p - ws.mesh.center;
-                Vec3::new(d.x * cy - d.y * sy, d.x * sy + d.y * cy, d.z) + ws.mesh.center
-            })
-            .collect();
-        // Use 6th..94th percentile core bounds so giant spikes/crests don't distort scale!
-        let (p_lo, p_hi) = robust_percentile_bounds(&rot_pts, 0.06, 0.94);
-        let mut core_ext = (p_hi - p_lo).max(Vec3::splat(1e-3));
-        let core_center = (p_lo + p_hi) * 0.5;
-
-        // If a Torso/FullBody piece includes outstretched A-pose arms (wide X span),
-        // measure its true torso width from the waist/mid-chest core (excluding outstretched sleeves!)
-        if matches!(anchor, BodyAnchor::Torso | BodyAnchor::FullBody) && core_ext.x > core_ext.z * 0.85 {
-            let z_lo_core = p_lo.z + core_ext.z * 0.14;
-            let z_hi_core = p_lo.z + core_ext.z * 0.56;
-            let torso_pts: Vec<Vec3> = rot_pts
-                .iter()
-                .copied()
-                .filter(|p| p.z >= z_lo_core && p.z <= z_hi_core)
-                .collect();
-            if torso_pts.len() >= 16 {
-                let (tlo, thi) = robust_percentile_bounds(&torso_pts, 0.10, 0.90);
-                let tx = (thi.x - tlo.x).max(2.0);
-                let ty = (thi.y - tlo.y).max(2.0);
-                core_ext.x = core_ext.x.min(tx * 1.18);
-                core_ext.y = core_ext.y.min(ty * 1.15);
+    if on_body_already {
+        // KEEP the user's manual height & scale! Clear only prior sculpt so conform starts clean from their pose!
+        ws.neutral.sculpt.clear();
+        ws.evaluate(jbm_f, sliders, false);
+        // Gentle local X/Y centering (±2.5 cm max, NEVER moving the user's chosen Z height!)
+        let nv = ws.mesh.working_pos.len();
+        let step = (nv / 384).max(1);
+        let cur_sample: Vec<Vec3> = ws.mesh.working_pos.iter().step_by(step).copied().collect();
+        let mut best_xy = Vec3::ZERO;
+        let mut best_sc = score_alignment(&cur_sample, live_c, Vec3::ZERO, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8));
+        for &step_cm in &[2.0f32, 0.8] {
+            for axis in 0..2 {
+                for dir in [-1.0f32, 1.0] {
+                    let mut tr = best_xy;
+                    if axis == 0 { tr.x += dir * step_cm; } else { tr.y += dir * step_cm; }
+                    if tr.x.abs() <= 4.0 && tr.y.abs() <= 4.0 {
+                        let sc = score_alignment(&cur_sample, live_c, tr, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8));
+                        if sc < best_sc {
+                            best_sc = sc;
+                            best_xy = tr;
+                        }
+                    }
+                }
             }
         }
+        ws.neutral.translate[0] += best_xy.x;
+        ws.neutral.translate[1] += best_xy.y;
+        ws.evaluate(jbm_f, sliders, false);
+    } else {
+        // Reset prior neutral transform & sculpt for full anchor-based auto-placement
+        ws.neutral.translate = [0.0; 3];
+        ws.neutral.rotate_deg = [0.0; 3];
+        ws.neutral.scale = [1.0, 1.0, 1.0];
+        ws.neutral.inflate = 0.0;
+        ws.neutral.sculpt.clear();
 
-        // Compute primary uniform scale from height (Z), with tight warp-safe X/Y aspect adaptation
-        let sz = (t_ext.z / core_ext.z).clamp(0.02, 250.0);
-        let sx_raw = (t_ext.x / core_ext.x).clamp(0.02, 250.0);
-        let sy_raw = (t_ext.y / core_ext.y).clamp(0.02, 250.0);
-        let base_s = match anchor {
-            BodyAnchor::Head | BodyAnchor::WaistBelt => sx_raw.min(sz),
-            BodyAnchor::FullBody => sz,
-            _ => sz * 0.55 + sx_raw * 0.45,
+        // 1. Auto-upright check (Y-up mesh that needs 90° X flip into Z-up)
+        let raw_ext = ws.mesh.bounds.extent();
+        let expects_tall = matches!(
+            anchor,
+            BodyAnchor::FullBody | BodyAnchor::Torso | BodyAnchor::DressTunic | BodyAnchor::Legs | BodyAnchor::BackCape | BodyAnchor::LeftBoot | BodyAnchor::RightBoot
+        );
+        if expects_tall && raw_ext.y > raw_ext.z * 1.25 && raw_ext.y > raw_ext.x * 0.75 {
+            ws.mesh.flip_yz_upright();
+            flipped_upright = true;
+        }
+
+        let male = sex == 'M';
+        let (tmin, tmax) = real_body_target_box(body, head, anchor, male);
+        let t_ext = (tmax - tmin).max(Vec3::splat(2.0));
+        let t_center = (tmin + tmax) * 0.5;
+
+        // Sample up to 384 evenly distributed vertices for ultra-fast (<15ms) alignment scoring
+        let nv = ws.mesh.base_pos.len();
+        let step = (nv / 384).max(1);
+        let sample: Vec<Vec3> = ws.mesh.base_pos.iter().step_by(step).copied().collect();
+
+        // 2. Test candidate yaw orientations (0°, 90°, 180°, -90°) using spike-resistant percentile bounds
+        let candidate_yaws: &[f32] = match anchor {
+            BodyAnchor::LeftShoulder | BodyAnchor::RightShoulder | BodyAnchor::LeftBracer | BodyAnchor::RightBracer => &[0.0, 180.0],
+            _ => &[0.0, 90.0, 180.0, -90.0],
         };
-        // Tight ±12% anisotropic allowance preserves original armor proportions with minimal polygon warping!
-        let sx = sx_raw.clamp(base_s * 0.88, base_s * 1.12);
-        let sy_s = sy_raw.clamp(base_s * 0.86, base_s * 1.14);
-        let sz_s = sz.clamp(base_s * 0.88, base_s * 1.12);
-        let cand_scale = Vec3::new(sx, sy_s, sz_s);
 
-        // Compute translation that aligns the scaled core center to the anatomical target center
-        let scaled_core_offset = (core_center - ws.mesh.center) * cand_scale;
-        let cand_tr = t_center - (ws.mesh.center + scaled_core_offset);
+        let mut best_score = f32::MAX;
+        best_yaw = 0.0f32;
+        let mut best_scale = Vec3::ONE;
+        let mut best_tr = Vec3::ZERO;
 
-        // Prefer orientations where core X-width >= core Y-depth for bilateral torso/legs/fullbody
-        let mut penalty = 0.0f32;
-        if matches!(anchor, BodyAnchor::Torso | BodyAnchor::Legs | BodyAnchor::FullBody | BodyAnchor::WaistBelt) {
-            if core_ext.y > core_ext.x * 1.12 {
-                penalty += 25.0;
-            }
-        }
-        let mut sc = score_alignment(&sample, ws.mesh.center, cand_tr, cand_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8)) + penalty;
-        // Prefer keeping the mesh's existing front facing (0°) unless another orientation is clearly >18% better!
-        if yaw_deg.abs() > 1.0 {
-            sc *= 1.18;
-        }
-        if sc < best_score {
-            best_score = sc;
-            best_yaw = yaw_deg;
-            best_scale = cand_scale;
-            best_tr = cand_tr;
-        }
-    }
+        for &yaw_deg in candidate_yaws {
+            let yaw_rad = yaw_deg.to_radians();
+            let (sy, cy) = yaw_rad.sin_cos();
+            let rot_pts: Vec<Vec3> = ws
+                .mesh
+                .base_pos
+                .iter()
+                .map(|&p| {
+                    let d = p - ws.mesh.center;
+                    Vec3::new(d.x * cy - d.y * sy, d.x * sy + d.y * cy, d.z) + ws.mesh.center
+                })
+                .collect();
+            let (p_lo, p_hi) = robust_percentile_bounds(&rot_pts, 0.06, 0.94);
+            let mut core_ext = (p_hi - p_lo).max(Vec3::splat(1e-3));
+            let core_center = (p_lo + p_hi) * 0.5;
 
-    // Also test keeping exact 1:1 native scale (centered to target or at authored coords) so properly scaled
-    // armors with tall shoulder spikes or A-pose sleeves never get shrunk needlessly!
-    if !flipped_upright {
-        let native_sc = score_alignment(&sample, ws.mesh.center, Vec3::ZERO, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8)) * 0.90;
-        if native_sc < best_score {
-            best_score = native_sc;
-            best_yaw = 0.0;
-            best_scale = Vec3::ONE;
-            best_tr = Vec3::ZERO;
-        }
-        let centered_tr = t_center - ws.mesh.center;
-        let cen_sc = score_alignment(&sample, ws.mesh.center, centered_tr, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8)) * 0.92;
-        if cen_sc < best_score {
-            best_score = cen_sc;
-            best_yaw = 0.0;
-            best_scale = Vec3::ONE;
-            best_tr = centered_tr;
-        }
-    }
-
-    // 3. Fast coordinate-descent refinement of `(translate X/Y/Z, uniform scale)` against live Body BVH!
-    let yaw_rad = best_yaw.to_radians();
-    for &step_cm in &[4.0f32, 1.8, 0.7] {
-        // Refine X, Y, Z translation
-        for axis in 0..3 {
-            for dir in [-1.0f32, 1.0] {
-                let mut tr = best_tr;
-                match axis {
-                    0 => tr.x += dir * step_cm,
-                    1 => tr.y += dir * step_cm,
-                    _ => tr.z += dir * step_cm,
-                }
-                let sc = score_alignment(&sample, ws.mesh.center, tr, best_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8));
-                if sc < best_score {
-                    best_score = sc;
-                    best_tr = tr;
+            if matches!(anchor, BodyAnchor::Torso | BodyAnchor::DressTunic | BodyAnchor::FullBody) && core_ext.x > core_ext.z * 0.85 {
+                let z_lo_core = p_lo.z + core_ext.z * 0.14;
+                let z_hi_core = p_lo.z + core_ext.z * 0.56;
+                let torso_pts: Vec<Vec3> = rot_pts
+                    .iter()
+                    .copied()
+                    .filter(|p| p.z >= z_lo_core && p.z <= z_hi_core)
+                    .collect();
+                if torso_pts.len() >= 16 {
+                    let (tlo, thi) = robust_percentile_bounds(&torso_pts, 0.10, 0.90);
+                    let tx = (thi.x - tlo.x).max(2.0);
+                    let ty = (thi.y - tlo.y).max(2.0);
+                    core_ext.x = core_ext.x.min(tx * 1.18);
+                    core_ext.y = core_ext.y.min(ty * 1.15);
                 }
             }
-        }
-        // Refine overall scale (±6%, ±3%, ±1.2%)
-        let sf = 1.0 + step_cm * 0.015;
-        for mult in [sf, 1.0 / sf] {
-            let sc_vec = best_scale * mult;
-            let sc = score_alignment(&sample, ws.mesh.center, best_tr, sc_vec, yaw_rad, ref_mesh, clearance_cm.max(0.8));
+
+            let sz = (t_ext.z / core_ext.z).clamp(0.02, 250.0);
+            let sx_raw = (t_ext.x / core_ext.x).clamp(0.02, 250.0);
+            let sy_raw = (t_ext.y / core_ext.y).clamp(0.02, 250.0);
+            let base_s = match anchor {
+                BodyAnchor::Head | BodyAnchor::WaistBelt => sx_raw.min(sz),
+                BodyAnchor::FullBody | BodyAnchor::DressTunic => sz,
+                _ => sz * 0.55 + sx_raw * 0.45,
+            };
+            let sx = sx_raw.clamp(base_s * 0.88, base_s * 1.12);
+            let sy_s = sy_raw.clamp(base_s * 0.86, base_s * 1.14);
+            let sz_s = sz.clamp(base_s * 0.88, base_s * 1.12);
+            let cand_scale = Vec3::new(sx, sy_s, sz_s);
+
+            let scaled_core_offset = (core_center - ws.mesh.center) * cand_scale;
+            let cand_tr = t_center - (ws.mesh.center + scaled_core_offset);
+
+            let mut penalty = 0.0f32;
+            if matches!(anchor, BodyAnchor::Torso | BodyAnchor::DressTunic | BodyAnchor::Legs | BodyAnchor::FullBody | BodyAnchor::WaistBelt) {
+                if core_ext.y > core_ext.x * 1.12 {
+                    penalty += 25.0;
+                }
+            }
+            let mut sc = score_alignment(&sample, ws.mesh.center, cand_tr, cand_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8)) + penalty;
+            if yaw_deg.abs() > 1.0 {
+                sc *= 1.18;
+            }
             if sc < best_score {
                 best_score = sc;
-                best_scale = sc_vec;
+                best_yaw = yaw_deg;
+                best_scale = cand_scale;
+                best_tr = cand_tr;
             }
         }
+
+        if !flipped_upright {
+            let native_sc = score_alignment(&sample, ws.mesh.center, Vec3::ZERO, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8)) * 0.90;
+            if native_sc < best_score {
+                best_score = native_sc;
+                best_yaw = 0.0;
+                best_scale = Vec3::ONE;
+                best_tr = Vec3::ZERO;
+            }
+            let centered_tr = t_center - ws.mesh.center;
+            let cen_sc = score_alignment(&sample, ws.mesh.center, centered_tr, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8)) * 0.92;
+            if cen_sc < best_score {
+                best_score = cen_sc;
+                best_yaw = 0.0;
+                best_scale = Vec3::ONE;
+                best_tr = centered_tr;
+            }
+        }
+
+        // 3. Fast coordinate-descent refinement of `(translate X/Y/Z, uniform scale)` against live Body BVH!
+        let yaw_rad = best_yaw.to_radians();
+        for &step_cm in &[4.0f32, 1.8, 0.7] {
+            for axis in 0..3 {
+                for dir in [-1.0f32, 1.0] {
+                    let mut tr = best_tr;
+                    match axis {
+                        0 => tr.x += dir * step_cm,
+                        1 => tr.y += dir * step_cm,
+                        _ => tr.z += dir * step_cm,
+                    }
+                    let sc = score_alignment(&sample, ws.mesh.center, tr, best_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8));
+                    if sc < best_score {
+                        best_score = sc;
+                        best_tr = tr;
+                    }
+                }
+            }
+            let sf = 1.0 + step_cm * 0.015;
+            for mult in [sf, 1.0 / sf] {
+                let sc_vec = best_scale * mult;
+                let sc = score_alignment(&sample, ws.mesh.center, best_tr, sc_vec, yaw_rad, ref_mesh, clearance_cm.max(0.8));
+                if sc < best_score {
+                    best_score = sc;
+                    best_scale = sc_vec;
+                }
+            }
+        }
+
+        ws.neutral.rotate_deg = [0.0, 0.0, best_yaw];
+        ws.neutral.scale = best_scale.to_array();
+        ws.neutral.translate = best_tr.to_array();
+        ws.evaluate(jbm_f, sliders, false);
     }
 
-    ws.neutral.rotate_deg = [0.0, 0.0, best_yaw];
-    ws.neutral.scale = best_scale.to_array();
-    ws.neutral.translate = best_tr.to_array();
-    ws.evaluate(jbm_f, sliders, false);
-
-    // 4. Multi-Slice Z-Cage Silhouette Alignment + ARAP Warp-Minimizing Conform & Anti-Clip!
+    // 4. Multi-Slice Z-Cage Silhouette Alignment + ARAP Warp-Minimizing Conform & Bidirectional Anti-Clip!
     let mut pushed = 0usize;
     let (cage_str, rigidity, arap_conform, det_keep, arap_iters, eff_clr) = match style {
-        FitStyle::Balanced => (0.62, 0.68, 0.55, 0.88, 4, clearance_cm.max(0.50)),
-        FitStyle::RigidPlate => (0.50, 0.88, 0.18, 0.96, 6, clearance_cm.max(0.65)),
-        FitStyle::TightCloth => (0.82, 0.36, 0.82, 0.78, 4, clearance_cm.max(0.32)),
+        FitStyle::Balanced => (0.78, 0.62, 0.58, 0.88, 4, clearance_cm.max(0.55)),
+        FitStyle::RigidPlate => (0.65, 0.86, 0.22, 0.96, 6, clearance_cm.max(0.70)),
+        FitStyle::TightCloth => (0.88, 0.34, 0.82, 0.78, 4, clearance_cm.max(0.38)),
     };
     if do_conform && anchor != BodyAnchor::Head {
-        pushed += apply_z_slice_cage_fit(ws, ref_mesh, anchor, eff_clr, cage_str);
+        let eff_anchor = if on_body_already && matches!(anchor, BodyAnchor::Legs | BodyAnchor::Torso | BodyAnchor::DressTunic | BodyAnchor::FullBody) {
+            BodyAnchor::DressTunic // Always allow full Z-slice cage across whatever height the user placed it!
+        } else {
+            anchor
+        };
+        pushed += apply_z_slice_cage_fit(ws, ref_mesh, eff_anchor, eff_clr, cage_str);
         ws.evaluate(jbm_f, sliders, false);
         pushed += apply_arap_warp_free_conform(ws, ref_mesh, "neutral", eff_clr, rigidity, arap_conform, det_keep, arap_iters);
         ws.evaluate(jbm_f, sliders, false);
@@ -1361,5 +1551,24 @@ mod tests {
         let after = evaluate_fit_diagnostics(&ws.mesh, &body);
         assert!(after.clipping_pct < 5.0, "Expected ARAP conform to clear clipping, got {}", after.clipping_pct);
         assert!(after.fit_score > before.fit_score + 20.0, "Expected fit score jump, before={} after={}", before.fit_score, after.fit_score);
+    }
+
+    #[test]
+    fn elven_ranger_top_classifies_as_dress_and_smart_fit_respects_user_drag() {
+        // Tall hollow top+skirt dress silhouette (like Meshy_AI_Female_elven_ranger_armor_top_hollow)
+        let dress = make_box_mesh("Dress", Vec3::new(-18.0, -10.0, 20.0), Vec3::new(18.0, 10.0, 128.0));
+        let anchor = classify_armor_geometry(&dress, "Meshy_AI_Female_elven_ranger_armor_top_hollow_20261206_texture_remesh_tri");
+        assert_eq!(anchor, BodyAnchor::DressTunic, "Tall armor_top should classify as DressTunic, not Legs");
+
+        // Verify smart_fit_in_place NEVER teleports armor away from where the user dragged it!
+        let body = make_box_mesh("Body", Vec3::new(-16.0, -10.0, 0.0), Vec3::new(16.0, 10.0, 180.0));
+        let mut ws = ArmorWorkspace::from_mesh(dress, ArmorSlot::Torso, 'F', None);
+        // Simulate user dragging it up by +26 cm onto her shoulders/chest (center Z = 100)
+        ws.neutral.translate = [0.0, 0.0, 26.0];
+        ws.evaluate(false, &HashMap::new(), true);
+        let z_before = ws.live_center().z;
+        let _rep = smart_fit_in_place(&mut ws, &body, None, BodyAnchor::Legs, 'F', false, &HashMap::new(), 0.55, FitStyle::Balanced, true);
+        let z_after = ws.live_center().z;
+        assert!((z_after - z_before).abs() < 6.0, "smart_fit_in_place must keep user's chosen Z height! before={z_before} after={z_after}");
     }
 }

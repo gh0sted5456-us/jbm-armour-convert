@@ -640,7 +640,7 @@ impl StudioApp {
         let (preset, label) = match anchor {
             BodyAnchor::Head => ("head", "Head"),
             BodyAnchor::Legs | BodyAnchor::LeftBoot | BodyAnchor::RightBoot => ("legs", "Legs"),
-            BodyAnchor::FullBody => ("full", "Full"),
+            BodyAnchor::FullBody | BodyAnchor::DressTunic => ("full", "Full"),
             _ => ("torso", "Torso"),
         };
         self.camera.frame(preset);
@@ -673,7 +673,7 @@ impl StudioApp {
 
         if let Some(ref body) = body_opt {
             let res = self.armor_set.active_mut().map(|comp| {
-                let rep = smart_fit::smart_fit_to_body_styled(
+                let rep = smart_fit::smart_fit_in_place(
                     &mut comp.workspace,
                     body,
                     head_opt.as_ref(),
@@ -696,7 +696,6 @@ impl StudioApp {
                 let warp = rep.diagnostics.mean_stretch_pct;
                 self.last_diagnostics = Some(rep.diagnostics);
                 self.skin_cache.clear();
-                self.frame_anchor(anchor);
                 self.set_status(
                     format!(
                         "Smart-Fitted '{cname}' ({}) · Score {score:.0}/100 · Clip {clip:.1}% · Warp {warp:.1}% · {} morphs.",
@@ -744,7 +743,7 @@ impl StudioApp {
             if !comp.visible {
                 continue;
             }
-            let rep = smart_fit::smart_fit_to_body_styled(
+            let rep = smart_fit::smart_fit_in_place(
                 &mut comp.workspace,
                 &body,
                 head.as_ref(),
@@ -3508,18 +3507,38 @@ impl StudioApp {
                 });
                 if let Some(anchor) = picked_anchor {
                     if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }
+                    let sex = self.body_mode.sex();
                     let male = self.body_mode == BodyMode::VanillaMale;
-                    let (tmin, tmax, fit_w) = anchor.target_box(male);
                     let jbm_f = self.body_mode.is_jbm_f();
+                    let style = self.fit_style;
+                    let body_opt = self.active_body().cloned();
+                    let head_opt = self.active_head().cloned();
                     if let Some(comp) = self.armor_set.active_mut() {
                         comp.anchor = anchor;
-                        comp.workspace.push_undo();
-                        comp.workspace.config.slot = anchor.default_slot();
-                        comp.workspace.snap_to_box(tmin, tmax, fit_w);
-                        comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                        if let Some(ref body) = body_opt {
+                            let rep = smart_fit::smart_fit_to_body_styled(
+                                &mut comp.workspace,
+                                body,
+                                head_opt.as_ref(),
+                                anchor,
+                                sex,
+                                jbm_f,
+                                &self.sliders,
+                                self.form_clearance_cm,
+                                style,
+                                true,
+                            );
+                            self.last_diagnostics = Some(rep.diagnostics);
+                        } else {
+                            let (tmin, tmax, fit_w) = anchor.target_box(male);
+                            comp.workspace.push_undo();
+                            comp.workspace.config.slot = anchor.default_slot();
+                            comp.workspace.snap_to_box(tmin, tmax, fit_w);
+                            comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                        }
                     }
                     self.frame_anchor(anchor);
-                    self.set_status(format!("Snapped piece to {} ({}).", anchor.label(), anchor.default_slot().as_str()), false);
+                    self.set_status(format!("Snapped & Smart-Fitted piece to {} ({}).", anchor.label(), anchor.default_slot().as_str()), false);
                 }
 
                 ui.add_space(5.0);

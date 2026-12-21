@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyAnchor {
     Torso,
+    DressTunic,
     Head,
     Legs,
     LeftShoulder,
@@ -26,6 +27,7 @@ pub enum BodyAnchor {
 impl BodyAnchor {
     pub const ALL: &'static [Self] = &[
         Self::Torso,
+        Self::DressTunic,
         Self::Head,
         Self::Legs,
         Self::LeftShoulder,
@@ -42,6 +44,7 @@ impl BodyAnchor {
     pub fn label(self) -> &'static str {
         match self {
             Self::Torso => "Chest / Cuirass",
+            Self::DressTunic => "Dress / Tunic",
             Self::Head => "Head / Helmet",
             Self::Legs => "Legs / Greaves",
             Self::LeftShoulder => "L Shoulder",
@@ -109,6 +112,7 @@ impl BodyAnchor {
         let sx = if male { 1.07 } else { 1.0 };
         match self {
             Self::Torso => (Vec3::new(-21.0 * sx, -13.0, 92.0), Vec3::new(21.0 * sx, 13.5, 154.0), false),
+            Self::DressTunic => (Vec3::new(-23.0 * sx, -15.0, 34.0), Vec3::new(23.0 * sx, 15.5, 156.0), false),
             Self::Head => (Vec3::new(-12.5, -14.0, 156.0), Vec3::new(12.5, 13.0, 191.0), true),
             Self::Legs => (Vec3::new(-21.0 * sx, -13.0, 2.0), Vec3::new(21.0 * sx, 13.0, 102.0), false),
             Self::LeftShoulder => (Vec3::new(12.0 * sx, -11.0, 134.0), Vec3::new(30.0 * sx, 11.0, 156.0), true),
