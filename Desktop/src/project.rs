@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const PROJECT_SCHEMA: &str = "jbm-studio-project-v1";
 
@@ -280,7 +281,7 @@ fn capture_component(c: &ArmorComponent) -> SavedFullComponent {
         .map(|mat| SavedMaterial {
             name: mat.name.clone(),
             base_color: mat.base_color,
-            texture_png_b64: mat.texture.as_ref().and_then(encode_png_b64),
+            texture_png_b64: mat.texture.as_deref().and_then(encode_png_b64),
         })
         .collect();
     SavedFullComponent {
@@ -316,11 +317,11 @@ fn encode_png_b64(tex: &TextureData) -> Option<String> {
     Some(b64_encode(&png))
 }
 
-fn decode_png_b64(b64: &str) -> Option<TextureData> {
+fn decode_png_b64(b64: &str) -> Option<Arc<TextureData>> {
     let png = b64_decode(b64)?;
     let img = image::load_from_memory(&png).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
-    Some(TextureData { width: w, height: h, rgba: img.into_raw() })
+    Some(Arc::new(TextureData { width: w, height: h, rgba: img.into_raw() }))
 }
 
 const B64_TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -374,7 +375,7 @@ mod tests {
     fn lossless_project_save_and_reload_preserves_sculpt_cuts_textures_and_settings() {
         let mut set = ArmorSet::default();
         set.name = "ElvenRangerTest".into();
-        let tex = TextureData { width: 2, height: 2, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255] };
+        let tex = Arc::new(TextureData { width: 2, height: 2, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255] });
         let mat = MaterialData { name: "Plate".into(), base_color: [0.8, 0.7, 0.5, 1.0], texture: Some(tex) };
         let mesh = Mesh3D::new(
             "RangerTop".into(),

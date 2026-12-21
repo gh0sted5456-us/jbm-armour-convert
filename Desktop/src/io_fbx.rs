@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Pure-Rust Binary FBX (v7.1–7.7, 32-bit and 64-bit headers, zlib-compressed arrays) + ASCII FBX
 /// importer that extracts meshes, fan-triangulates quads/n-gons, reads UVs, materials, local TRS,
@@ -245,9 +246,9 @@ fn parse_binary_fbx(bytes: &[u8], file_name: String) -> Result<Mesh3D, String> {
     let objects = roots.iter().find(|n| n.name == "Objects").ok_or("FBX missing Objects section.")?;
 
     // Extract embedded Videos (textures), Materials, Models (TRS), and Geometries
-    let mut video_tex: HashMap<i64, TextureData> = HashMap::new();
+    let mut video_tex: HashMap<i64, Arc<TextureData>> = HashMap::new();
     let mut tex_to_video: HashMap<i64, i64> = HashMap::new();
-    let mut mat_map: HashMap<i64, (String, [f32; 4], Option<TextureData>)> = HashMap::new();
+    let mut mat_map: HashMap<i64, (String, [f32; 4], Option<Arc<TextureData>>)> = HashMap::new();
     let mut model_trs: HashMap<i64, Mat4> = HashMap::new();
 
     for obj in &objects.children {
@@ -258,7 +259,7 @@ fn parse_binary_fbx(bytes: &[u8], file_name: String) -> Result<Mesh3D, String> {
                     if let FbxProp::Bytes(raw) = content {
                         if let Ok(img) = image::load_from_memory(raw) {
                             let rgba = img.to_rgba8();
-                            video_tex.insert(id, TextureData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() });
+                            video_tex.insert(id, Arc::new(TextureData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }));
                         }
                     }
                 }

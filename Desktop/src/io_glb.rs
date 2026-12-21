@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Load a `.glb` (glTF 2.0 binary) or `.gltf` file into a single merged Dragonwilds Z-up cm `Mesh3D`.
 pub fn load_glb_or_gltf(path: &Path) -> Result<Mesh3D, String> {
@@ -87,7 +88,7 @@ fn load_glb_internal(path: &Path, split_nodes: bool) -> Result<Vec<Mesh3D>, Stri
 
     // Decode embedded/external images
     let images_json = doc.get("images").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let mut decoded_images: Vec<Option<TextureData>> = Vec::with_capacity(images_json.len());
+    let mut decoded_images: Vec<Option<Arc<TextureData>>> = Vec::with_capacity(images_json.len());
     for img in &images_json {
         let raw_opt: Option<Vec<u8>> = if let Some(bvi) = img.get("bufferView").and_then(|v| v.as_u64()) {
             get_view(bvi as usize).ok().map(|(s, _)| s.to_vec())
@@ -103,7 +104,7 @@ fn load_glb_internal(path: &Path, split_nodes: bool) -> Result<Vec<Mesh3D>, Stri
         let tex = raw_opt.and_then(|raw| {
             let dyn_img = image::load_from_memory(&raw).ok()?;
             let rgba = dyn_img.to_rgba8();
-            Some(TextureData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
+            Some(Arc::new(TextureData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }))
         });
         decoded_images.push(tex);
     }

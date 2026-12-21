@@ -3,6 +3,7 @@ use crate::math::{Mat4, Ray, Vec3};
 use crate::mesh::{Mesh3D, TextureData};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -258,7 +259,7 @@ pub struct RenderSection {
     pub metallic: f32,
     pub roughness: f32,
     pub tex_key: Option<String>,
-    pub texture: Option<TextureData>,
+    pub texture: Option<Arc<TextureData>>,
 }
 
 pub fn build_render_input(
@@ -292,37 +293,70 @@ pub fn build_render_input(
             continue;
         }
         let start_vert = verts.len() as u32;
-        for t in tris {
-            let sel = if !is_body && mesh.selected_tris[t] { 1.0 } else { 0.0 };
-            let ia = mesh.indices[t * 3] as usize;
-            let ib = mesh.indices[t * 3 + 1] as usize;
-            let ic = mesh.indices[t * 3 + 2] as usize;
-            // Compute live triangle perimeter stretch ratio vs rest base_pos (for Stretch Map visualization!)
-            let stretch = if !is_body && show_stretch {
-                let r_perim = (mesh.base_pos[ib] - mesh.base_pos[ia]).len()
-                    + (mesh.base_pos[ic] - mesh.base_pos[ib]).len()
-                    + (mesh.base_pos[ia] - mesh.base_pos[ic]).len();
-                let c_perim = (mesh.working_pos[ib] - mesh.working_pos[ia]).len()
-                    + (mesh.working_pos[ic] - mesh.working_pos[ib]).len()
-                    + (mesh.working_pos[ia] - mesh.working_pos[ic]).len();
-                if r_perim > 1e-5 { (c_perim / r_perim) - 1.0 } else { 0.0 }
-            } else {
-                0.0
-            };
-            for &vi in &[ia, ib, ic] {
-                verts.push(GpuVertex {
-                    pos: mesh.working_pos[vi].to_array(),
-                    norm: mesh.working_norm[vi].to_array(),
-                    uv: [mesh.uvs[vi].x, mesh.uvs[vi].y],
-                    selected: sel,
-                    stretch,
-                });
+        if tris.len() >= 2048 && wire_verts.is_none() {
+            let chunk: Vec<[GpuVertex; 3]> = tris
+                .par_iter()
+                .map(|&t| {
+                    let sel = if !is_body && mesh.selected_tris[t] { 1.0 } else { 0.0 };
+                    let ia = mesh.indices[t * 3] as usize;
+                    let ib = mesh.indices[t * 3 + 1] as usize;
+                    let ic = mesh.indices[t * 3 + 2] as usize;
+                    let stretch = if !is_body && show_stretch {
+                        let r_perim = (mesh.base_pos[ib] - mesh.base_pos[ia]).len()
+                            + (mesh.base_pos[ic] - mesh.base_pos[ib]).len()
+                            + (mesh.base_pos[ia] - mesh.base_pos[ic]).len();
+                        let c_perim = (mesh.working_pos[ib] - mesh.working_pos[ia]).len()
+                            + (mesh.working_pos[ic] - mesh.working_pos[ib]).len()
+                            + (mesh.working_pos[ia] - mesh.working_pos[ic]).len();
+                        if r_perim > 1e-5 { (c_perim / r_perim) - 1.0 } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    let mk = |vi: usize| GpuVertex {
+                        pos: mesh.working_pos[vi].to_array(),
+                        norm: mesh.working_norm[vi].to_array(),
+                        uv: [mesh.uvs[vi].x, mesh.uvs[vi].y],
+                        selected: sel,
+                        stretch,
+                    };
+                    [mk(ia), mk(ib), mk(ic)]
+                })
+                .collect();
+            for tri in chunk {
+                verts.extend_from_slice(&tri);
             }
-            if let Some(ref mut wv) = wire_verts {
-                let pa = mesh.working_pos[ia].to_array();
-                let pb = mesh.working_pos[ib].to_array();
-                let pc = mesh.working_pos[ic].to_array();
-                wv.extend_from_slice(&[pa, pb, pb, pc, pc, pa]);
+        } else {
+            for t in tris {
+                let sel = if !is_body && mesh.selected_tris[t] { 1.0 } else { 0.0 };
+                let ia = mesh.indices[t * 3] as usize;
+                let ib = mesh.indices[t * 3 + 1] as usize;
+                let ic = mesh.indices[t * 3 + 2] as usize;
+                let stretch = if !is_body && show_stretch {
+                    let r_perim = (mesh.base_pos[ib] - mesh.base_pos[ia]).len()
+                        + (mesh.base_pos[ic] - mesh.base_pos[ib]).len()
+                        + (mesh.base_pos[ia] - mesh.base_pos[ic]).len();
+                    let c_perim = (mesh.working_pos[ib] - mesh.working_pos[ia]).len()
+                        + (mesh.working_pos[ic] - mesh.working_pos[ib]).len()
+                        + (mesh.working_pos[ia] - mesh.working_pos[ic]).len();
+                    if r_perim > 1e-5 { (c_perim / r_perim) - 1.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                for &vi in &[ia, ib, ic] {
+                    verts.push(GpuVertex {
+                        pos: mesh.working_pos[vi].to_array(),
+                        norm: mesh.working_norm[vi].to_array(),
+                        uv: [mesh.uvs[vi].x, mesh.uvs[vi].y],
+                        selected: sel,
+                        stretch,
+                    });
+                }
+                if let Some(ref mut wv) = wire_verts {
+                    let pa = mesh.working_pos[ia].to_array();
+                    let pb = mesh.working_pos[ib].to_array();
+                    let pc = mesh.working_pos[ic].to_array();
+                    wv.extend_from_slice(&[pa, pb, pb, pc, pc, pa]);
+                }
             }
         }
         let vert_count = verts.len() as u32 - start_vert;

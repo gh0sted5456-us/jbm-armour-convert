@@ -744,6 +744,7 @@ impl StudioApp {
             comp.workspace.evaluate(jbm_f, &self.sliders, true);
         }
         self.frame_anchor(anchor);
+        self.measure_active_diagnostics();
         self.set_status(format!("Snapped to {} (load Dragonwilds body for surface-aware Smart Fit).", anchor.label()), false);
     }
 
@@ -1086,8 +1087,158 @@ impl StudioApp {
                 let out = self.execute_console_line(cmd_str)?;
                 Ok(json!({ "output": out }))
             }
+            "studio_replace_mesh" => {
+                let p_str = args["path"].as_str().ok_or("Missing 'path'")?;
+                let auto_fit = args["smart_fit"].as_bool().unwrap_or(true);
+                let msg = self.replace_active_component_mesh(Path::new(p_str), auto_fit)?;
+                let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
+                Ok(json!({ "message": msg, "state": state }))
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
+    }
+
+    fn replace_active_component_mesh(&mut self, path: &Path, auto_fit_if_new_frame: bool) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        if !path.is_file() {
+            return Err(format!("Updated mesh file not found: {}", path.display()));
+        }
+        let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let new_mesh = if ext == "fbx" {
+            io_fbx::load_fbx(path)?
+        } else {
+            io_glb::load_glb_or_gltf(path)?
+        };
+        let nv = new_mesh.base_pos.len();
+        let nt = new_mesh.active_tri_count();
+        let body_opt = self.active_body().cloned();
+        let head_opt = self.active_head().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let style = self.fit_style;
+        let clr = self.form_clearance_cm;
+
+        let Some(comp) = self.armor_set.active_mut() else {
+            return Err("Select an armor piece first before replacing its mesh.".into());
+        };
+        let cname = comp.name.clone();
+        let anchor = comp.anchor;
+        let kept_frame = comp.workspace.replace_mesh_preserving_config(new_mesh);
+        comp.source_file = Some(path.to_path_buf());
+
+        let action_note = if !kept_frame && auto_fit_if_new_frame {
+            if let Some(ref body) = body_opt {
+                smart_fit::smart_fit_to_body_styled(
+                    &mut comp.workspace,
+                    body,
+                    head_opt.as_ref(),
+                    anchor,
+                    sex,
+                    jbm_f,
+                    &self.sliders,
+                    clr,
+                    style,
+                    true,
+                );
+                "auto-fitted to body anchor"
+            } else {
+                comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                "loaded (body still loading)"
+            }
+        } else {
+            if let Some(ref body) = body_opt {
+                comp.workspace.project_jbm_morphs_from_body(body, sex);
+            }
+            comp.workspace.evaluate(jbm_f, &self.sliders, true);
+            "kept exact placement & JBM dye/shader setup"
+        };
+        self.skin_cache.clear();
+        self.measure_active_diagnostics();
+        let fname = path.file_name().unwrap_or_default().to_string_lossy();
+        let msg = format!("Updated '{cname}' from '{fname}' ({nv}v, {nt}t) · {action_note}.");
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn replace_active_component_dialog(&mut self) {
+        if self.armor_set.active().is_none() {
+            self.set_status("Select an armor piece first to replace its 3D mesh.", true);
+            return;
+        }
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Updated 3D Armor Mesh (.glb, .gltf, .fbx)", &["glb", "gltf", "fbx"])
+            .pick_file()
+        {
+            if let Err(e) = self.replace_active_component_mesh(&p, true) {
+                self.set_status(e, true);
+            }
+        }
+    }
+
+    fn reload_active_component_source(&mut self) -> Result<String, String> {
+        let src = self
+            .armor_set
+            .active()
+            .and_then(|c| c.source_file.clone())
+            .ok_or("Active piece has no linked source file yet. Use 'Replace Mesh…' to link one.")?;
+        self.replace_active_component_mesh(&src, true)
+    }
+
+    /// 1-Click Zero-Clip Polish: strips cut/degenerate/stray debris, runs ARAP edge-preserving
+    /// anti-warp conform, hard-clamps any remaining skin pokes with Skin Stop, and re-projects M429/M438 morphs!
+    fn polish_pieces(&mut self, all: bool) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(body) = self.active_body().cloned() else {
+            return Err("Character body model is still loading.".into());
+        };
+        let head = self.active_head().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let clr = self.form_clearance_cm;
+        let rig = self.arap_rigidity;
+        let cstr = self.form_strength;
+        let det = self.form_preserve_details;
+        let iters = self.arap_iters;
+        let idxs: Vec<usize> = if all {
+            (0..self.armor_set.components.len())
+                .filter(|&i| self.armor_set.components[i].visible)
+                .collect()
+        } else {
+            self.armor_set.active_idx.into_iter().collect()
+        };
+        if idxs.is_empty() {
+            return Err("No armor piece loaded to polish.".into());
+        }
+        let (mut cleaned_tris, mut clamped_verts) = (0usize, 0usize);
+        for &i in &idxs {
+            let c = &mut self.armor_set.components[i];
+            let ref_m = if c.anchor == BodyAnchor::Head { head.as_ref().unwrap_or(&body) } else { &body };
+            let (rt, _, _) = c.workspace.cleanup_geometry(true);
+            cleaned_tris += rt;
+            c.workspace.evaluate(jbm_f, &self.sliders, true);
+            smart_fit::apply_arap_warp_free_conform(&mut c.workspace, ref_m, "neutral", clr, rig, cstr, det, iters);
+            c.workspace.evaluate(jbm_f, &self.sliders, false);
+            clamped_verts += c.workspace.clamp_layer_to_skin(ref_m, "neutral", clr, None);
+            c.workspace.project_jbm_morphs_from_body(&body, sex);
+            c.workspace.evaluate(jbm_f, &self.sliders, true);
+        }
+        self.skin_cache.clear();
+        self.measure_active_diagnostics();
+        let score_note = self
+            .last_diagnostics
+            .as_ref()
+            .map(|d| format!(" · Score {:.0}/100 · Clip {:.1}% · Warp {:.1}%", d.fit_score, d.clipping_pct, d.mean_stretch_pct))
+            .unwrap_or_default();
+        let msg = format!(
+            "Fixed & Polished {} piece(s) (cleaned {cleaned_tris} debris tris, lifted {clamped_verts} clip verts){score_note}.",
+            idxs.len()
+        );
+        self.set_status(msg.clone(), false);
+        Ok(msg)
     }
 
     fn body_mode_str(&self) -> &'static str {
@@ -1405,6 +1556,9 @@ impl StudioApp {
             }
             StudioCommand::Clean { remove_tiny_islands, all } => self.clean_geometry_pieces(remove_tiny_islands, all),
             StudioCommand::CleanClip { all, clearance_cm } => self.clean_clipping_pieces(all, clearance_cm),
+            StudioCommand::Polish { all } => self.polish_pieces(all),
+            StudioCommand::ReplaceMesh(p) => self.replace_active_component_mesh(Path::new(&p), true),
+            StudioCommand::ReloadMesh => self.reload_active_component_source(),
             StudioCommand::DeleteSelected => {
                 let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
                 let n = ws.delete_selected_faces();
@@ -1955,6 +2109,7 @@ impl StudioApp {
             self.sculpt_mode = SculptMode::MoveGizmo;
         }
         self.frame_anchor(anchor);
+        self.measure_active_diagnostics();
         self.set_status(
             format!(
                 "Imported '{comp_name}' -> Set '{det_set}' ({nv}v, {nt}t, {nm} morphs) · {} · Drag armor directly or click Smart Fit!",
@@ -2632,6 +2787,8 @@ impl StudioApp {
                 let mut mirror_idx: Option<usize> = None;
                 let mut dup_idx: Option<usize> = None;
                 let mut del_idx: Option<usize> = None;
+                let mut replace_active = false;
+                let mut reload_active = false;
                 let mut toggle_set_vis: Option<(Vec<usize>, bool)> = None;
                 let mut vis_changed = false;
                 let detected = self.armor_set.detected_sets();
@@ -2711,8 +2868,17 @@ impl StudioApp {
                                     );
                                     if is_active {
                                         ui.add_space(2.0);
-                                        ui.horizontal(|ui| {
-                                            if ui.small_button("Mirror L↔R").on_hover_text("Create mirrored Left/Right twin").clicked() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.5;
+                                            if ui.small_button("Replace…").on_hover_text("Hot-swap updated .glb/.fbx mesh while keeping anchor, placement & JBM shader/dye setup").clicked() {
+                                                replace_active = true;
+                                            }
+                                            if comp.source_file.is_some()
+                                                && ui.small_button("↻").on_hover_text("Reload updated mesh from its linked source file on disk").clicked()
+                                            {
+                                                reload_active = true;
+                                            }
+                                            if ui.small_button("Mirror").on_hover_text("Create mirrored Left/Right twin").clicked() {
                                                 mirror_idx = Some(i);
                                             }
                                             if ui.small_button("Dup").on_hover_text("Duplicate piece").clicked() {
@@ -2756,6 +2922,15 @@ impl StudioApp {
                         if self.active_anim_idx == 0 {
                             self.frame_anchor(a);
                         }
+                    }
+                    self.measure_active_diagnostics();
+                }
+                if replace_active {
+                    self.replace_active_component_dialog();
+                }
+                if reload_active {
+                    if let Err(e) = self.reload_active_component_source() {
+                        self.set_status(e, true);
                     }
                 }
                 if let Some(i) = mirror_idx {
@@ -3327,6 +3502,80 @@ impl StudioApp {
 
                 // Draw crisp anti-aliased 3D Move / Rotate / Scale Transform Gizmo over the viewport!
                 self.draw_3d_gizmo(ui.painter(), rect);
+
+                // Floating Viewport HUD Pills (Top-Left: Active Tool & Piece · Top-Right: Live Fit & Clipping Badge)
+                if let Some(comp) = self.armor_set.active() {
+                    let vp_painter = ui.painter().with_clip_rect(rect);
+                    let tool_lbl = match self.sculpt_mode {
+                        SculptMode::Orbit => "Orbit (Q)",
+                        SculptMode::MoveGizmo => if self.magnet_snap { "Move (W) · Magnet ON" } else { "Move (W)" },
+                        SculptMode::RotateGizmo => "Rotate (E)",
+                        SculptMode::ScaleGizmo => "Scale (R)",
+                        SculptMode::SkinClean => "SkinClean (C) · Skin Stop",
+                        SculptMode::SkinPush => "SkinPush (P) · Alt: To Skin",
+                        SculptMode::SelectFaces => "Smart PaintSel (B)",
+                        SculptMode::Grab => if self.skin_stop_clamp { "Grab (G) · Skin Stop" } else { "Grab (G)" },
+                        SculptMode::FormShape => "Form Shape (F)",
+                        SculptMode::RestoreDetails => "Restore Details (D)",
+                        SculptMode::Smooth => "Smooth",
+                        SculptMode::Stretch => "Stretch",
+                        SculptMode::Push => "Push",
+                    };
+                    let left_txt = format!("{tool_lbl}  ·  {} ({})", comp.name, comp.anchor.label());
+                    let left_galley = vp_painter.layout_no_wrap(left_txt, egui::FontId::proportional(11.2), Color32::from_rgb(232, 244, 252));
+                    let left_pad = egui::vec2(9.0, 4.0);
+                    let left_bg = egui::Rect::from_min_size(
+                        rect.left_top() + egui::vec2(8.0, 8.0),
+                        left_galley.size() + left_pad * 2.0,
+                    );
+                    vp_painter.rect(
+                        left_bg,
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(12, 24, 38, 205),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(64, 128, 152, 160)),
+                        egui::StrokeKind::Inside,
+                    );
+                    vp_painter.galley(left_bg.min + left_pad, left_galley, Color32::WHITE);
+
+                    if let Some(ref d) = self.last_diagnostics {
+                        let (badge_txt, badge_col, border_col) = if d.clipping_pct <= 0.6 && d.fit_score >= 82.0 {
+                            (
+                                format!("✓ Clean Fit · {:.0}/100 · {:.1}% Clip · {:.1}% Warp", d.fit_score, d.clipping_pct, d.mean_stretch_pct),
+                                Color32::from_rgb(106, 238, 160),
+                                Color32::from_rgba_unmultiplied(80, 205, 138, 175),
+                            )
+                        } else if d.clipping_pct <= 2.5 {
+                            (
+                                format!("● {:.0}/100 · {:.1}% Clip · {:.1}% Warp", d.fit_score, d.clipping_pct, d.mean_stretch_pct),
+                                GOLD,
+                                Color32::from_rgba_unmultiplied(230, 190, 110, 175),
+                            )
+                        } else {
+                            (
+                                format!("⚠ {:.1}% Clipping · {:.0}/100 · {:.1}% Warp", d.clipping_pct, d.fit_score, d.mean_stretch_pct),
+                                ERR_COL,
+                                Color32::from_rgba_unmultiplied(245, 130, 110, 190),
+                            )
+                        };
+                        let right_galley = vp_painter.layout_no_wrap(badge_txt, egui::FontId::proportional(11.2), badge_col);
+                        let rpad = egui::vec2(9.0, 4.0);
+                        let rsz = right_galley.size() + rpad * 2.0;
+                        let right_bg = egui::Rect::from_min_size(
+                            egui::pos2(rect.right() - rsz.x - 8.0, rect.top() + 8.0),
+                            rsz,
+                        );
+                        if right_bg.left() > left_bg.right() + 10.0 {
+                            vp_painter.rect(
+                                right_bg,
+                                CornerRadius::same(6),
+                                Color32::from_rgba_unmultiplied(12, 24, 38, 212),
+                                Stroke::new(1.0, border_col),
+                                egui::StrokeKind::Inside,
+                            );
+                            vp_painter.galley(right_bg.min + rpad, right_galley, badge_col);
+                        }
+                    }
+                }
 
                 let hint = if self.armor_set.components.is_empty() {
                     "Drop Meshy .glb/.fbx files here · Right-drag: Orbit · Shift-drag: Pan · Wheel: Zoom"
@@ -4075,6 +4324,7 @@ impl StudioApp {
                 if self.gizmo_dragging != GizmoAxis::None {
                     self.gizmo_dragging = GizmoAxis::None;
                     self.refresh_armor_deform(true);
+                    self.measure_active_diagnostics();
                 }
                 self.gizmo_dragging_orbit = false;
             }
@@ -4290,6 +4540,7 @@ impl StudioApp {
                 self.sculpt_stroke_active = false;
                 self.grab_state = None;
                 self.refresh_armor_deform(true);
+                self.measure_active_diagnostics();
             }
         }
     }
@@ -4332,14 +4583,27 @@ impl StudioApp {
             return;
         }
 
-        // 1. MESHY QUICK-FIT & BODY ANCHOR (Always open)
+        // 1. STEP 1: PLACE, FIT & UPDATE 3D MESH (Always open)
         egui::Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0, Color32::from_rgb(38, 68, 92)))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                ui.label(RichText::new("QUICK-FIT & BODY ANCHOR").color(AQUA).size(11.5).strong());
+                let has_src = self.armor_set.active().and_then(|c| c.source_file.as_ref()).is_some();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("1. FIT & UPDATE 3D MESH").color(AQUA).size(11.5).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if has_src && ui.small_button("↻ Reload").on_hover_text("Reload updated .glb/.fbx from disk while keeping JBM setup").clicked() {
+                            if let Err(e) = self.reload_active_component_source() {
+                                self.set_status(e, true);
+                            }
+                        }
+                        if ui.small_button("Replace Mesh…").on_hover_text("Swap in an updated 3D file (.glb/.fbx) while keeping anchor, dye slots & JBM values").clicked() {
+                            self.replace_active_component_dialog();
+                        }
+                    });
+                });
                 ui.add_space(4.0);
                 if let Some(comp) = self.armor_set.active_mut() {
                     ui.horizontal(|ui| {
@@ -4367,9 +4631,9 @@ impl StudioApp {
                 if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
-                        egui::Button::new(RichText::new("Smart Auto-Fit (Slice-Cage + ARAP Anti-Warp)").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
+                        egui::Button::new(RichText::new("Smart Auto-Fit to Body").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
                     )
-                    .on_hover_text("Auto-orients, scales, aligns 16 Z-slices to body silhouette, runs ARAP edge-preserving conform (minimizing warping!), clears clipping & projects M429/M438 morphs")
+                    .on_hover_text("Preserves your manual drag placement (or snaps on Anchor click), aligns 16 Z-slices to body silhouette, runs ARAP anti-warp conform, clears clipping & projects M429/M438 morphs")
                     .clicked()
                 {
                     self.auto_fit_active_component();
@@ -4491,7 +4755,7 @@ impl StudioApp {
 
         ui.add_space(6.0);
 
-        // 1B. WARP-MINIMIZING ARAP CONFORM + LIVE FIT QUALITY SCORECARD
+        // 2. STEP 2: ZERO-CLIP POLISH & ANTI-WARP CONFORM
         egui::Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0, Color32::from_rgb(38, 76, 86)))
@@ -4499,11 +4763,10 @@ impl StudioApp {
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("ARAP ANTI-WARP CONFORM & FIT SCORE").color(AQUA).size(11.2).strong());
+                    ui.label(RichText::new("2. ZERO-CLIP POLISH & ANTI-WARP").color(AQUA).size(11.2).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Measure").on_hover_text("Compute live clipping %, triangle warp %, and Fit Score").clicked() {
-                            self.measure_active_diagnostics();
-                        }
+                        ui.checkbox(&mut self.clip_tint, RichText::new("Red Skin").size(10.5))
+                            .on_hover_text("Tint body skin bright red so any armor clipping stands out instantly");
                     });
                 });
                 if let Some(ref d) = self.last_diagnostics {
@@ -4521,24 +4784,34 @@ impl StudioApp {
                     });
                 }
                 ui.add_space(4.0);
-                ui.add(egui::Slider::new(&mut self.form_clearance_cm, 0.15..=3.0).text("Clearance (cm)"));
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 29.0],
+                        egui::Button::new(RichText::new("Fix Clip & Polish (Clean + ARAP + Skin Stop)").strong().color(Color32::WHITE)).fill(Color32::from_rgb(30, 118, 92)),
+                    )
+                    .on_hover_text("1-click polish: removes stray debris, runs ARAP edge-preserving anti-warp conform, hard-clamps every clipping vert outside skin & re-projects M429/M438 morphs")
+                    .clicked()
+                {
+                    let _ = self.polish_pieces(false);
+                }
+                ui.add_space(4.0);
+                ui.add(egui::Slider::new(&mut self.form_clearance_cm, 0.15..=3.0).text("Skin Gap (cm)"));
                 ui.add(egui::Slider::new(&mut self.arap_rigidity, 0.15..=0.95).text("Plate Rigidity"));
                 ui.add(egui::Slider::new(&mut self.form_strength, 0.05..=1.0).text("Conform Pull"));
                 ui.add(egui::Slider::new(&mut self.form_preserve_details, 0.0..=1.0).text("Preserve Details"));
-                ui.add_space(5.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("ARAP Anti-Warp Conform").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
-                        .on_hover_text("Edge-length-preserving ARAP conform: hugs the body while minimizing polygon stretching and protecting rigid plates/spikes")
-                        .clicked()
-                    {
+                    if ui.small_button("ARAP Conform").on_hover_text("Run ARAP anti-warp conform without removing debris").clicked() {
                         self.run_arap_conform_active();
                     }
-                    if ui.button("Form Shape").on_hover_text("Strong direct body-hugging Form Shape conform").clicked() {
+                    if ui.small_button("Form Shape").on_hover_text("Strong direct body-hugging Form Shape conform").clicked() {
                         self.run_form_shape_active();
                     }
-                    if ui.button("Restore Details").on_hover_text("Pop original crisp buckles, ridges, and bevels back onto the conformed shape").clicked() {
+                    if ui.small_button("Restore Details").on_hover_text("Pop original crisp buckles, ridges, and bevels back onto the conformed shape").clicked() {
                         self.run_restore_details_active();
+                    }
+                    if ui.small_button("Export →").on_hover_text("Jump to Step 3: Export standalone GLB or replacement Mod ZIP").clicked() {
+                        self.inspector = InspectorTab::Export;
                     }
                 });
             });
@@ -5151,11 +5424,11 @@ impl StudioApp {
                         let (w, h) = (rgba.width(), rgba.height());
                         if let Some(ws) = self.active_ws_mut() {
                             if let Some(mat) = ws.mesh.materials.get_mut(slot_i) {
-                                mat.texture = Some(crate::mesh::TextureData {
+                                mat.texture = Some(Arc::new(crate::mesh::TextureData {
                                     width: w,
                                     height: h,
                                     rgba: rgba.into_raw(),
-                                });
+                                }));
                                 ws.mesh.gpu_version += 1;
                             }
                         }
@@ -5178,7 +5451,7 @@ impl StudioApp {
                     .add_filter("PNG Texture", &["png"])
                     .save_file()
                 {
-                    if let Some(img) = image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba) {
+                    if let Some(img) = image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone()) {
                         match img.save(&save_p) {
                             Ok(()) => self.set_status(format!("Saved texture PNG -> {}", save_p.file_name().unwrap_or_default().to_string_lossy()), false),
                             Err(e) => self.set_status(format!("Save PNG failed: {e}"), true),

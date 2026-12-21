@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 pub const JBM3_MORPH_SCALE: f32 = 0.005;
 
@@ -19,7 +20,7 @@ pub struct TextureData {
 pub struct MaterialData {
     pub name: String,
     pub base_color: [f32; 4],
-    pub texture: Option<TextureData>,
+    pub texture: Option<Arc<TextureData>>,
 }
 
 #[derive(Clone, Debug)]
@@ -591,15 +592,28 @@ pub fn apply_layer_to_positions(
         || layer.inflate.abs() > 1e-5;
     if has_affine {
         let mat = Mat4::from_trs(Vec3::ZERO, rot, sc);
-        for i in 0..out_pos.len() {
-            let rel = ref_pos[i] - center;
-            let transformed = if has_rot {
-                mat.transform_point(rel)
-            } else {
-                Vec3::new(rel.x * sc.x, rel.y * sc.y, rel.z * sc.z)
-            };
-            let d = (transformed - rel) + tr + ref_norm[i] * layer.inflate;
-            out_pos[i] += d * weight;
+        if out_pos.len() >= 4096 {
+            out_pos.par_iter_mut().enumerate().for_each(|(i, p)| {
+                let rel = ref_pos[i] - center;
+                let transformed = if has_rot {
+                    mat.transform_point(rel)
+                } else {
+                    Vec3::new(rel.x * sc.x, rel.y * sc.y, rel.z * sc.z)
+                };
+                let d = (transformed - rel) + tr + ref_norm[i] * layer.inflate;
+                *p += d * weight;
+            });
+        } else {
+            for i in 0..out_pos.len() {
+                let rel = ref_pos[i] - center;
+                let transformed = if has_rot {
+                    mat.transform_point(rel)
+                } else {
+                    Vec3::new(rel.x * sc.x, rel.y * sc.y, rel.z * sc.z)
+                };
+                let d = (transformed - rel) + tr + ref_norm[i] * layer.inflate;
+                out_pos[i] += d * weight;
+            }
         }
     }
     for (&vi, &sd) in &layer.sculpt {
@@ -1566,6 +1580,53 @@ impl ArmorWorkspace {
         res
     }
 
+    /// Hot-swaps the underlying 3D mesh with an updated `.glb`/`.fbx` while preserving all
+    /// user-configured JBM settings (slot, target UE path, jiggle, hide hair, clearance) AND
+    /// all JBM shader color parameter names & dye channels (matched by material name or index).
+    /// Returns `true` if the new mesh shares the previous mesh's coordinate frame (so existing
+    /// neutral translate/rotate/scale/inflate was kept), or `false` if it's a fresh raw export
+    /// that should be auto-fitted onto the component's body anchor.
+    pub fn replace_mesh_preserving_config(&mut self, new_mesh: Mesh3D) -> bool {
+        let old_center = self.mesh.center;
+        let old_h = self.mesh.bounds.extent().z.max(1e-3);
+        let new_h = new_mesh.bounds.extent().z.max(1e-3);
+        let h_ratio = new_h / old_h;
+        let same_frame = (new_mesh.center - old_center).len() < 22.0 && (0.65..=1.55).contains(&h_ratio);
+
+        let old_slots = self.config.material_slots.clone();
+        let new_slots: Vec<MaterialSlotConfig> = new_mesh
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                if let Some(prev) = old_slots
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&m.name))
+                    .or_else(|| old_slots.get(i))
+                {
+                    let mut kept = prev.clone();
+                    kept.name = m.name.clone();
+                    kept.base_color = m.base_color;
+                    kept
+                } else {
+                    MaterialSlotConfig::default_for_index(i, m.name.clone(), m.base_color)
+                }
+            })
+            .collect();
+
+        self.config.material_slots = new_slots;
+        self.mesh = new_mesh;
+        if same_frame {
+            self.neutral.sculpt.clear();
+        } else {
+            self.neutral = TransformLayer::default();
+        }
+        self.morph_edits.clear();
+        self.undo.clear();
+        self.redo.clear();
+        same_frame
+    }
+
     /// Hard-clamps vertices on `target` layer so NONE can sit inside or closer than `clearance_cm`
     /// to the character body skin! Returns the number of vertices clamped outward.
     pub fn clamp_layer_to_skin(
@@ -1645,9 +1706,9 @@ impl ArmorWorkspace {
         if mode == SculptMode::SkinClean {
             self.mesh.ensure_neighbors();
         }
-        let pos = self.mesh.working_pos.clone();
-        let norm = self.mesh.working_norm.clone();
-        let nbrs_opt = if mode == SculptMode::SkinClean { self.mesh.neighbors.clone() } else { None };
+        let pos = &self.mesh.working_pos;
+        let norm = &self.mesh.working_norm;
+        let nbrs_opt = if mode == SculptMode::SkinClean { self.mesh.neighbors.as_deref() } else { None };
         let nv = pos.len();
         let clr = clearance_cm.max(0.15);
 
@@ -1669,7 +1730,7 @@ impl ArmorWorkspace {
                     SculptMode::SkinClean => {
                         // Smooth bumpy/wrinkled geometry with Laplacian neighbor average
                         let mut smooth_p = p;
-                        if let Some(ref nbrs) = nbrs_opt {
+                        if let Some(nbrs) = nbrs_opt {
                             let nb = &nbrs[i];
                             if !nb.is_empty() {
                                 let mut avg = Vec3::ZERO;
@@ -2065,7 +2126,7 @@ pub fn parse_jbm3(bytes: &[u8]) -> Result<Vec<Mesh3D>, String> {
             if tlen > 0 {
                 if off + tlen > bytes.len() { return Err("Truncated JBM3 texture.".into()); }
                 if tfmt == 1 && tlen == (tw * th * 4) as usize {
-                    texture = Some(TextureData { width: tw, height: th, rgba: bytes[off..off + tlen].to_vec() });
+                    texture = Some(Arc::new(TextureData { width: tw, height: th, rgba: bytes[off..off + tlen].to_vec() }));
                 }
                 off += tlen;
                 off = (off + 3) & !3;
@@ -2253,5 +2314,56 @@ mod tests {
         assert_eq!(rem_tris, 3, "Expected 2 deleted + 1 degenerate removed");
         assert!(rem_verts >= 5, "Expected unused vertices compacted, removed={rem_verts}");
         assert_eq!(ws.mesh.active_tri_count(), 2);
+    }
+
+    #[test]
+    fn replace_mesh_preserves_jbm_shader_configs_and_detects_coordinate_frame() {
+        let m1 = Mesh3D::new(
+            "CuirassV1".into(),
+            vec![Vec3::new(-10.0, 0.0, 100.0), Vec3::new(10.0, 0.0, 100.0), Vec3::new(0.0, 5.0, 140.0)],
+            vec![],
+            vec![],
+            vec![0, 1, 2],
+            vec![0],
+            vec![MaterialData { name: "SteelPlate".into(), base_color: [0.6, 0.6, 0.65, 1.0], texture: None }],
+            vec![],
+        );
+        let mut ws = ArmorWorkspace::from_mesh(m1, ArmorSlot::Torso, 'F', None);
+        ws.config.jiggle_enabled = false;
+        ws.config.material_slots[0].dye_channel = 3;
+        ws.config.material_slots[0].color_param_name = "JBM_TrimGold".into();
+        ws.neutral.translate = [0.0, 2.5, -1.0];
+
+        // Case A: Updated mesh in same Dragonwilds frame keeps transform + JBM shader config
+        let m2 = Mesh3D::new(
+            "CuirassV2".into(),
+            vec![Vec3::new(-11.0, 0.5, 100.0), Vec3::new(11.0, 0.5, 100.0), Vec3::new(0.0, 6.0, 142.0)],
+            vec![],
+            vec![],
+            vec![0, 1, 2],
+            vec![0],
+            vec![MaterialData { name: "SteelPlate".into(), base_color: [0.8, 0.7, 0.5, 1.0], texture: None }],
+            vec![],
+        );
+        assert!(ws.replace_mesh_preserving_config(m2));
+        assert!(!ws.config.jiggle_enabled);
+        assert_eq!(ws.config.material_slots[0].dye_channel, 3);
+        assert_eq!(ws.config.material_slots[0].color_param_name, "JBM_TrimGold");
+        assert!((ws.neutral.translate[1] - 2.5).abs() < 1e-5);
+
+        // Case B: Raw tiny meter-scale Meshy export resets neutral & flags auto-fit needed
+        let m3 = Mesh3D::new(
+            "RawMeshy".into(),
+            vec![Vec3::new(-0.2, 0.0, 0.0), Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.0, 0.1, 0.4)],
+            vec![],
+            vec![],
+            vec![0, 1, 2],
+            vec![0],
+            vec![MaterialData { name: "SteelPlate".into(), base_color: [0.5, 0.5, 0.5, 1.0], texture: None }],
+            vec![],
+        );
+        assert!(!ws.replace_mesh_preserving_config(m3));
+        assert_eq!(ws.neutral.translate, [0.0; 3]);
+        assert_eq!(ws.config.material_slots[0].color_param_name, "JBM_TrimGold");
     }
 }

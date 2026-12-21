@@ -11,6 +11,9 @@ pub enum StudioCommand {
     Select(String),
     Clean { remove_tiny_islands: bool, all: bool },
     CleanClip { all: bool, clearance_cm: Option<f32> },
+    Polish { all: bool },
+    ReplaceMesh(String),
+    ReloadMesh,
     DeleteSelected,
     KeepSelected,
     DetachSelected { name: Option<String> },
@@ -47,9 +50,9 @@ pub enum StudioCommand {
 }
 
 pub const CMD_HELP_TEXT: &str = "\
-CLEANUP:  clean [all|keep-islands] · clean-clip [all] [cm] · decimate <tris> · bake · split
+CLEANUP:  clean [all|keep-islands] · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
+UPDATE:   replace <path.glb|.fbx> · reload · smart-fit [balanced|rigid|cloth] [all] · arap [rigidity] [cm] · snap <anchor> · measure
 SELECT:   del | delete-sel · keep-sel · detach [name] · grow-sel · invert-sel · clear-sel · restore-cut
-FIT:      smart-fit [balanced|rigid|cloth] [all] · arap [rigidity] [cm] · form · snap <anchor> · measure
 EDIT:     move <x> <y> <z> · rotate <z|x y z> · scale <s|x y z> · inflate <cm> · center · upright · mirror
 VIEW:     body <jbm|female|male> · morph <neutral|curvy|athletic|heavy> · skin-stop [on|off] · highlight · stretch · outline · skeleton
 PROJECT:  save [path.jbmproj] · open <path.jbmproj> · export <path.glb> · select <name|idx> · list · undo · redo · clear-all";
@@ -133,6 +136,17 @@ pub fn parse_command(raw: &str) -> Result<StudioCommand, String> {
             }
             Ok(StudioCommand::CleanClip { all, clearance_cm })
         }
+        "polish" | "fix-all" | "autofix" => {
+            let all = args.iter().any(|a| a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case("set"));
+            Ok(StudioCommand::Polish { all })
+        }
+        "replace" | "replace-mesh" | "swap" => {
+            if args.is_empty() {
+                return Err("Usage: replace <path-to-updated.glb|.fbx>".into());
+            }
+            Ok(StudioCommand::ReplaceMesh(args.join(" ")))
+        }
+        "reload" | "reload-mesh" | "refresh" => Ok(StudioCommand::ReloadMesh),
         "del" | "delete" | "delete-sel" | "cut-sel" => Ok(StudioCommand::DeleteSelected),
         "keep-sel" | "crop" | "isolate" => Ok(StudioCommand::KeepSelected),
         "detach" | "extract" | "separate" => {
@@ -313,5 +327,11 @@ mod tests {
         );
         assert_eq!(parse_command("rotate 180").unwrap(), StudioCommand::Rotate([0.0, 0.0, 180.0]));
         assert_eq!(parse_command("move 0 2.5 -4").unwrap(), StudioCommand::Move([0.0, 2.5, -4.0]));
+        assert_eq!(parse_command("polish all").unwrap(), StudioCommand::Polish { all: true });
+        assert_eq!(parse_command("reload").unwrap(), StudioCommand::ReloadMesh);
+        assert_eq!(
+            parse_command("replace \"C:/Meshes/V2_Armor.glb\"").unwrap(),
+            StudioCommand::ReplaceMesh("C:/Meshes/V2_Armor.glb".into())
+        );
     }
 }

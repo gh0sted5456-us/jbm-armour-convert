@@ -195,13 +195,25 @@ pub fn mcp_tools_list() -> Value {
         },
         {
             "name": "studio_command",
-            "description": "Run a Studio Cmd> console command (e.g. 'clean', 'clean-clip all', 'detach LeftPauldron', 'smart-fit rigid all', 'decimate 12000', 'save C:/path/set.jbmproj', 'open C:/path/set.jbmproj', 'help').",
+            "description": "Run a Studio Cmd> console command (e.g. 'clean', 'clean-clip all', 'polish', 'replace C:/new.glb', 'reload', 'detach LeftPauldron', 'smart-fit rigid all', 'decimate 12000', 'save C:/path/set.jbmproj', 'open C:/path/set.jbmproj', 'help').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Studio command line string to execute" }
                 },
                 "required": ["command"]
+            }
+        },
+        {
+            "name": "studio_replace_mesh",
+            "description": "Hot-swap the active armor component's 3D mesh with an updated .glb/.gltf/.fbx file while preserving its name, body anchor, JBM shader/dye slot configs, highlight color, and auto-fitting onto the body.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to updated .glb, .gltf, or .fbx file" },
+                    "smart_fit": { "type": "boolean", "description": "Auto-fit onto the body if new mesh scale/origin differs (default true)" }
+                },
+                "required": ["path"]
             }
         }
     ])
@@ -668,6 +680,35 @@ impl HeadlessSession {
                 let cmd = cmd_console::parse_command(cmd_str)?;
                 self.execute_studio_command(cmd)
             }
+            "studio_replace_mesh" => {
+                let p_str = args["path"].as_str().ok_or("Missing 'path'")?;
+                let path = PathBuf::from(p_str);
+                let auto_fit = args["smart_fit"].as_bool().unwrap_or(true);
+                let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                let new_mesh = if ext == "fbx" {
+                    io_fbx::load_fbx(&path)?
+                } else {
+                    io_glb::load_glb_or_gltf(&path)?
+                };
+                let body_opt = self.active_body().cloned();
+                let head_opt = self.active_head().cloned();
+                let sex = self.sex();
+                let jbm_f = self.jbm_f();
+                let comp = self.armor_set.active_mut().ok_or("No active piece to replace")?;
+                let kept_transform = comp.workspace.replace_mesh_preserving_config(new_mesh);
+                comp.source_file = Some(path.clone());
+                if auto_fit && !kept_transform {
+                    if let Some(ref body) = body_opt {
+                        smart_fit::smart_fit_to_body_styled(
+                            &mut comp.workspace, body, head_opt.as_ref(), comp.anchor, sex, jbm_f, &self.sliders, 0.55, FitStyle::Balanced, true,
+                        );
+                    }
+                } else if let Some(ref body) = body_opt {
+                    comp.workspace.project_jbm_morphs_from_body(body, sex);
+                    comp.workspace.evaluate(jbm_f, &self.sliders, true);
+                }
+                self.execute_tool("studio_get_state", json!({}))
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
     }
@@ -723,6 +764,21 @@ impl HeadlessSession {
                     c.workspace.evaluate(jbm_f, &self.sliders, true);
                 }
                 Ok(json!({ "clamped_verts": total, "clearance_cm": clr }))
+            }
+            StudioCommand::Polish { all } => {
+                let _ = self.execute_studio_command(StudioCommand::Clean { remove_tiny_islands: true, all })?;
+                let _ = self.execute_tool("studio_conform_arap", json!({ "fit_all": all, "rigidity": 0.72, "clearance_cm": 0.55 }))?;
+                self.execute_studio_command(StudioCommand::CleanClip { all, clearance_cm: Some(0.55) })
+            }
+            StudioCommand::ReplaceMesh(p) => self.execute_tool("studio_replace_mesh", json!({ "path": p })),
+            StudioCommand::ReloadMesh => {
+                let src = self
+                    .armor_set
+                    .active()
+                    .and_then(|c| c.source_file.as_ref())
+                    .map(|p| p.display().to_string())
+                    .ok_or("Active piece has no linked source file to reload.")?;
+                self.execute_tool("studio_replace_mesh", json!({ "path": src }))
             }
             StudioCommand::SmartFit { style, all } => {
                 let st = style.map(|s| match s {
