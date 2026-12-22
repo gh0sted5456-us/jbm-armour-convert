@@ -39,14 +39,15 @@ static class TikoBatch {
         int budget=16*1024*1024,visited=0;
         int malformed=0;
         bool folder=Directory.Exists(path);
-        using var archive=folder?null:ZipFile.OpenRead(path);
+        bool isTrio=!folder&&File.Exists(path)&&Path.GetExtension(path).ToLowerInvariant() is ".pak" or ".utoc" or ".ucas";
+        using var archive=(folder||isTrio)?null:ZipFile.OpenRead(path);
         var trios=new TrioIndex();
         var origins=new Dictionary<string,HashSet<string>>();
         var containers=new MeshReport.Containers();
         void Visit(string name,long length,Func<Stream> open){
             Require(++visited<=20000,"Too many files in this mod.");
             name=name.Replace('\\','/');
-            trios.Visit(folder?name:name[4..],length,open);
+            trios.Visit((folder||isTrio)?name:name[4..],length,open);
             containers.Visit("/"+name,length,open);
             var hit=Regex.Match(name,@"(?:^|/)([^/]+)/(mod\.json|assets/.+\.jsonc?)$",RegexOptions.IgnoreCase|RegexOptions.NonBacktracking);
             if(!hit.Success)return;
@@ -67,7 +68,14 @@ static class TikoBatch {
                 rows.AddRange(found);
             }catch(JsonException){malformed++;}
         }
-        if(folder){
+        if(isTrio){
+            string stem=Path.ChangeExtension(Path.GetFullPath(path),null)!;
+            foreach(string ext in new[]{".pak",".utoc",".ucas"}){
+                string f=stem+ext;
+                Require(File.Exists(f)&&new FileInfo(f).Length>0,$"Missing or empty {Path.GetFileName(f)}. Keep all three trio files together.");
+                Visit(Path.GetFileName(f),new FileInfo(f).Length,()=>File.OpenRead(f));
+            }
+        }else if(folder){
             var dir=new DirectoryInfo(path);
             var opts=new EnumerationOptions{RecurseSubdirectories=true,MaxRecursionDepth=9,AttributesToSkip=FileAttributes.ReparsePoint,IgnoreInaccessible=false};
             foreach(var f in dir.EnumerateFiles("*",opts))
@@ -108,7 +116,7 @@ static class TikoBatch {
         bool automatic=false;
         bool mixed=trios.HasExtra(modules)||rows.Any(r=>!containers.Has(r.module)&&!roots.ContainsKey(r.module)&&r.slot is "Torso" or "Legs" or "Head");
         if(index!=null&&(!supported||mixed)){
-            trios.Inspect(game,mapping,index,rows,details,!folder);
+            trios.Inspect(game,mapping,index,rows,details,true);
             supported=automatic=trios.Plans.Count>0;
             modules.UnionWith(rows.Select(x=>x.module));
         }
@@ -116,13 +124,24 @@ static class TikoBatch {
             warning="A required mesh reference could not be checked.";
             supported=false;
         }
+        string? sourceDigest=null;
+        if(supported){
+            if(archive!=null)sourceDigest=Hash(path);
+            else if(isTrio)sourceDigest=Hash(Path.ChangeExtension(Path.GetFullPath(path),".utoc")!);
+            else{
+                using var h=System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+                foreach(var utoc in Directory.EnumerateFiles(path,"*.utoc",SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase))
+                    h.AppendData(System.Text.Encoding.UTF8.GetBytes(Hash(utoc)));
+                sourceDigest=Convert.ToHexString(h.GetHashAndReset());
+            }
+        }
         if(autoJob!=null){
-            Require(automatic&&supported&&archive!=null,"No compatible JBM meshes. Rescan this ZIP.");
-            AutoPack.Run(autoJob,game,mapping,path,archive!,trios);
+            Require(automatic&&supported,"No compatible JBM meshes. Rescan this mod or pak trio.");
+            AutoPack.Run(autoJob,game,mapping,path,archive,trios,sourceDigest!);
             return;
         }
         // The nine metal colourways share one physical mesh pair per slot in this pinned build.
-        Console.WriteLine(JsonSerializer.Serialize(new {supported,automatic,roots,sourceHash=supported?Hash(path):null,trios=trios.Summary(),warning,details,modules=modules.Count,wearables=rows.Count,malformed,
+        Console.WriteLine(JsonSerializer.Serialize(new {supported,automatic,roots,sourceHash=sourceDigest,trios=trios.Summary(),warning,details,modules=modules.Count,wearables=rows.Count,malformed,
             eligible=supported?rows.Count(x=>x.convert):0,items=rows.Select(x=>new{x.module,x.id,x.name,x.slot,x.slotSource,x.clone,x.female,x.male,
                 shared=automatic?trios.Shared(x.id):supported&&x.convert&&x.module=="TikoOSRS_MetalArmour"?x.module+"/"+x.slot:null,
                 reason=trios.Reasons.TryGetValue(x.id,out var why)?why:x.slotSource is "Slot conflict" or "Unknown item slot" or "Unknown slot" or "Row hint"?x.slotSource:x.slot=="Cape"?"No body morphs":!supported?"Unverified source":!x.convert?"No supported mesh pair":"",

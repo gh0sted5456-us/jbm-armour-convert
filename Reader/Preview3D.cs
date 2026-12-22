@@ -394,6 +394,23 @@ static class Preview3D {
             }
             var meshData=ExtractMesh(sk,morphs);
             WritePack(outFile,[meshData]);
+            var matParams=sk.SkeletalMaterials.Select((sm,idx)=>{
+                UMaterialInterface? mi=null;
+                try{sm.MaterialInterface?.TryLoad<UMaterialInterface>(out mi);}catch{}
+                string? colorParam=null;
+                var cur=mi;
+                for(int d=0;d<6&&cur is UMaterialInstanceConstant mic;d++){
+                    if(mic.VectorParameterValues!=null){
+                        foreach(var vp in mic.VectorParameterValues){
+                            string pn=vp.ParameterInfo?.Name.Text??"";
+                            if(Regex.IsMatch(pn,@"(Primary|Secondary|Trim|Accent|Dye|Pigment|Tint|BaseColor|ArmorTint)",RegexOptions.IgnoreCase)){colorParam=pn;break;}
+                        }
+                    }
+                    if(colorParam!=null)break;
+                    cur=mic.Parent?.TryLoad<UMaterialInterface>(out var par)==true?par:null;
+                }
+                return new{slot=idx,name=mi?.Name??sm.MaterialSlotName.Text??$"Slot_{idx}",colorParam};
+            }).ToArray();
             V lo=new(float.MaxValue),hi=new(float.MinValue);
             foreach(var p in pts){lo=V.Min(lo,p);hi=V.Max(hi,p);}
             Console.WriteLine(JsonSerializer.Serialize(new{
@@ -405,7 +422,8 @@ static class Preview3D {
                 vertices=pts.Length,
                 triangles=lod.Indices!.Length/3,
                 bounds=new[]{lo.X,lo.Y,lo.Z,hi.X,hi.Y,hi.Z},
-                morphs=morphs.Select(m=>m.Item1).ToArray()
+                morphs=morphs.Select(m=>m.Item1).ToArray(),
+                materialParams=matParams
             }));
         }finally{
             foreach(var s in streams)s.Dispose();

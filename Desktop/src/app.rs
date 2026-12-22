@@ -95,7 +95,7 @@ impl BodyMode {
 
 enum BgMsg {
     BodiesLoaded(Result<(Vec<Mesh3D>, Vec<Mesh3D>, Vec<String>, Vec<String>), String>),
-    ArmorMeshLoaded(Result<(Mesh3D, String, char, ArmorSlot), String>),
+    ArmorMeshLoaded(Result<(Mesh3D, String, char, ArmorSlot, String, Vec<(usize, String)>), String>),
     ModInspected(Result<Input, String>),
     ConvertProgress(u8, String),
     ConvertDone(Result<(PathBuf, Value), String>),
@@ -264,6 +264,9 @@ pub struct StudioApp {
     new_slot_name: String,
     assign_slot_idx: usize,
     export_sidecar_textures: bool,
+    slider_sweep_results: Vec<crate::mesh::SliderSweepEntry>,
+    active_dye_palette: usize,
+    mod_group_view: bool,
 
     // Installer, AppData & GitHub Update state
     config: StudioConfig,
@@ -292,7 +295,7 @@ impl StudioApp {
         let initial_tab = if !config.setup_complete && !updater::bodies_cache_dir().join("female.jbm3").is_file() {
             WorkspaceTab::SetupUpdates
         } else {
-            WorkspaceTab::Studio3D
+            WorkspaceTab::ModConverter
         };
         let mut animations = AnimationClip::built_ins();
         animations.extend(load_archived_animations_dir(&updater::animations_dir()));
@@ -417,11 +420,14 @@ impl StudioApp {
             detail_sex: "Female",
             show_licenses: false,
             show_trios: false,
-            status_msg: "Drop any .glb, .fbx, or mod .zip anywhere onto the window.".into(),
+            status_msg: "Drop a Pak Trio (.pak/.utoc/.ucas), Mod .ZIP, or 3D Mesh (.glb/.fbx) anywhere onto the window.".into(),
             status_err: false,
             new_slot_name: "MI_Armor_Trim".into(),
             assign_slot_idx: 0,
             export_sidecar_textures: true,
+            slider_sweep_results: Vec::new(),
+            active_dye_palette: 0,
+            mod_group_view: true,
             config,
             update_checking: false,
             morphs_syncing: false,
@@ -2849,22 +2855,193 @@ impl StudioApp {
             self.set_status(format!("Editing {} in 3D Fit Studio.", row["name"].as_str().unwrap_or("armour")), false);
             return;
         }
+        let label = row["name"].as_str().unwrap_or("Armour").to_string();
         self.armor_loading = true;
-        self.set_status(format!("Loading cooked mesh {}…", row["name"].as_str().unwrap_or("")), false);
+        self.set_status(format!("Loading cooked mesh {label}…"), false);
         let root = self.root.clone();
         let tx = self.tx.clone();
         let slot_str = slot.as_str().to_string();
         let sex_str = sex.to_string();
         thread::spawn(move || {
-            let res = (|| -> Result<(Mesh3D, String, char, ArmorSlot), String> {
-                let (out_file, _meta) = conversion::preview_armor(&root, &inp_clone, &mesh_path, &sex_str, &slot_str)?;
+            let res = (|| -> Result<(Mesh3D, String, char, ArmorSlot, String, Vec<(usize, String)>), String> {
+                let (out_file, meta) = conversion::preview_armor(&root, &inp_clone, &mesh_path, &sex_str, &slot_str)?;
                 let bytes = fs::read(&out_file).map_err(|e| format!("Read armor jbm3: {e}"))?;
                 let mut meshes = parse_jbm3(&bytes)?;
                 let mesh = meshes.pop().ok_or("Empty armor preview")?;
-                Ok((mesh, mesh_path, sex, slot))
+                let mat_params: Vec<(usize, String)> = meta["materialParams"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        let s = m["slot"].as_u64()? as usize;
+                        let p = m["colorParam"].as_str()?.to_string();
+                        if p.is_empty() { None } else { Some((s, p)) }
+                    })
+                    .collect();
+                Ok((mesh, mesh_path, sex, slot, label, mat_params))
             })();
             let _ = tx.send(BgMsg::ArmorMeshLoaded(res));
         });
+    }
+
+    /// Loads ALL pieces of a detected Armor Set (Head + Torso + Legs) straight from the dropped
+    /// Pak Trio / Mod ZIP into the live 3D Studio together on the JBM body!
+    fn open_mod_set_in_3d(&mut self, set_name: &str, rows: &[Value]) {
+        if rows.is_empty() {
+            return;
+        }
+        self.stash_current_mod_workspace();
+        self.armor_set = ArmorSet::default();
+        self.armor_set.name = set_name.to_string();
+        self.slider_sweep_results.clear();
+        self.tab = WorkspaceTab::Studio3D;
+        self.camera.frame("full");
+        self.camera_preset_label = "Full";
+        for row in rows {
+            self.open_mod_piece_in_3d(row);
+        }
+        self.set_status(
+            format!("Loading full set '{set_name}' ({} piece(s)) into 3D Studio…", rows.len()),
+            false,
+        );
+    }
+
+    /// 1-click "Auto Apply JBM Body & Dye Channels" inside 3D Studio:
+    /// 1. Ensures JBM Female body preview (unless all loaded meshes are male-only),
+    /// 2. Projects JBM_F_StandardShape + all M429/M438 morph sliders onto every visible piece,
+    /// 3. Auto-cleans JBM Standard clipping into `morph_edits["JBM_F_StandardShape"]` (neutral stays 100% vanilla!),
+    /// 4. Auto-assigns JBM Dye Channels (1..4) + UE5 color parameter names on all material slots,
+    /// 5. Runs a live All-Slider Clipping Sweep so players immediately see how every slider behaves!
+    fn auto_apply_jbm_and_dyes_in_studio(&mut self) {
+        if self.armor_set.components.is_empty() {
+            self.set_status("Drop a Pak Trio, Mod ZIP, or 3D mesh first to apply JBM + Dye.", true);
+            return;
+        }
+        let all_male = self
+            .armor_set
+            .components
+            .iter()
+            .filter(|c| c.visible)
+            .all(|c| c.workspace.config.sex == 'M');
+        if all_male {
+            self.body_mode = BodyMode::VanillaMale;
+        } else {
+            self.body_mode = BodyMode::JbmFemale;
+        }
+        self.refresh_body_deform();
+        let Some(body_template) = (if self.body_mode == BodyMode::VanillaMale {
+            self.male_body.clone()
+        } else {
+            self.female_body.clone()
+        }) else {
+            self.set_status("Dragonwilds body models are still loading…", true);
+            return;
+        };
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let clr = self.form_clearance_cm.clamp(0.35, 1.5);
+        let mut pieces_done = 0usize;
+        let mut total_morphs = 0usize;
+        let mut total_slots = 0usize;
+        let mut std_fixed = 0usize;
+
+        for comp in &mut self.armor_set.components {
+            if !comp.visible { continue; }
+            comp.workspace.push_undo();
+            comp.workspace.project_jbm_morphs_from_body(&body_template, sex);
+            if jbm_f {
+                std_fixed += comp.workspace.auto_fix_slider_clipping(
+                    &body_template,
+                    true,
+                    "JBM_F_StandardShape",
+                    1.0,
+                    clr,
+                );
+            }
+            total_slots += comp.workspace.auto_assign_jbm_dyes(&[]);
+            comp.workspace.evaluate(jbm_f, &self.sliders, true);
+            total_morphs = total_morphs.max(comp.workspace.mesh.morphs.len());
+            pieces_done += 1;
+        }
+        self.refresh_armor_deform(true);
+        self.run_slider_sweep();
+        let flagged = self.slider_sweep_results.iter().filter(|r| r.clipping_verts > 0).count();
+        self.set_status(
+            format!(
+                "⚡ Auto JBM + Dye applied to {pieces_done} piece(s): {total_morphs} morphs · {total_slots} dye slots · {std_fixed} JBM-fit verts cleaned · {flagged} slider(s) flagged."
+            ),
+            false,
+        );
+    }
+
+    /// Sweeps ALL JBM body sliders (+100%) on the active armor piece against the live body BVH.
+    fn run_slider_sweep(&mut self) {
+        let Some(body_template) = (if self.body_mode == BodyMode::VanillaMale {
+            self.male_body.clone()
+        } else {
+            self.female_body.clone()
+        }) else {
+            return;
+        };
+        let jbm_f = self.body_mode.is_jbm_f();
+        let names = if self.body_mode == BodyMode::VanillaMale {
+            self.male_morph_names.clone()
+        } else {
+            self.female_morph_names.clone()
+        };
+        if let Some(ws) = self.active_ws() {
+            self.slider_sweep_results = ws.sweep_all_sliders(&body_template, jbm_f, &names);
+        } else {
+            self.slider_sweep_results.clear();
+        }
+    }
+
+    /// Automatically fixes clipping on EVERY flagged JBM slider in `morph_edits` (leaving Neutral/Vanilla untouched!).
+    fn auto_fix_all_sliders(&mut self) {
+        if self.slider_sweep_results.is_empty() {
+            self.run_slider_sweep();
+        }
+        let Some(body_template) = (if self.body_mode == BodyMode::VanillaMale {
+            self.male_body.clone()
+        } else {
+            self.female_body.clone()
+        }) else {
+            return;
+        };
+        let jbm_f = self.body_mode.is_jbm_f();
+        let clr = self.form_clearance_cm.clamp(0.40, 1.5);
+        let flagged: Vec<(String, f32)> = self
+            .slider_sweep_results
+            .iter()
+            .filter(|r| r.clipping_verts > 0)
+            .map(|r| (r.slider.clone(), r.weight))
+            .collect();
+        if flagged.is_empty() {
+            self.set_status("All JBM sliders are already 100% clip-free!", false);
+            return;
+        }
+        let mut sliders_fixed = 0usize;
+        let mut verts_fixed = 0usize;
+        let sliders_snap = self.sliders.clone();
+        if let Some(ws) = self.active_ws_mut() {
+            ws.push_undo();
+            for (s, w) in &flagged {
+                let n = ws.auto_fix_slider_clipping(&body_template, jbm_f, s, *w, clr);
+                if n > 0 {
+                    sliders_fixed += 1;
+                    verts_fixed += n;
+                }
+            }
+            ws.evaluate(jbm_f, &sliders_snap, true);
+        }
+        self.run_slider_sweep();
+        let remaining = self.slider_sweep_results.iter().filter(|r| r.clipping_verts > 0).count();
+        self.set_status(
+            format!(
+                "⚡ Auto-Fixed {sliders_fixed} JBM slider(s) ({verts_fixed} verts adjusted in morph layers; Vanilla neutral untouched · {remaining} remaining)."
+            ),
+            false,
+        );
     }
 
     fn collect_mod_overrides(&mut self) -> Value {
@@ -3052,11 +3229,12 @@ impl StudioApp {
                 BgMsg::ArmorMeshLoaded(res) => {
                     self.armor_loading = false;
                     match res {
-                        Ok((mesh, mp, sex, slot)) => {
-                            let name = mesh.name.clone();
+                        Ok((mesh, mp, sex, slot, label, mat_params)) => {
+                            let name = if label.is_empty() { mesh.name.clone() } else { label };
                             let nm = mesh.morphs.len();
                             let anchor = match slot { ArmorSlot::Head => BodyAnchor::Head, ArmorSlot::Legs => BodyAnchor::Legs, ArmorSlot::Torso => BodyAnchor::Torso };
                             let mut ws = ArmorWorkspace::from_mesh(mesh, slot, sex, Some(mp.clone()));
+                            ws.auto_assign_jbm_dyes(&mat_params);
                             ws.evaluate(self.body_mode.is_jbm_f(), &self.sliders, true);
                             if let Some(pos) = self.armor_set.components.iter().position(|c| c.workspace.source_mod_mesh_path.as_deref() == Some(mp.as_str())) {
                                 self.armor_set.components[pos].workspace = ws;
@@ -3065,7 +3243,11 @@ impl StudioApp {
                                 self.armor_set.add_component(name.clone(), anchor, None, ws);
                             }
                             self.edit_target = "neutral".into();
-                            self.set_status(format!("Loaded {name} ({nm} M429/M438 morphs ready)."), false);
+                            self.measure_active_diagnostics();
+                            self.set_status(
+                                format!("Loaded {name} ({nm} M429/M438 morphs · {} dye slot(s) auto-assigned).", self.active_ws().map(|w| w.config.material_slots.len()).unwrap_or(0)),
+                                false,
+                            );
                         }
                         Err(e) => self.set_status(format!("Could not load armor mesh: {e}"), true),
                     }
@@ -3213,13 +3395,14 @@ impl StudioApp {
                         ui.label(RichText::new("JBM Armour Studio").size(17.5).color(Color32::from_rgb(248, 245, 236)).strong());
                     });
                     ui.add_space(18.0);
+                    let mod_tab_lbl = if !self.mod_rows.is_empty() {
+                        format!("  Pak Trio / Mods ({})  ", self.mod_rows.len())
+                    } else {
+                        "  Pak Trio / Mods  ".to_string()
+                    };
                     for (t, label, highlight) in [
+                        (WorkspaceTab::ModConverter, mod_tab_lbl.as_str(), !self.mod_rows.is_empty()),
                         (WorkspaceTab::Studio3D, "  3D Studio  ", false),
-                        (
-                            WorkspaceTab::ModConverter,
-                            if !self.mod_rows.is_empty() { "  Mod ZIPs •  " } else { "  Mod ZIPs  " },
-                            false,
-                        ),
                         (
                             WorkspaceTab::SetupUpdates,
                             if self.app_update_info.as_ref().is_some_and(|u| u.is_newer) { "  Setup & Updates ★  " } else { "  Setup & Updates  " },
@@ -3233,9 +3416,35 @@ impl StudioApp {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Open Mod ZIP").clicked() {
+                        if self.tab == WorkspaceTab::Studio3D && !self.armor_set.components.is_empty() {
+                            if self.mod_input.is_some()
+                                && !self.chosen_ids.is_empty()
+                                && ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(RichText::new("📦 Bake JBM Pak").strong().color(Color32::WHITE))
+                                            .fill(Color32::from_rgb(38, 128, 86)),
+                                    )
+                                    .on_hover_text("Bake your JBM body fit, slider edits & dye channels back into the converted Pak Trio / ZIP")
+                                    .clicked()
+                            {
+                                self.start_mod_convert();
+                                self.tab = WorkspaceTab::ModConverter;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("⚡ Auto JBM + Dye").strong().color(Color32::WHITE))
+                                        .fill(Color32::from_rgb(98, 56, 156)),
+                                )
+                                .on_hover_text("1-Click: Apply JBM body shape, project all M429/M438 morph sliders, clean JBM fit, auto-assign Dye Channels (1–4) & scan all sliders")
+                                .clicked()
+                            {
+                                self.auto_apply_jbm_and_dyes_in_studio();
+                            }
+                        }
+                        if ui.button("Open Pak Trio / ZIP").clicked() {
                             if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Mod ZIP / IoStore", &["zip", "pak", "utoc", "ucas"])
+                                .add_filter("Dragonwilds Pak Trio / Mod ZIP", &["utoc", "pak", "ucas", "zip"])
                                 .pick_file()
                             {
                                 self.handle_dropped_path(p);
@@ -5959,9 +6168,126 @@ impl StudioApp {
     }
 
     fn ui_tab_morphs(&mut self, ui: &mut egui::Ui) {
+        // 1. Live Body Compare Strip (Vanilla Female vs JBM Female vs Vanilla Male)
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(RichText::new("BODY COMPARE (VANILLA vs JBM)").color(AQUA).size(11.0).strong());
+                ui.horizontal_wrapped(|ui| {
+                    let prev_bm = self.body_mode;
+                    for (bm, lbl) in [
+                        (BodyMode::VanillaFemale, "Vanilla Female"),
+                        (BodyMode::JbmFemale, "JBM Female"),
+                        (BodyMode::VanillaMale, "Vanilla Male"),
+                    ] {
+                        if ui.selectable_label(self.body_mode == bm, lbl).clicked() {
+                            self.body_mode = bm;
+                        }
+                    }
+                    if self.body_mode != prev_bm {
+                        self.refresh_body_deform();
+                        self.refresh_armor_deform(true);
+                        self.slider_sweep_results.clear();
+                    }
+                });
+            });
+        ui.add_space(5.0);
+
         if !self.armor_set.components.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(RichText::new("⚡ Re-Project Active Piece Morphs").strong()).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("⚡ Auto JBM + Dye").strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(98, 56, 156)),
+                    )
+                    .clicked()
+                {
+                    self.auto_apply_jbm_and_dyes_in_studio();
+                }
+                if ui.button("🔍 Scan All Sliders").on_hover_text("Test EVERY JBM slider at +100% and flag any skin poke-through").clicked() {
+                    self.run_slider_sweep();
+                    let flagged = self.slider_sweep_results.iter().filter(|r| r.clipping_verts > 0).count();
+                    let total = self.slider_sweep_results.len();
+                    self.set_status(format!("Scanned {total} JBM sliders: {flagged} with clipping, {} clean.", total.saturating_sub(flagged)), false);
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("⚡ Auto-Fix All Sliders").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                    .on_hover_text("Lift clipping vertices per-slider inside morph_edits while leaving Vanilla Neutral 100% untouched")
+                    .clicked()
+                {
+                    self.auto_fix_all_sliders();
+                }
+            });
+            ui.add_space(4.0);
+
+            // Interactive All-Slider Clipping Report (click any slider to jump straight to that pose & edit it!)
+            if !self.slider_sweep_results.is_empty() {
+                let flagged_n = self.slider_sweep_results.iter().filter(|r| r.clipping_verts > 0).count();
+                let clean_n = self.slider_sweep_results.len().saturating_sub(flagged_n);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(14, 28, 42))
+                    .stroke(Stroke::new(1.0, if flagged_n > 0 { Color32::from_rgb(218, 154, 56) } else { Color32::from_rgb(56, 178, 118) }))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("SLIDER CHECK: {clean_n} clean · {flagged_n} need touch-up"))
+                                    .size(11.2)
+                                    .strong()
+                                    .color(if flagged_n > 0 { GOLD } else { Color32::from_rgb(92, 232, 148) }),
+                            );
+                        });
+                        ui.label(RichText::new("Click any slider below to jump to its +100% pose & switch Edit Target to sculpt it:").size(10.5).color(MUTED));
+                        let mut jump_to: Option<(String, f32)> = None;
+                        egui::ScrollArea::vertical().id_salt("slider_sweep_scroll").max_height(135.0).show(ui, |ui| {
+                            for entry in self.slider_sweep_results.iter().take(24) {
+                                let nice = entry
+                                    .slider
+                                    .trim_start_matches("JBM_F_")
+                                    .trim_start_matches("JBM_S_")
+                                    .trim_start_matches("JBBB_")
+                                    .trim_start_matches("GB_");
+                                let (badge, col) = if entry.clipping_verts == 0 {
+                                    ("✓ Clean".to_string(), Color32::from_rgb(92, 232, 148))
+                                } else {
+                                    (
+                                        format!("⚠ {}v ({:.1}% · {:.1}cm)", entry.clipping_verts, entry.clipping_pct, entry.max_penetration_cm),
+                                        Color32::from_rgb(248, 168, 72),
+                                    )
+                                };
+                                ui.horizontal(|ui| {
+                                    let active_t = self.edit_target == entry.slider;
+                                    if ui.selectable_label(active_t, RichText::new(nice).size(11.2).strong()).clicked() {
+                                        jump_to = Some((entry.slider.clone(), entry.weight));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(badge).size(10.8).color(col));
+                                    });
+                                });
+                            }
+                        });
+                        if let Some((s, w)) = jump_to {
+                            self.sliders.clear();
+                            if s != "JBM_F_StandardShape" {
+                                self.sliders.insert(s.clone(), w);
+                            }
+                            self.edit_target = s.clone();
+                            self.refresh_body_deform();
+                            self.refresh_armor_deform(true);
+                            self.set_status(
+                                format!("Testing '{s}' at +100% (Edit Target set to '{s}' — sculpt/adjust without affecting Vanilla Neutral!)."),
+                                false,
+                            );
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Re-Project Active Morphs").clicked() {
                     if let Some(body) = self.active_body().cloned() {
                         let sex = self.body_mode.sex();
                         let jbm_f = self.body_mode.is_jbm_f();
@@ -5973,7 +6299,7 @@ impl StudioApp {
                         }
                     }
                 }
-                if self.armor_set.components.len() > 1 && ui.button("⚡ Re-Project Entire Set").clicked() {
+                if self.armor_set.components.len() > 1 && ui.small_button("Re-Project Entire Set").clicked() {
                     if let Some(body) = self.active_body().cloned() {
                         let sex = self.body_mode.sex();
                         let jbm_f = self.body_mode.is_jbm_f();
@@ -6000,7 +6326,18 @@ impl StudioApp {
                 for &(k, v) in pairs { sliders.insert(k.to_string(), v); }
             };
             let mut preset_clicked = false;
-            if ui.button("Neutral").clicked() { self.sliders.clear(); preset_clicked = true; }
+            if ui.button("Neutral").clicked() { self.sliders.clear(); self.edit_target = "neutral".into(); preset_clicked = true; }
+            if !male && ui.button("JBM Std").clicked() {
+                self.body_mode = BodyMode::JbmFemale;
+                self.sliders.clear();
+                self.edit_target = "JBM_F_StandardShape".into();
+                preset_clicked = true;
+            }
+            if !male && ui.button("Busty").clicked() {
+                self.body_mode = BodyMode::JbmFemale;
+                apply_preset(&mut self.sliders, &[("JBM_F_BreastVolume", 1.0), ("JBM_F_BreastProjection", 0.85), ("JBM_F_BreastFullness", 0.75), ("JBBB_WaistWidth", -0.35)]);
+                preset_clicked = true;
+            }
             if ui.button("Curvy").clicked() {
                 if male {
                     apply_preset(&mut self.sliders, &[("GB_HipWidth", 0.65), ("GB_GluteGains", 0.70), ("GB_QuadGains", 0.55), ("JBBB_WaistWidth", -0.35)]);
@@ -6057,6 +6394,7 @@ impl StudioApp {
         });
 
         let mut changed = false;
+        let mut edit_click: Option<String> = None;
         for name in names {
             let mut val = self.sliders.get(&name).copied().unwrap_or(0.0);
             let nice = name
@@ -6064,11 +6402,29 @@ impl StudioApp {
                 .trim_start_matches("JBM_S_")
                 .trim_start_matches("JBBB_")
                 .trim_start_matches("GB_");
-            if ui.add(egui::Slider::new(&mut val, -1.0..=1.0).text(nice)).changed() {
-                if val.abs() < 0.01 { self.sliders.remove(&name); }
-                else { self.sliders.insert(name, val); }
+            ui.horizontal(|ui| {
+                let is_ed = self.edit_target == name;
+                if ui
+                    .small_button(if is_ed { "✎" } else { "·" })
+                    .on_hover_text("Sculpt/adjust this specific slider morph (keeps Vanilla Neutral untouched)")
+                    .clicked()
+                {
+                    edit_click = Some(name.clone());
+                }
+                if ui.add(egui::Slider::new(&mut val, -1.0..=1.0).text(nice)).changed() {
+                    if val.abs() < 0.01 { self.sliders.remove(&name); }
+                    else { self.sliders.insert(name.clone(), val); }
+                    changed = true;
+                }
+            });
+        }
+        if let Some(target_s) = edit_click {
+            self.edit_target = target_s.clone();
+            if self.sliders.get(&target_s).copied().unwrap_or(0.0).abs() < 0.05 {
+                self.sliders.insert(target_s.clone(), 1.0);
                 changed = true;
             }
+            self.set_status(format!("Editing morph slider '{target_s}' — Neutral & Vanilla stay 100% untouched."), false);
         }
         if changed {
             self.refresh_body_deform();
@@ -6084,12 +6440,50 @@ impl StudioApp {
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.label(RichText::new("Vanilla-First JBM Compatibility").color(AQUA).strong());
-                ui.label(RichText::new("Neutral geometry renders 100% normally on Vanilla characters. JBM morphs, jiggle bones, Hide Hair, and Armor Studio color channels activate automatically only when JBM is installed.").size(11.5));
+                ui.label(RichText::new("Neutral geometry renders 100% normally on Vanilla characters. JBM morphs, jiggle bones, Hide Hair, and Armor Studio dye channels activate automatically only when JBM is installed.").size(11.5));
+                ui.add_space(6.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 32.0],
+                        egui::Button::new(RichText::new("⚡ Auto Apply JBM Body & Dye Channels").strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(98, 56, 156)),
+                    )
+                    .clicked()
+                {
+                    self.auto_apply_jbm_and_dyes_in_studio();
+                }
+            });
+        ui.add_space(6.0);
+
+        if self.armor_set.active().is_none() {
+            ui.label("Select or drop an armor piece / pak trio to configure its JBM values and dye channels.");
+            return;
+        }
+
+        // 1-Click Live JBM Dye Palette Tester across all visible pieces in the set!
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(RichText::new("LIVE JBM 4-CHANNEL DYE TESTER").color(GOLD).size(11.0).strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (pi, pal) in crate::jbm_config::JBM_DYE_PALETTES.iter().enumerate() {
+                        if ui.selectable_label(self.active_dye_palette == pi, pal.name).clicked() {
+                            self.active_dye_palette = pi;
+                            for comp in &mut self.armor_set.components {
+                                if comp.visible {
+                                    comp.workspace.apply_dye_palette(pal);
+                                }
+                            }
+                            self.set_status(format!("Live JBM Dye Preview: {}", pal.name), false);
+                        }
+                    }
+                });
             });
         ui.add_space(6.0);
 
         let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) else {
-            ui.label("Select or drop an armor component to configure its JBM values and shader color names.");
             return;
         };
 
@@ -6659,13 +7053,36 @@ impl StudioApp {
                 }
                 let can_go = !self.busy && supported && !self.chosen_ids.is_empty();
                 if ui.add_enabled_ui(can_go, |ui| {
-                    ui.add_sized([ui.available_width(), 42.0], egui::Button::new(RichText::new(format!("Convert {} Items", self.chosen_ids.len())).size(14.5).strong()))
+                    ui.add_sized(
+                        [ui.available_width(), 44.0],
+                        egui::Button::new(RichText::new(format!("⚡ Auto Convert {} Selected Piece(s)", self.chosen_ids.len())).size(14.0).strong().color(Color32::WHITE))
+                            .fill(PRIMARY_FILL),
+                    )
                 }).inner.clicked() {
                     self.start_mod_convert();
                 }
+                let total_compat = self.mod_rows.iter().filter(|r| r["convert"] == true).count();
+                if total_compat > 0 && total_compat != self.chosen_ids.len() {
+                    ui.add_space(5.0);
+                    if ui
+                        .add_enabled(
+                            !self.busy && supported,
+                            egui::Button::new(format!("⚡ Auto Convert All {total_compat} Compatible")),
+                        )
+                        .clicked()
+                    {
+                        self.chosen_ids = self
+                            .mod_rows
+                            .iter()
+                            .filter(|r| r["convert"] == true)
+                            .filter_map(|r| r["id"].as_str().map(String::from))
+                            .collect();
+                        self.start_mod_convert();
+                    }
+                }
                 if self.mod_input.is_some() {
                     ui.add_space(6.0);
-                    if ui.button("Clear Loaded Mod").clicked() {
+                    if ui.button("Clear Loaded Pak Trio / Mod").clicked() {
                         self.mod_input = None;
                         self.mod_rows.clear();
                         self.chosen_ids.clear();
@@ -6681,19 +7098,30 @@ impl StudioApp {
             .show(ui, |ui| {
                 if self.mod_input.is_none() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.28);
-                        ui.label(RichText::new("Drop a Dragonwilds Armor Mod ZIP Here").size(22.0).color(Color32::from_rgb(255, 246, 230)).strong());
+                        ui.add_space(ui.available_height() * 0.24);
+                        ui.label(RichText::new("Drop Your Vanilla Armor Pak Trio Here").size(24.0).color(Color32::from_rgb(255, 246, 230)).strong());
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Or drop any .glb / .fbx 3D mesh to position, stretch, cut, sculpt, morph & configure JBM shader colors.").color(MUTED));
+                        ui.label(RichText::new("Drop any .pak / .utoc / .ucas trio, mod folder, or mod .ZIP — we automatically discover every armor piece, match sets, and let you Auto Convert to JBM or fine-tune in 3D Studio.").color(MUTED));
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
-                            ui.add_space((ui.available_width() - 320.0).max(0.0) * 0.5);
-                            if ui.button("  Browse Mod ZIP  ").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().add_filter("Armour Mods", &["zip", "pak", "utoc", "ucas"]).pick_file() {
+                            ui.add_space((ui.available_width() - 380.0).max(0.0) * 0.5);
+                            if ui
+                                .add(egui::Button::new(RichText::new("  📦 Open Pak Trio / Mod ZIP  ").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                                .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Dragonwilds Pak Trio / Mod ZIP", &["utoc", "pak", "ucas", "zip"])
+                                    .pick_file()
+                                {
                                     self.handle_dropped_path(p);
                                 }
                             }
-                            if ui.button("  Open 3D Armor Studio  ").clicked() {
+                            if ui.button("  📁 Open Mod Folder  ").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.handle_dropped_path(dir);
+                                }
+                            }
+                            if ui.button("  🎨 3D Studio  ").clicked() {
                                 self.tab = WorkspaceTab::Studio3D;
                             }
                         });
@@ -6711,6 +7139,7 @@ impl StudioApp {
                                 ui.selectable_value(&mut self.mod_filter, f.to_string(), f);
                             }
                         });
+                    ui.checkbox(&mut self.mod_group_view, "Group Sets");
                     if ui.button("Select All").clicked() {
                         for r in &self.mod_rows {
                             if r["convert"] == true {
@@ -6725,103 +7154,201 @@ impl StudioApp {
                         self.show_trios = true;
                     }
                 });
-                // Auto-detected armor sets pill bar (1-click filter by detected set name)
-                let mut set_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-                for r in &self.mod_rows {
-                    if r["convert"] == true {
-                        if let Some(n) = r["name"].as_str() {
-                            *set_counts.entry(detect_set_name(n)).or_insert(0) += 1;
-                        }
-                    }
-                }
-                if !set_counts.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Detected Sets:").size(11.5).color(GOLD).strong());
-                        if ui.selectable_label(self.mod_search.trim().is_empty(), "All").clicked() {
-                            self.mod_search.clear();
-                        }
-                        for (sname, cnt) in &set_counts {
-                            let active = self.mod_search.trim().eq_ignore_ascii_case(sname);
-                            if ui.selectable_label(active, format!("{sname} ({cnt})")).clicked() {
-                                self.mod_search = sname.clone();
-                            }
-                        }
-                    });
-                }
                 ui.separator();
 
                 let q = self.mod_search.trim().to_ascii_lowercase();
                 let filter = self.mod_filter.clone();
                 let rows_snapshot = self.mod_rows.clone();
                 let mut open_3d_row: Option<Value> = None;
+                let mut open_3d_set: Option<(String, Vec<Value>)> = None;
+                let mut auto_convert_set_ids: Option<Vec<String>> = None;
+
+                // Build matched Armor Set groups (preserving sorted set order!)
+                let mut grouped: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+                for row in &rows_snapshot {
+                    let id = row["id"].as_str().unwrap_or("");
+                    let name = row["name"].as_str().unwrap_or("");
+                    let slot = row["slot"].as_str().unwrap_or("Other");
+                    let conv = row["convert"] == true;
+                    let selected = self.chosen_ids.contains(id);
+                    if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) && !slot.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let pass_filter = match filter.as_str() {
+                        "Compatible" => conv,
+                        "Selected" => selected,
+                        "Unsupported" => !conv,
+                        "Torso" | "Legs" | "Head" => slot == filter,
+                        _ => true,
+                    };
+                    if !pass_filter { continue; }
+                    let set_name = if self.mod_group_view {
+                        detect_set_name(name)
+                    } else {
+                        "All Armour Pieces".to_string()
+                    };
+                    grouped.entry(set_name).or_default().push(row.clone());
+                }
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for row in &rows_snapshot {
-                        let id = row["id"].as_str().unwrap_or("").to_string();
-                        let name = row["name"].as_str().unwrap_or("");
-                        let slot = row["slot"].as_str().unwrap_or("Other");
-                        let conv = row["convert"] == true;
-                        let selected = self.chosen_ids.contains(&id);
-                        if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) && !slot.to_ascii_lowercase().contains(&q) {
-                            continue;
-                        }
-                        let pass_filter = match filter.as_str() {
-                            "Compatible" => conv,
-                            "Selected" => selected,
-                            "Unsupported" => !conv,
-                            "Torso" | "Legs" | "Head" => slot == filter,
-                            _ => true,
-                        };
-                        if !pass_filter { continue; }
+                    for (set_name, set_rows) in &grouped {
+                        let compat_ids: Vec<String> = set_rows
+                            .iter()
+                            .filter(|r| r["convert"] == true)
+                            .filter_map(|r| r["id"].as_str().map(String::from))
+                            .collect();
+                        let previewable_rows: Vec<Value> = set_rows
+                            .iter()
+                            .filter(|r| {
+                                !r["female"].as_str().unwrap_or("").is_empty()
+                                    || !r["male"].as_str().unwrap_or("").is_empty()
+                                    || r["convert"] == true
+                            })
+                            .cloned()
+                            .collect();
+                        let has_head = set_rows.iter().any(|r| r["slot"].as_str() == Some("Head"));
+                        let has_torso = set_rows.iter().any(|r| r["slot"].as_str() == Some("Torso"));
+                        let has_legs = set_rows.iter().any(|r| r["slot"].as_str() == Some("Legs"));
+                        let has_f = set_rows.iter().any(|r| !r["female"].as_str().unwrap_or("").is_empty());
+                        let has_m = set_rows.iter().any(|r| !r["male"].as_str().unwrap_or("").is_empty());
+                        let all_selected = !compat_ids.is_empty() && compat_ids.iter().all(|id| self.chosen_ids.contains(id));
 
                         egui::Frame::new()
-                            .fill(if selected { Color32::from_rgb(19, 44, 62) } else { Color32::from_rgb(13, 30, 46) })
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(10, 6))
+                            .fill(Color32::from_rgb(15, 32, 49))
+                            .stroke(Stroke::new(1.0, if all_selected { AQUA } else { Color32::from_rgb(34, 58, 82) }))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let mut chk = selected;
-                                    if ui.add_enabled(conv && !self.busy, egui::Checkbox::without_text(&mut chk)).changed() {
-                                        if chk { self.chosen_ids.insert(id.clone()); } else { self.chosen_ids.remove(&id); }
+                                // Armor Set Card Header with 1-click Select / Auto Convert Set / Open Set in 3D Studio!
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("🛡 {set_name}")).size(14.0).strong().color(Color32::WHITE));
+                                    let mut badges = Vec::new();
+                                    if has_head { badges.push("Head"); }
+                                    if has_torso { badges.push("Torso"); }
+                                    if has_legs { badges.push("Legs"); }
+                                    if !badges.is_empty() {
+                                        ui.label(RichText::new(format!("[{}]", badges.join(" · "))).size(11.0).color(GOLD));
                                     }
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(name).strong().color(if conv { Color32::WHITE } else { MUTED }));
-                                        let reason = row["reason"].as_str().unwrap_or("");
-                                        let sub = if conv {
-                                            format!("{slot} · {}", row["slotSource"].as_str().unwrap_or("Verified"))
-                                        } else {
-                                            format!("{slot} · {}", if reason.is_empty() { "Unsupported" } else { reason })
-                                        };
-                                        ui.label(RichText::new(sub).size(11.0).color(MUTED));
-                                    });
+                                    let sex_tag = match (has_f, has_m) {
+                                        (true, true) => "F+M",
+                                        (true, false) => "F",
+                                        (false, true) => "M",
+                                        _ => "",
+                                    };
+                                    if !sex_tag.is_empty() {
+                                        ui.label(RichText::new(sex_tag).size(10.8).color(AQUA).strong());
+                                    }
+                                    ui.label(RichText::new(format!("{}/{} JBM Ready", compat_ids.len(), set_rows.len())).size(11.0).color(MUTED));
+
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.button("Details").clicked() {
-                                            self.show_details_id = Some(id.clone());
+                                        if !previewable_rows.is_empty()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(RichText::new("🎨 Open Set in 3D Studio").size(11.5).strong().color(Color32::WHITE))
+                                                        .fill(Color32::from_rgb(38, 92, 128)),
+                                                )
+                                                .clicked()
+                                        {
+                                            open_3d_set = Some((set_name.clone(), previewable_rows.clone()));
                                         }
-                                        if conv {
-                                            if ui.button(RichText::new("3D Fit").color(AQUA)).clicked() {
-                                                open_3d_row = Some(row.clone());
-                                            }
-                                            let mk = motion_key(row).to_string();
-                                            if slot == "Head" {
-                                                let mut hide = self.hide_hair_keys.contains(&mk);
-                                                if ui.checkbox(&mut hide, "Hide hair").changed() {
-                                                    if hide { self.hide_hair_keys.insert(mk); } else { self.hide_hair_keys.remove(&mk); }
-                                                }
-                                            } else if slot == "Torso" || slot == "Legs" {
-                                                let mut jiggle = !self.rigid_keys.contains(&mk);
-                                                if ui.checkbox(&mut jiggle, "Jiggle").changed() {
-                                                    if jiggle { self.rigid_keys.remove(&mk); } else { self.rigid_keys.insert(mk); }
-                                                }
+                                        if !compat_ids.is_empty()
+                                            && ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new(RichText::new("⚡ Auto Convert Set").size(11.5).strong().color(Color32::WHITE))
+                                                        .fill(PRIMARY_FILL),
+                                                )
+                                                .clicked()
+                                        {
+                                            auto_convert_set_ids = Some(compat_ids.clone());
+                                        }
+                                        if !compat_ids.is_empty()
+                                            && ui.small_button(if all_selected { "Unselect Set" } else { "✓ Select Set" }).clicked()
+                                        {
+                                            if all_selected {
+                                                for id in &compat_ids { self.chosen_ids.remove(id); }
+                                            } else {
+                                                for id in &compat_ids { self.chosen_ids.insert(id.clone()); }
                                             }
                                         }
                                     });
                                 });
+                                ui.add_space(5.0);
+
+                                for row in set_rows {
+                                    let id = row["id"].as_str().unwrap_or("").to_string();
+                                    let name = row["name"].as_str().unwrap_or("");
+                                    let slot = row["slot"].as_str().unwrap_or("Other");
+                                    let conv = row["convert"] == true;
+                                    let selected = self.chosen_ids.contains(&id);
+                                    let has_mesh = !row["female"].as_str().unwrap_or("").is_empty()
+                                        || !row["male"].as_str().unwrap_or("").is_empty()
+                                        || conv;
+
+                                    egui::Frame::new()
+                                        .fill(if selected { Color32::from_rgb(20, 48, 68) } else { Color32::from_rgb(12, 26, 40) })
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let mut chk = selected;
+                                                if ui.add_enabled(conv && !self.busy, egui::Checkbox::without_text(&mut chk)).changed() {
+                                                    if chk { self.chosen_ids.insert(id.clone()); } else { self.chosen_ids.remove(&id); }
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.label(RichText::new(name).strong().color(if conv { Color32::WHITE } else { MUTED }));
+                                                    let reason = row["reason"].as_str().unwrap_or("");
+                                                    let fm = match (!row["female"].as_str().unwrap_or("").is_empty(), !row["male"].as_str().unwrap_or("").is_empty()) {
+                                                        (true, true) => "F+M",
+                                                        (true, false) => "F only",
+                                                        (false, true) => "M only",
+                                                        _ => "",
+                                                    };
+                                                    let sub = if conv {
+                                                        format!("{slot} · {fm} · {}", row["slotSource"].as_str().unwrap_or("Verified"))
+                                                    } else {
+                                                        format!("{slot} · {fm} · {}", if reason.is_empty() { "Unsupported" } else { reason })
+                                                    };
+                                                    ui.label(RichText::new(sub).size(10.8).color(MUTED));
+                                                });
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if ui.small_button("Details").clicked() {
+                                                        self.show_details_id = Some(id.clone());
+                                                    }
+                                                    if has_mesh {
+                                                        if ui.small_button(RichText::new("3D Fit").color(AQUA)).clicked() {
+                                                            open_3d_row = Some(row.clone());
+                                                        }
+                                                    }
+                                                    if conv {
+                                                        let mk = motion_key(row).to_string();
+                                                        if slot == "Head" {
+                                                            let mut hide = self.hide_hair_keys.contains(&mk);
+                                                            if ui.checkbox(&mut hide, "Hide hair").changed() {
+                                                                if hide { self.hide_hair_keys.insert(mk); } else { self.hide_hair_keys.remove(&mk); }
+                                                            }
+                                                        } else if slot == "Torso" || slot == "Legs" {
+                                                            let mut jiggle = !self.rigid_keys.contains(&mk);
+                                                            if ui.checkbox(&mut jiggle, "Jiggle").changed() {
+                                                                if jiggle { self.rigid_keys.remove(&mk); } else { self.rigid_keys.insert(mk); }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(3.0);
+                                }
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 });
-                if let Some(r) = open_3d_row {
+                if let Some(ids) = auto_convert_set_ids {
+                    self.chosen_ids = ids.into_iter().collect();
+                    self.start_mod_convert();
+                } else if let Some((sname, srows)) = open_3d_set {
+                    self.open_mod_set_in_3d(&sname, &srows);
+                } else if let Some(r) = open_3d_row {
                     self.open_mod_piece_in_3d(&r);
                 }
             });

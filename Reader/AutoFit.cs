@@ -13,9 +13,9 @@ static class AutoFit {
     static string[] Slots(USkeletalMesh mesh)=>mesh.SkeletalMaterials.Select(s=>s.MaterialInterface!.ResolvedObject!.GetPathName().Split('.')[0]).ToArray();
     static string InferSlot(string text){
         if(Regex.IsMatch(text,@"(?:^|[_/])(CAPE|CLOAK)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Other";
-        if(Regex.IsMatch(text,@"(?:^|[_/])(HEAD|HELM|HELMET|HOOD|MASK|HAT|COIF|CROWN)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Head";
-        if(Regex.IsMatch(text,@"(?:^|[_/])(LEGS|LEG|PANTS|CHAPS|GREAVES|SKIRT|BOTTOMS|TROUSERS|LOWERHALF|LOWER)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Legs";
-        if(Regex.IsMatch(text,@"(?:^|[_/])(BODY|TORSO|CHEST|CUIRASS|TUNIC|TOP|PLATEBODY|ROBETOP|UPPERHALF|UPPER)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Torso";
+        if(Regex.IsMatch(text,@"(?:^|[_/]|FULL|GREAT|WAR|ROYAL|IRON|STEEL|DRAGON|RUNE|TORVA)(HEAD|HELM|HELMET|HOOD|MASK|HAT|COIF|CROWN|CIRCLET|TIARA|FEATHERBAND)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Head";
+        if(Regex.IsMatch(text,@"(?:^|[_/]|PLATE|CHAIN|LEATHER|ROBE|BATTLE)(LEGS|LEG|LEGGINGS|PANTS|CHAPS|GREAVES|SKIRT|BOTTOMS|TROUSERS|LOWERHALF|LOWER|TASSETS)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Legs";
+        if(Regex.IsMatch(text,@"(?:^|[_/]|PLATE|CHAIN|LEATHER|ROBE|BATTLE)(BODY|TORSO|CHEST|CHESTPLATE|CUIRASS|TUNIC|TOP|ROBETOP|UPPERHALF|UPPER|HAUBERK|CORSET|DRESS)(?:[_0-9]|$)",RegexOptions.IgnoreCase))return "Torso";
         return "Other";
     }
     static char InferSex(string text){
@@ -25,15 +25,20 @@ static class AutoFit {
     }
     public static (char sex,string slot) Rig(USkeletalMesh mesh){
         var name=mesh.Skeleton?.ResolvedObject?.Name.Text??"";
-        var m=Regex.Match(name,@"^SKEL_([FM])_MED_(BODY|LEGS|HEAD|UPPERHALF|LOWERHALF)_",RegexOptions.IgnoreCase);
-        if(m.Success)return (char.ToUpperInvariant(m.Groups[1].Value[0]),m.Groups[2].Value.ToUpperInvariant() switch{"BODY" or "UPPERHALF"=>"Torso","LEGS" or "LOWERHALF"=>"Legs",_=>"Head"});
         string meshName=mesh.Name,meshPath=mesh.GetPathName().Split('.')[0];
-        var bodySkel=Regex.Match(name,@"^SKEL_([FM])_MED_Body_A_01$");
-        char sex=bodySkel.Success?bodySkel.Groups[1].Value[0]:InferSex(meshName);
+        // Check universal player body skeleton FIRST (SKEL_F_MED_Body_A_01 / SKEL_M_MED_Body_A_01) before generic _BODY_ regex,
+        // because Legs & Head armors frequently rig directly to the full player body skeleton!
+        var bodySkel=Regex.Match(name,@"^SKEL_([FM])_MED_Body_A_01$",RegexOptions.IgnoreCase);
+        if(!bodySkel.Success){
+            var m=Regex.Match(name,@"^SKEL_([FM])_MED_(BODY|LEGS|HEAD|UPPERHALF|LOWERHALF)_",RegexOptions.IgnoreCase);
+            if(m.Success)return (char.ToUpperInvariant(m.Groups[1].Value[0]),m.Groups[2].Value.ToUpperInvariant() switch{"BODY" or "UPPERHALF"=>"Torso","LEGS" or "LOWERHALF"=>"Legs",_=>"Head"});
+        }
+        char sex=bodySkel.Success?char.ToUpperInvariant(bodySkel.Groups[1].Value[0]):InferSex(meshName);
         if(sex=='?')sex=InferSex(name);
         if(sex=='?')sex=InferSex(meshPath);
         string slot=InferSlot(meshName);
         if(slot=="Other")slot=InferSlot(name);
+        if(slot=="Other")slot=InferSlot(meshPath);
         return sex!='?'&&slot!="Other"?(sex,slot):('?',"Other");
     }
     public static void Check(USkeletalMesh mesh,byte[] raw,bool hasUbulk=false){

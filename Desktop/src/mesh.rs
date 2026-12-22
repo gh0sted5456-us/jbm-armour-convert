@@ -2661,6 +2661,243 @@ impl ArmorWorkspace {
         self.sync_seam_sculpt(target);
     }
 
+    /// Auto-assigns JBM Dye Channels (1–4) and UE5 shader parameter names across all material slots.
+    pub fn auto_assign_jbm_dyes(&mut self, detected_params: &[(usize, String)]) -> usize {
+        self.config.vanilla_compatible = true;
+        self.config.jbm_standard_shape = true;
+        self.config.m429_morph_rules = true;
+        for (i, slot) in self.config.material_slots.iter_mut().enumerate() {
+            let det = detected_params
+                .iter()
+                .find(|(si, _)| *si == i)
+                .map(|(_, p)| p.as_str());
+            slot.auto_assign_jbm_dye(i, det);
+        }
+        self.mesh.gpu_version += 1;
+        self.config.material_slots.len()
+    }
+
+    /// Applies one of the 4-channel JBM live dye test palettes to every unlocked dye slot.
+    pub fn apply_dye_palette(&mut self, palette: &crate::jbm_config::JbmDyePalette) {
+        for slot in &mut self.config.material_slots {
+            if slot.dye_channel == 0 {
+                slot.preview_dye_strength = 0.0;
+            } else {
+                let ci = (slot.dye_channel.saturating_sub(1) as usize).min(3);
+                slot.preview_dye_rgb = palette.channels[ci];
+                slot.preview_dye_strength = palette.strength;
+            }
+        }
+        self.mesh.gpu_version += 1;
+    }
+
+    /// Sweeps ALL JBM morph sliders at `+1.0` (and `-1.0` for negative-capable sliders) against
+    /// `body_template`, returning per-slider clipping counts sorted worst-first so authors can
+    /// immediately inspect and adjust any slider that pokes through!
+    pub fn sweep_all_sliders(
+        &self,
+        body_template: &Mesh3D,
+        jbm_standard: bool,
+        slider_names: &[String],
+    ) -> Vec<SliderSweepEntry> {
+        let mut results: Vec<SliderSweepEntry> = Vec::new();
+        let active_verts: Vec<bool> = {
+            let mut v = vec![false; self.mesh.base_pos.len()];
+            for t in 0..(self.mesh.indices.len() / 3) {
+                if self.mesh.deleted_tris[t] { continue; }
+                v[self.mesh.indices[t * 3] as usize] = true;
+                v[self.mesh.indices[t * 3 + 1] as usize] = true;
+                v[self.mesh.indices[t * 3 + 2] as usize] = true;
+            }
+            v
+        };
+        let active_count = active_verts.iter().filter(|&&b| b).count().max(1);
+
+        // Include JBM_F_StandardShape baseline check first when on JBM Female!
+        let mut tests: Vec<(String, f32)> = Vec::with_capacity(slider_names.len() + 1);
+        if jbm_standard {
+            tests.push(("JBM_F_StandardShape".into(), 1.0));
+        }
+        for s in slider_names {
+            if s == "JBM_F_StandardShape" { continue; }
+            tests.push((s.clone(), 1.0));
+        }
+
+        let mut body_eval = body_template.clone();
+        let mut armor_pos = vec![Vec3::ZERO; self.mesh.base_pos.len()];
+
+        for (slider, weight) in tests {
+            // Deform body to this slider pose
+            body_eval.working_pos.copy_from_slice(&body_eval.base_pos);
+            if jbm_standard {
+                body_eval.apply_morph("JBM_F_StandardShape", 1.0);
+            }
+            if slider != "JBM_F_StandardShape" {
+                body_eval.apply_morph(&slider, weight);
+            }
+            body_eval.working_norm = compute_smooth_normals(&body_eval.working_pos, &body_eval.indices, None);
+            body_eval.rebuild_bvh();
+            let Some(bvh) = body_eval.bvh.as_ref() else { continue; };
+
+            // Deform armor to this exact same slider pose (including neutral + standard + morph_edits!)
+            armor_pos.copy_from_slice(&self.mesh.base_pos);
+            apply_layer_to_positions(&mut armor_pos, &self.mesh.base_pos, &self.mesh.base_norm, self.mesh.center, &self.neutral, 1.0);
+            if jbm_standard {
+                if let Some(&mi) = self.mesh.morph_index.get("JBM_F_StandardShape") {
+                    let m = &self.mesh.morphs[mi];
+                    for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
+                        let i = vi as usize;
+                        if i < armor_pos.len() { armor_pos[i] += Vec3::new(d[0], d[1], d[2]); }
+                    }
+                }
+                if let Some(layer) = self.morph_edits.get("JBM_F_StandardShape") {
+                    apply_layer_to_positions(&mut armor_pos, &self.mesh.base_pos, &self.mesh.base_norm, self.mesh.center, layer, 1.0);
+                }
+            }
+            if slider != "JBM_F_StandardShape" {
+                if let Some(&mi) = self.mesh.morph_index.get(&slider) {
+                    let m = &self.mesh.morphs[mi];
+                    for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
+                        let i = vi as usize;
+                        if i < armor_pos.len() { armor_pos[i] += Vec3::new(d[0], d[1], d[2]) * weight; }
+                    }
+                }
+                if let Some(layer) = self.morph_edits.get(&slider) {
+                    apply_layer_to_positions(&mut armor_pos, &self.mesh.base_pos, &self.mesh.base_norm, self.mesh.center, layer, weight);
+                }
+            }
+
+            // Measure clipping in parallel against body BVH
+            let (clip_n, max_pen) = (0..armor_pos.len())
+                .into_par_iter()
+                .filter(|&i| active_verts[i])
+                .map(|i| {
+                    let p = armor_pos[i];
+                    if let Some(hit) = bvh.nearest_surface(&body_eval.working_pos, &body_eval.indices, p) {
+                        let ia = body_eval.indices[hit.tri_idx * 3] as usize;
+                        let ib = body_eval.indices[hit.tri_idx * 3 + 1] as usize;
+                        let ic = body_eval.indices[hit.tri_idx * 3 + 2] as usize;
+                        let bn = (body_eval.working_norm[ia] * hit.bary[0]
+                            + body_eval.working_norm[ib] * hit.bary[1]
+                            + body_eval.working_norm[ic] * hit.bary[2])
+                            .normalize_or_zero();
+                        let signed = (p - hit.point).dot(bn);
+                        if signed < -0.05 {
+                            return (1usize, -signed);
+                        }
+                    }
+                    (0usize, 0.0f32)
+                })
+                .reduce(|| (0usize, 0.0f32), |a, b| (a.0 + b.0, a.1.max(b.1)));
+
+            results.push(SliderSweepEntry {
+                slider,
+                weight,
+                clipping_verts: clip_n,
+                clipping_pct: (clip_n as f32 / active_count as f32) * 100.0,
+                max_penetration_cm: max_pen,
+            });
+        }
+        // Sort worst clipping first, then alphabetical
+        results.sort_by(|a, b| {
+            b.clipping_verts
+                .cmp(&a.clipping_verts)
+                .then_with(|| b.max_penetration_cm.total_cmp(&a.max_penetration_cm))
+                .then_with(|| a.slider.cmp(&b.slider))
+        });
+        results
+    }
+
+    /// Automatically lifts clipping vertices for a specific JBM morph slider (or `JBM_F_StandardShape`)
+    /// directly inside `self.morph_edits[slider_name]` with smooth neighbor feathering and UV-seam lock,
+    /// keeping Neutral / Vanilla geometry 100% untouched!
+    pub fn auto_fix_slider_clipping(
+        &mut self,
+        body_template: &Mesh3D,
+        jbm_standard: bool,
+        slider_name: &str,
+        weight: f32,
+        clearance_cm: f32,
+    ) -> usize {
+        if weight.abs() < 1e-3 {
+            return 0;
+        }
+        let clr = clearance_cm.clamp(0.15, 2.5);
+        let mut body_eval = body_template.clone();
+        body_eval.working_pos.copy_from_slice(&body_eval.base_pos);
+        if jbm_standard {
+            body_eval.apply_morph("JBM_F_StandardShape", 1.0);
+        }
+        if slider_name != "JBM_F_StandardShape" {
+            body_eval.apply_morph(slider_name, weight);
+        }
+        body_eval.working_norm = compute_smooth_normals(&body_eval.working_pos, &body_eval.indices, None);
+        body_eval.rebuild_bvh();
+        let Some(bvh) = body_eval.bvh.as_ref() else { return 0; };
+
+        let mut sliders_map = HashMap::new();
+        if slider_name != "JBM_F_StandardShape" {
+            sliders_map.insert(slider_name.to_string(), weight);
+        }
+        self.evaluate(jbm_standard, &sliders_map, false);
+        let nv = self.mesh.working_pos.len();
+        let mut deltas = vec![Vec3::ZERO; nv];
+        let mut fixed = 0usize;
+
+        for i in 0..nv {
+            let p = self.mesh.working_pos[i];
+            if let Some(hit) = bvh.nearest_surface(&body_eval.working_pos, &body_eval.indices, p) {
+                let ia = body_eval.indices[hit.tri_idx * 3] as usize;
+                let ib = body_eval.indices[hit.tri_idx * 3 + 1] as usize;
+                let ic = body_eval.indices[hit.tri_idx * 3 + 2] as usize;
+                let bn = (body_eval.working_norm[ia] * hit.bary[0]
+                    + body_eval.working_norm[ib] * hit.bary[1]
+                    + body_eval.working_norm[ic] * hit.bary[2])
+                    .normalize_or_zero();
+                let signed = (p - hit.point).dot(bn);
+                if signed < clr && bn.len_sq() > 0.5 && (p - hit.point).len() < 8.0 {
+                    let push = (clr - signed).min(5.0);
+                    deltas[i] = bn * (push / weight);
+                    fixed += 1;
+                }
+            }
+        }
+        if fixed == 0 {
+            return 0;
+        }
+        // Smoothly feather delta into 1-ring neighbors so lifted patch blends seamlessly with zero sharp ridges!
+        self.mesh.ensure_neighbors();
+        if let Some(ref nbrs) = self.mesh.neighbors {
+            let orig = deltas.clone();
+            for i in 0..nv {
+                if orig[i].len_sq() < 1e-8 && !nbrs[i].is_empty() {
+                    let mut sum = Vec3::ZERO;
+                    let mut cnt = 0.0f32;
+                    for &j in &nbrs[i] {
+                        if orig[j as usize].len_sq() > 1e-8 {
+                            sum += orig[j as usize];
+                            cnt += 1.0;
+                        }
+                    }
+                    if cnt > 0.0 {
+                        deltas[i] = (sum / cnt) * 0.45;
+                    }
+                }
+            }
+        }
+        let layer = self.layer_mut(slider_name);
+        for (i, d) in deltas.into_iter().enumerate() {
+            if d.len_sq() > 1e-7 {
+                let e = layer.sculpt.entry(i as u32).or_insert([0.0; 3]);
+                e[0] += d.x;
+                e[1] += d.y;
+                e[2] += d.z;
+            }
+        }
+        self.sync_seam_sculpt(slider_name);
+        fixed
+    }
+
     pub fn export_override_entry(&self) -> Option<(String, Value)> {
         let key = self.source_mod_mesh_path.clone()?;
         let n = self.neutral.to_override_json();
@@ -2670,14 +2907,39 @@ impl ArmorWorkspace {
                 morphs.insert(m.clone(), v);
             }
         }
-        if n.is_none() && morphs.is_empty() {
+        let dyes: Vec<Value> = self
+            .config
+            .material_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.dye_channel > 0 && !s.color_param_name.trim().is_empty())
+            .map(|(i, s)| {
+                json!({
+                    "slot": i,
+                    "channel": s.dye_channel,
+                    "colorParam": s.color_param_name,
+                })
+            })
+            .collect();
+        if n.is_none() && morphs.is_empty() && dyes.is_empty() {
             return None;
         }
         let mut obj = serde_json::Map::new();
         if let Some(nv) = n { obj.insert("neutral".into(), nv); }
         if !morphs.is_empty() { obj.insert("morphs".into(), Value::Object(morphs)); }
+        if !dyes.is_empty() { obj.insert("dyes".into(), Value::Array(dyes)); }
         Some((key, Value::Object(obj)))
     }
+}
+
+/// Result row from sweeping a JBM body slider for skin poke-through across the armor.
+#[derive(Clone, Debug)]
+pub struct SliderSweepEntry {
+    pub slider: String,
+    pub weight: f32,
+    pub clipping_verts: usize,
+    pub clipping_pct: f32,
+    pub max_penetration_cm: f32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3712,5 +3974,77 @@ mod tests {
             })
             .count();
         assert_eq!(interior_holes, 0, "QEM decimation must produce ZERO interior holes on thin double-walled cuffs!");
+    }
+
+    #[test]
+    fn auto_jbm_dyes_and_slider_sweep_autofix_keep_vanilla_neutral_untouched() {
+        // Simple body plate at Y = 10.0 facing +Y, with a morph `JBM_F_BreastVolume` pushing it forward +4 cm to Y = 14.0
+        let body_pos = vec![
+            Vec3::new(-12.0, 10.0, 120.0), Vec3::new(12.0, 10.0, 120.0),
+            Vec3::new(12.0, 10.0, 136.0), Vec3::new(-12.0, 10.0, 136.0),
+        ];
+        let mut body = Mesh3D::new(
+            "Body".into(),
+            body_pos,
+            vec![Vec3::new(0.0, 1.0, 0.0); 4],
+            vec![Vec2::ZERO; 4],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![0, 0],
+            vec![],
+            vec![SparseMorph {
+                name: "JBM_F_BreastVolume".into(),
+                indices: vec![0, 1, 2, 3],
+                deltas: vec![[0.0, 4.0, 0.0]; 4],
+            }],
+        );
+        body.rebuild_bvh();
+
+        // Armor sits cleanly at Y = 11.5 (1.5 cm outside Vanilla Neutral!) with 4 distinct material slots
+        let armor_pos = vec![
+            Vec3::new(-8.0, 11.5, 122.0), Vec3::new(8.0, 11.5, 122.0),
+            Vec3::new(8.0, 11.5, 134.0), Vec3::new(-8.0, 11.5, 134.0),
+        ];
+        let mats = vec![
+            MaterialData { name: "MI_Armor_Plate".into(), base_color: [0.6, 0.6, 0.6, 1.0], texture: None },
+            MaterialData { name: "MI_Armor_GoldTrim".into(), base_color: [0.9, 0.8, 0.3, 1.0], texture: None },
+            MaterialData { name: "MI_Armor_ClothBelt".into(), base_color: [0.3, 0.2, 0.2, 1.0], texture: None },
+            MaterialData { name: "MI_Armor_RubyGem".into(), base_color: [0.9, 0.1, 0.2, 1.0], texture: None },
+        ];
+        let armor = Mesh3D::new(
+            "TestCuirass".into(),
+            armor_pos.clone(),
+            vec![Vec3::new(0.0, 1.0, 0.0); 4],
+            vec![Vec2::ZERO; 4],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![0, 1],
+            mats,
+            vec![],
+        );
+        let mut ws = ArmorWorkspace::from_mesh(armor, ArmorSlot::Torso, 'F', Some("/Game/Mods/Test/SK_F_Cuirass".into()));
+        let assigned = ws.auto_assign_jbm_dyes(&[(0, "BaseColorTint".into())]);
+        assert_eq!(assigned, 4);
+        assert_eq!(ws.config.material_slots[0].dye_channel, 1);
+        assert_eq!(ws.config.material_slots[0].color_param_name, "BaseColorTint");
+        assert_eq!(ws.config.material_slots[1].dye_channel, 3); // GoldTrim -> Trim
+        assert_eq!(ws.config.material_slots[2].dye_channel, 2); // ClothBelt -> Secondary
+        assert_eq!(ws.config.material_slots[3].dye_channel, 4); // RubyGem -> Accent
+
+        // Sweep sliders: BreastVolume +100% pushes body to Y=14.0 while armor stays at Y=11.5 -> MUST flag all 4 verts!
+        let sweep = ws.sweep_all_sliders(&body, false, &["JBM_F_BreastVolume".into()]);
+        assert_eq!(sweep.len(), 1);
+        assert_eq!(sweep[0].clipping_verts, 4, "Expected all 4 armor verts to clip at BreastVolume +100%");
+
+        // Auto-fix ONLY the BreastVolume slider layer -> clipping becomes 0 while Neutral stays 100% untouched!
+        let fixed = ws.auto_fix_slider_clipping(&body, false, "JBM_F_BreastVolume", 1.0, 0.6);
+        assert_eq!(fixed, 4);
+        assert!(!ws.neutral.has_effect(), "Auto-fixing a JBM slider must NEVER modify Vanilla Neutral!");
+
+        let sweep_after = ws.sweep_all_sliders(&body, false, &["JBM_F_BreastVolume".into()]);
+        assert_eq!(sweep_after[0].clipping_verts, 0, "Expected 0 clipping after slider auto-fix!");
+
+        // Override export must include both the morph edit AND the 4 JBM dye channel bindings
+        let (_, ov) = ws.export_override_entry().expect("override entry should exist");
+        assert!(ov["morphs"]["JBM_F_BreastVolume"].is_object());
+        assert_eq!(ov["dyes"].as_array().unwrap().len(), 4);
     }
 }

@@ -116,6 +116,63 @@ sealed class TrioIndex {
         if(!groups.TryGetValue(key,out var set))groups.Add(key,set=new(key));
         if(!set.Parts.TryAdd(ext,new(length,open)))set.Duplicate=true;
     }
+    public bool TryCopyTrio(string stemKey,string destPrefix){
+        if(!groups.TryGetValue(stemKey,out var set)||set.Status!="Complete")return false;
+        foreach(var ext in Extensions){
+            using var src=set.OpenStream(ext);
+            using var dst=File.Create(destPrefix+ext);
+            src.CopyTo(dst);
+        }
+        return true;
+    }
+    static string PairKey(string path){
+        string s=path.Replace('\\','/');
+        s=Regex.Replace(s,@"(?:^|(?<=[/_]))SK_[FM]_MED_", "SK_X_MED_", RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"(?:^|(?<=[/_]))[FM]_MED_", "X_MED_", RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"(?:^|(?<=[/_]))(Female|Femme|Male)(?=[/_0-9]|$)", "X", RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"(?:^|(?<=[/_]))([FM])(?=[/_0-9]|$)", "X", RegexOptions.IgnoreCase);
+        return s.ToLowerInvariant();
+    }
+    static string CleanMeshDisplayName(string raw){
+        string s=Regex.Replace(raw,@"^SK_[FM]_MED_(BODY|LEGS|HEAD|UPPERHALF|LOWERHALF)_","",RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"^SK_[FM]_MED_","",RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"^SK_[FM]_","",RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"^SK_","",RegexOptions.IgnoreCase);
+        s=Regex.Replace(s,@"_(Female|Male|F|M)(?=_|$)","",RegexOptions.IgnoreCase);
+        s=s.Replace('_',' ').Trim();
+        return string.IsNullOrWhiteSpace(s)?raw:s;
+    }
+    void PairLooseMeshes(List<TikoBatch.Item> rows,List<(string id,AutoFit.Piece[] parts)> found,Dictionary<string,object> details){
+        var singles=found.Where(f=>f.parts.Length==1&&f.id.StartsWith("mesh-")).ToArray();
+        if(singles.Length<2)return;
+        var grouped=singles.GroupBy(s=>(s.parts[0].Stem.ToLowerInvariant(),s.parts[0].Slot,PairKey(s.parts[0].Path)));
+        var merged=new HashSet<string>();
+        foreach(var g in grouped){
+            var fem=g.Where(x=>x.parts[0].Sex=='F').ToArray();
+            var mal=g.Where(x=>x.parts[0].Sex=='M').ToArray();
+            if(fem.Length!=1||mal.Length!=1)continue;
+            var a=fem[0];var b=mal[0];
+            var fPart=a.parts[0];var mPart=b.parts[0];
+            var fRow=rows.FirstOrDefault(r=>r.id==a.id);
+            if(fRow==null)continue;
+            string pairId="pair-"+Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(fPart.Stem+"|"+fPart.Path+"|"+mPart.Path)))[..24];
+            if(details.TryGetValue(a.id,out var df))details[fPart.Path]=df;
+            if(details.TryGetValue(b.id,out var dm))details[mPart.Path]=dm;
+            string label=CleanMeshDisplayName(fRow.name);
+            int idx=rows.IndexOf(fRow);
+            if(idx>=0){
+                rows[idx]=new(fRow.module,pairId,label,fPart.Slot,"Matched F/M pair","",fPart.Path,mPart.Path,false);
+                if(Reasons.TryGetValue(a.id,out var wf))Reasons[pairId]=wf;
+                else if(Reasons.TryGetValue(b.id,out var wm))Reasons[pairId]=wm;
+                found.Add((pairId,[fPart,mPart]));
+                merged.Add(a.id);merged.Add(b.id);
+            }
+        }
+        if(merged.Count>0){
+            rows.RemoveAll(r=>merged.Contains(r.id));
+            found.RemoveAll(f=>merged.Contains(f.id));
+        }
+    }
     public object[] Summary()=>groups.Values.Select(s=>new {path=s.Key,status=s.Status,note=s.Inspection}).ToArray<object>();
 
     // A wrapper directory or ZIP compression change does not change a reviewed
@@ -300,6 +357,7 @@ sealed class TrioIndex {
             }catch(Exception){set.Inspection="Cannot read this IoStore container";}
         }
         Reconcile(definitions,rows,found);
+        PairLooseMeshes(rows,found,details);
         if(!automatic)return;
         var conflicts=found.SelectMany(f=>f.parts).GroupBy(p=>p.Path,StringComparer.OrdinalIgnoreCase)
             .Where(g=>g.Select(p=>p.Stem).Distinct().Count()>1).Select(g=>g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);

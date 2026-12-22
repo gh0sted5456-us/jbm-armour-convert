@@ -18,9 +18,15 @@ sealed class FitOverrides {
             MathF.Abs(inflate)>1e-5f ||
             (sculpt is {Length:>0} && sculpt.Any(s=>s is {Length:>=4}&&(MathF.Abs(s[1])>1e-5f||MathF.Abs(s[2])>1e-5f||MathF.Abs(s[3])>1e-5f)));
     }
+    public sealed class DyeSlot {
+        public int slot {get;set;}
+        public int channel {get;set;}
+        public string? colorParam {get;set;}
+    }
     public sealed class MeshEdit {
         public Layer? neutral {get;set;}
         public Dictionary<string,Layer>? morphs {get;set;}
+        public DyeSlot[]? dyes {get;set;}
     }
 
     readonly Dictionary<string,MeshEdit> edits=new(StringComparer.OrdinalIgnoreCase);

@@ -35,13 +35,13 @@ static class AutoPack {
         return rows;
     }
     static void Progress(int percent,string text)=>Console.WriteLine($"JAC_PROGRESS={percent}|{text}");
-    public static void Run(string job,string game,string mapping,string source,ZipArchive archive,TrioIndex index){
+    public static void Run(string job,string game,string mapping,string source,ZipArchive? archive,TrioIndex index,string sourceDigest){
         string root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../.."));
         string input=Path.Combine(root,"private"),exe=Path.Combine(root,"Tools/retoc/retoc.exe");
         Require(Hash(exe)=="A145F3557EC60B163ED1B78B2F380232D2753FA30350C8013C98E171DB3AE7E7","retoc version mismatch");
         Require(!Directory.Exists(job)&&Env("MODE")=="MeshOnly"&&Env("BODY")=="Vanilla","Automatic fitting requires a new Vanilla standalone job.");
-        var sha=Hash(source);
-        Require(sha==Env("SOURCE_HASH"),"ZIP changed. Scan again.");
+        var sha=sourceDigest;
+        Require(string.IsNullOrEmpty(Env("SOURCE_HASH"))||sha==Env("SOURCE_HASH"),"Source changed. Scan again.");
         var ids=Ids("SELECTION");var rigid=Ids("RIGID");
         Require(ids.Length>0&&ids.Distinct().Count()==ids.Length&&ids.All(index.Plans.ContainsKey)&&rigid.Distinct().Count()==rigid.Length&&
             rigid.All(id=>ids.Contains(id)&&index.Plans[id][0].Slot!="Head"),"Invalid automatic selection.");
@@ -55,16 +55,18 @@ static class AutoPack {
             Require(motion.TryAdd(part,enabled)||motion[part]==enabled,"Conflicting shared jiggle settings");
         }
         Require(!index.Plans.Any(p=>!ids.Contains(p.Key)&&p.Value.Any(motion.ContainsKey)),"Select all items sharing one mesh.");
-        var entries=ReplacementZip.Index(archive);
+        var entries=archive!=null?ReplacementZip.Index(archive):new Dictionary<string,ZipArchiveEntry>(CI);
         var docs=Directory.CreateDirectory(Path.Combine(job,"stage","AutoFit")).FullName;
         Notices.Run(["--notices",source,Env("LICENSE") is {Length:>0} license?license:"-",docs,"Standalone",Env("NOTICE_HASH")]);
         File.Copy(Path.Combine(root,"license-jonesing4space.txt"),Path.Combine(docs,"license-jonesing4space.txt"));
         var writes=new Dictionary<string,string>(CI);
         var reports=new List<object>();
+        var fitOverrides=FitOverrides.Load();
         using var stock=Open(game,mapping);
         var body=stock.LoadPackageObject<USkeletalMesh>("RSDragonwilds/Content/Art/Skeleton/Player/Body/F_MED_Body_A_01/SK_F_MED_Body_A_01");
         var fitter=new AutoFit.Fit(input,body);
         int n=0;
+        var looseOutDir=archive==null?Directory.CreateDirectory(Path.Combine(job,"PakTrio")).FullName:null;
         foreach(var group in motion.Keys.GroupBy(p=>p.Stem)){
             string stem=group.Key;
             var work=Directory.CreateDirectory(Path.Combine(job,"set"+n)).FullName;
@@ -73,13 +75,17 @@ static class AutoPack {
             var result=Path.Combine(work,"Output_P");
             var raw=Path.Combine(work,"raw");
             var tree=Path.Combine(work,"tree");
-            Require(!entries.ContainsKey(stem+"_s1.ucas")&&!entries.ContainsKey(stem+".sig"),"Signed or partitioned sets are unsupported.");
-            foreach(var ext in new[]{".pak",".utoc",".ucas"}){
-                var entry=entries[stem+ext];
-                Require(entry.Length<=1024L*1024*1024,"Oversized companion");
-                entry.ExtractToFile(original+ext);
-                using var stream=entry.Open();
-                Require(Digest(stream)==Hash(original+ext),"Source companion changed");
+            if(archive!=null){
+                Require(!entries.ContainsKey(stem+"_s1.ucas")&&!entries.ContainsKey(stem+".sig"),"Signed or partitioned sets are unsupported.");
+                foreach(var ext in new[]{".pak",".utoc",".ucas"}){
+                    var entry=entries[stem+ext];
+                    Require(entry.Length<=1024L*1024*1024,"Oversized companion");
+                    entry.ExtractToFile(original+ext);
+                    using var stream=entry.Open();
+                    Require(Digest(stream)==Hash(original+ext),"Source companion changed");
+                }
+            }else{
+                Require(index.TryCopyTrio(stem,original),"Could not read source pak trio: "+stem);
             }
             var before=Chunks(exe,original+".utoc");
             using var src=Open(game,mapping,original);
@@ -120,16 +126,23 @@ static class AutoPack {
             using var check=Open(game,mapping,result);
             var policies=new List<MaterialFit.Policy>();
             foreach(var (chunk,part) in targets){
-                var policy=MaterialFit.Analyze(src.LoadPackageObject<USkeletalMesh>(AutoFit.Key(part.Path)),hair[part],part.Slot);
+                var dyeOv=fitOverrides.TryGet(part.Path,out var me)?me.dyes:null;
+                var policy=MaterialFit.Analyze(src.LoadPackageObject<USkeletalMesh>(AutoFit.Key(part.Path)),hair[part],part.Slot,dyeOv);
                 policies.Add(policy);
                 reports.Add(AutoFit.Verify(src,check,part,fits[part],policy,File.ReadAllBytes(Path.Combine(raw,"chunks",chunk))));
             }
             if(MaterialFit.Write(result+".jbmfit",result+".utoc",policies)){
-                Require(!entries.ContainsKey(stem+".jbmfit"),"Already contains JBM material rules. Use the original ZIP.");
+                if(archive!=null)Require(!entries.ContainsKey(stem+".jbmfit"),"Already contains JBM material rules. Use the original ZIP.");
                 writes.Add(stem+".jbmfit",result+".jbmfit");
             }
             writes.Add(stem+".utoc",result+".utoc");
             writes.Add(stem+".ucas",result+".ucas");
+            if(archive==null){
+                writes.Add(stem+".pak",result+".pak");
+                string stemLeaf=Path.GetFileName(stem);
+                foreach(var ext in new[]{".pak",".utoc",".ucas",".jbmfit"})
+                    if(File.Exists(result+ext))File.Copy(result+ext,Path.Combine(looseOutDir!,stemLeaf+ext),true);
+            }
             string prefix=TrioIndex.PackageRoot(stem);
             var marker=entries.Keys.Where(k=>k.EndsWith("/mod.json",StringComparison.OrdinalIgnoreCase)&&prefix.StartsWith(k[..^8],StringComparison.OrdinalIgnoreCase)).OrderByDescending(k=>k.Length).FirstOrDefault();
             if(!stem.Contains("/paks/",StringComparison.OrdinalIgnoreCase)){
@@ -146,7 +159,24 @@ static class AutoPack {
             }
         }
         Progress(90,"Verifying all original modules, recipes and scripts");
-        var (output,hashes)=ReplacementZip.Write(job,source,sha,entries,writes);
+        string output;
+        Dictionary<string,string> hashes;
+        if(archive!=null){
+            (output,hashes)=ReplacementZip.Write(job,source,sha,entries,writes);
+        }else{
+            string stemName=Regex.Replace(Path.GetFileNameWithoutExtension(source),@"[^\p{L}\p{Nd}._ -]+","-").Trim(' ','.');
+            if(string.IsNullOrEmpty(stemName))stemName="Armour";
+            output=Path.Combine(job,stemName+"-JBM.zip");
+            hashes=new Dictionary<string,string>(CI);
+            var partial=output+".partial";
+            using(var z=ZipFile.Open(partial,ZipArchiveMode.Create)){
+                foreach(var (name,file) in writes){
+                    z.CreateEntryFromFile(file,name,CompressionLevel.Fastest);
+                    hashes[name]=Hash(file);
+                }
+            }
+            File.WriteAllText(Path.Combine(job,"replacement.json"),JsonSerializer.Serialize(new{sourceFiles=writes.Count,outputFiles=hashes.Count,convertedTrios=motion.Keys.Select(p=>p.Stem).Distinct().Count(),files=hashes}));
+        }
         File.WriteAllText(Path.Combine(job,"comparison.json"),JsonSerializer.Serialize(reports));
         File.WriteAllText(Path.Combine(job,"manifest.json"),JsonSerializer.Serialize(new {FullReplacement=true,SourceZipSHA256=sha,ZipSHA256=Hash(output+".partial"),SelectedIds=ids,
             HideHairIds=hidden,JiggleByItem=ids.ToDictionary(id=>id,id=>motion[index.Plans[id][0]]),Meshes=motion.Count,files=hashes}));

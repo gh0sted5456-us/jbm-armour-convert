@@ -118,26 +118,56 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
     if !path.exists() {
         return Err("This item is no longer available. Drop it again.".into());
     }
+    let is_trio_file = path.is_file() && matches!(ext.as_str(), "pak" | "utoc" | "ucas");
+    if is_trio_file {
+        for e in ["pak", "utoc", "ucas"] {
+            let sibling = path.with_extension(e);
+            if !sibling.is_file() {
+                return Err(format!(
+                    "Missing {}. Keep all three files (.pak, .utoc, .ucas) together.",
+                    sibling.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+        }
+    }
+    let has_any_trio_in_dir = path.is_dir()
+        && fs::read_dir(&path)
+            .ok()
+            .is_some_and(|rd| {
+                rd.flatten().any(|e| {
+                    e.path()
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("utoc"))
+                        || e.path().join("paks").is_dir()
+                })
+            });
     let scan_folder = path.is_dir()
         && !path
             .join(format!("paks/{FIGHTER}/{FIGHTER}.utoc"))
             .is_file()
-        && ["assets", "RuneSchema", "mods"]
-            .iter()
-            .any(|name| path.join(name).is_dir());
-    if (path.is_file() && ext == "zip") || scan_folder {
+        && (has_any_trio_in_dir
+            || ["assets", "RuneSchema", "mods", "paks"]
+                .iter()
+                .any(|name| path.join(name).is_dir()));
+    // Support ANY mod .zip, ANY standalone pak trio (.pak/.utoc/.ucas), or ANY folder containing pak trios!
+    if (path.is_file() && ext == "zip") || is_trio_file || scan_folder {
         let mut cmd = Command::new(reader_exe(root));
         hide_window(&mut cmd);
         let scan = cmd
             .arg("--scan-zip")
             .arg(&path)
             .output()
-            .map_err(|_| "Cannot start the ZIP reader.")?;
+            .map_err(|_| "Cannot start the pak trio / archive reader.")?;
         if !scan.status.success() {
-            return Err("Cannot read the ZIP or its RuneSchema definitions.".into());
+            let err_txt = String::from_utf8_lossy(&scan.stderr).trim().to_string();
+            return Err(if err_txt.is_empty() {
+                "Cannot read the pak trio or archive.".into()
+            } else {
+                err_txt.chars().take(200).collect()
+            });
         }
         let batch: Value =
-            serde_json::from_slice(&scan.stdout).map_err(|_| "Invalid ZIP inventory.")?;
+            serde_json::from_slice(&scan.stdout).map_err(|_| "Invalid pak trio inventory.")?;
         if batch["wearables"].as_u64().unwrap_or(0) > 0
             || batch["trios"].as_array().is_some_and(|a| !a.is_empty())
         {
@@ -151,7 +181,10 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
                 batch,
             });
         }
-        return Err("No PAK, UTOC or UCAS files or wearable definitions were found.".into());
+        // If it's a single known Steel proof trio, fall through to legacy Steel proof handling
+        if !is_trio_file {
+            return Err("No PAK, UTOC or UCAS files or wearable armor meshes were found.".into());
+        }
     }
     if path.is_dir() {
         let module = path.join(format!("paks/{FIGHTER}/{FIGHTER}.utoc"));
@@ -162,11 +195,11 @@ fn detect(root: &Path, mut path: PathBuf) -> Result<Input, String> {
             .filter(|p| p.is_file())
             .collect();
         if found.len() != 1 {
-            return Err("Drop one Fighter Torso folder or one RBBB 3 container.".into());
+            return Err("No .pak/.utoc/.ucas trio or armor meshes found in this folder.".into());
         }
         path = found.into_iter().next().unwrap();
     } else if !matches!(ext.as_str(), "pak" | "utoc" | "ucas") {
-        return Err("Choose a mod ZIP, a folder or a PAK, UTOC or UCAS file.".into());
+        return Err("Choose a mod ZIP, a folder, or a PAK / UTOC / UCAS trio.".into());
     }
     for e in ["pak", "utoc", "ucas"] {
         let sibling = path.with_extension(e);
@@ -486,10 +519,23 @@ pub fn convert(
         return Err("No converted meshes found.".into());
     }
     // Keep the player-facing folder separate from converter work files.
-    let folder=zip.with_file_name("Output");
-    fs::create_dir(&folder).map_err(|_|"Could not create a clean output folder.")?;
-    let deliverable=folder.join(zip.file_name().ok_or("Missing ZIP name.")?);
-    fs::rename(&zip,&deliverable).map_err(|_|"Could not finalize the replacement ZIP.")?;
+    let folder = zip.with_file_name("Output");
+    fs::create_dir_all(&folder).map_err(|_| "Could not create a clean output folder.")?;
+    let deliverable = folder.join(zip.file_name().ok_or("Missing ZIP name.")?);
+    fs::rename(&zip, &deliverable).map_err(|_| "Could not finalize the replacement ZIP.")?;
+    // Also expose loose converted pak trio (.pak/.utoc/.ucas/.jbmfit) right in Output/PakTrio/ if produced!
+    let loose_src = zip.with_file_name("PakTrio");
+    if loose_src.is_dir() {
+        let loose_dst = folder.join("PakTrio");
+        let _ = fs::create_dir_all(&loose_dst);
+        if let Ok(rd) = fs::read_dir(&loose_src) {
+            for ent in rd.flatten() {
+                if ent.path().is_file() {
+                    let _ = fs::copy(ent.path(), loose_dst.join(ent.file_name()));
+                }
+            }
+        }
+    }
     Ok((deliverable, comparison))
 }
 
