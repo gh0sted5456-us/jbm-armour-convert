@@ -11,6 +11,7 @@ pub enum StudioCommand {
     Select(String),
     Clean { remove_tiny_islands: bool, all: bool },
     CleanClip { all: bool, clearance_cm: Option<f32> },
+    StripInnerWall,
     Polish { all: bool },
     ReplaceMesh(String),
     ReloadMesh,
@@ -55,7 +56,7 @@ pub enum StudioCommand {
 pub const CMD_HELP_TEXT: &str = "\
 SLICE:    slice-split <x|y|z> <cm> · slice-below <x|y|z> <cm> · slice-above <x|y|z> <cm>
 REGION:   select-band <z1> <z2> · raise-sel <cm> [feather] · shrink-sel <cm> [feather] · scale-sel <f> [feather]
-CLEANUP:  clean [all] · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
+CLEANUP:  clean [all] · strip-inner · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
 UPDATE:   replace <path.glb|.fbx> · reload · smart-fit [balanced|rigid|cloth] [all] · arap · snap <anchor> · measure
 SELECT:   del | delete-sel · keep-sel · detach [name] · grow-sel · invert-sel · clear-sel · restore-cut
 EDIT:     move <x> <y> <z> · rotate <z|x y z> · scale <s|x y z> · inflate <cm> · center · upright · mirror
@@ -141,6 +142,7 @@ pub fn parse_command(raw: &str) -> Result<StudioCommand, String> {
             }
             Ok(StudioCommand::CleanClip { all, clearance_cm })
         }
+        "strip-inner" | "strip-hollow" | "remove-inner" => Ok(StudioCommand::StripInnerWall),
         "polish" | "fix-all" | "autofix" => {
             let all = args.iter().any(|a| a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case("set"));
             Ok(StudioCommand::Polish { all })

@@ -1111,12 +1111,16 @@ impl StudioApp {
                     (Some(a), Some(b)) => Some((a as f32, b as f32)),
                     _ => None,
                 };
+                let y_band = match (args["y_min"].as_f64(), args["y_max"].as_f64()) {
+                    (Some(a), Some(b)) => Some((a as f32, b as f32)),
+                    _ => None,
+                };
                 let raise_z = args["raise_z_cm"].as_f64().unwrap_or(0.0) as f32;
                 let shrink_cm = args["shrink_cm"].as_f64().unwrap_or(0.0) as f32;
                 let scale_xy = args["scale_xy"].as_f64().unwrap_or(1.0) as f32;
                 let feather = args["feather_cm"].as_f64().unwrap_or(self.sel_feather_cm as f64) as f32;
                 let skin_stop = args["skin_stop"].as_bool().unwrap_or(self.skin_stop_clamp);
-                let msg = self.region_edit_active(z_band, raise_z, shrink_cm, scale_xy, feather, skin_stop)?;
+                let msg = self.region_edit_active(z_band, y_band, raise_z, shrink_cm, scale_xy, feather, skin_stop)?;
                 let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
                 Ok(json!({ "message": msg, "state": state }))
             }
@@ -1200,6 +1204,7 @@ impl StudioApp {
     fn region_edit_active(
         &mut self,
         z_band: Option<(f32, f32)>,
+        y_band: Option<(f32, f32)>,
         raise_z: f32,
         shrink_cm: f32,
         scale_xy: f32,
@@ -1220,7 +1225,7 @@ impl StudioApp {
         let clr = self.form_clearance_cm;
         let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
         if let Some((z1, z2)) = z_band {
-            let n = ws.select_z_band(z1, z2);
+            let n = ws.select_region_band(z1, z2, y_band);
             if n == 0 {
                 return Err(format!("No triangles found in Z band {z1:.1}..{z2:.1} cm."));
             }
@@ -1706,6 +1711,18 @@ impl StudioApp {
             }
             StudioCommand::Clean { remove_tiny_islands, all } => self.clean_geometry_pieces(remove_tiny_islands, all),
             StudioCommand::CleanClip { all, clearance_cm } => self.clean_clipping_pieces(all, clearance_cm),
+            StudioCommand::StripInnerWall => {
+                let Some(body) = self.active_body().cloned() else {
+                    return Err("Body model still loading.".into());
+                };
+                let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+                let n = ws.strip_inner_hollow_wall(&body);
+                ws.evaluate(jbm_f, &self.sliders, true);
+                self.measure_active_diagnostics();
+                let msg = format!("Stripped {n} hidden inward-facing hollow inner-wall triangles (undoable with Ctrl+Z).");
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
             StudioCommand::Polish { all } => self.polish_pieces(all),
             StudioCommand::ReplaceMesh(p) => self.replace_active_component_mesh(Path::new(&p), true),
             StudioCommand::ReloadMesh => self.reload_active_component_source(),
@@ -1755,7 +1772,7 @@ impl StudioApp {
                 Ok(format!("Selected {n} triangles in Z band {z_min:.1}..{z_max:.1} cm."))
             }
             StudioCommand::RegionEdit { raise_z, shrink_cm, scale_xy, feather_cm } => {
-                self.region_edit_active(None, raise_z, shrink_cm, scale_xy, feather_cm, self.skin_stop_clamp)
+                self.region_edit_active(None, None, raise_z, shrink_cm, scale_xy, feather_cm, self.skin_stop_clamp)
             }
             StudioCommand::SlicePlane { axis, pos, mode } => self.slice_active_at_plane(axis, pos, &mode),
             StudioCommand::SmartFit { style, all } => {
@@ -3505,16 +3522,16 @@ impl StudioApp {
                                         let f = self.sel_feather_cm;
                                         let ss = self.skin_stop_clamp;
                                         if ui.small_button("↑ +2cm").on_hover_text("Smoothly raise painted region +2 cm (feathered, seam-locked)").clicked() {
-                                            let _ = self.region_edit_active(None, 2.0, 0.0, 1.0, f, ss);
+                                            let _ = self.region_edit_active(None, None, 2.0, 0.0, 1.0, f, ss);
                                         }
                                         if ui.small_button("↓ -2cm").on_hover_text("Smoothly lower painted region -2 cm").clicked() {
-                                            let _ = self.region_edit_active(None, -2.0, 0.0, 1.0, f, ss);
+                                            let _ = self.region_edit_active(None, None, -2.0, 0.0, 1.0, f, ss);
                                         }
                                         if ui.small_button("Shrink").on_hover_text("Smoothly shrink/cinch painted region inward toward body (Skin Stop protected)").clicked() {
-                                            let _ = self.region_edit_active(None, 0.0, 1.0, 0.94, f, ss);
+                                            let _ = self.region_edit_active(None, None, 0.0, 1.0, 0.94, f, ss);
                                         }
                                         if ui.small_button("Expand").on_hover_text("Smoothly flare/expand painted region outward").clicked() {
-                                            let _ = self.region_edit_active(None, 0.0, -1.0, 1.06, f, ss);
+                                            let _ = self.region_edit_active(None, None, 0.0, -1.0, 1.06, f, ss);
                                         }
                                     }
                                 } else {
@@ -4994,6 +5011,9 @@ impl StudioApp {
                     }
                     if ui.small_button("Restore Details").on_hover_text("Pop original crisp buckles, ridges, and bevels back onto the conformed shape").clicked() {
                         self.run_restore_details_active();
+                    }
+                    if ui.small_button("Strip Inner Wall").on_hover_text("For Meshy _hollow_ meshes: removes hidden inward-facing interior lining tris so inner walls never poke through belts/plates (undoable!)").clicked() {
+                        let _ = self.run_studio_command(StudioCommand::StripInnerWall);
                     }
                     if ui.small_button("Export →").on_hover_text("Jump to Step 3: Export standalone GLB or replacement Mod ZIP").clicked() {
                         self.inspector = InspectorTab::Export;

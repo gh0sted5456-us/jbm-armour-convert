@@ -1408,11 +1408,17 @@ impl ArmorWorkspace {
         }
     }
 
-    /// Selects all active triangles whose centroid Z lies inside `[z_min, z_max]`.
+    /// Selects all active triangles whose centroid Z lies inside `[z_min, z_max]`,
+    /// optionally restricted to Front/Back (`y_range: Some((y_min, y_max))`).
     pub fn select_z_band(&mut self, z_min: f32, z_max: f32) -> usize {
+        self.select_region_band(z_min, z_max, None)
+    }
+
+    pub fn select_region_band(&mut self, z_min: f32, z_max: f32, y_range: Option<(f32, f32)>) -> usize {
         let nt = self.mesh.indices.len() / 3;
-        let lo = z_min.min(z_max);
-        let hi = z_min.max(z_max);
+        let zlo = z_min.min(z_max);
+        let zhi = z_min.max(z_max);
+        let yr = y_range.map(|(a, b)| (a.min(b), a.max(b)));
         let mut count = 0usize;
         for t in 0..nt {
             if self.mesh.deleted_tris[t] {
@@ -1422,13 +1428,60 @@ impl ArmorWorkspace {
             let ia = self.mesh.indices[t * 3] as usize;
             let ib = self.mesh.indices[t * 3 + 1] as usize;
             let ic = self.mesh.indices[t * 3 + 2] as usize;
-            let cz = (self.mesh.working_pos[ia].z + self.mesh.working_pos[ib].z + self.mesh.working_pos[ic].z) * (1.0 / 3.0);
-            let hit = cz >= lo && cz <= hi;
+            let c = (self.mesh.working_pos[ia] + self.mesh.working_pos[ib] + self.mesh.working_pos[ic]) * (1.0 / 3.0);
+            let mut hit = c.z >= zlo && c.z <= zhi;
+            if let Some((ylo, yhi)) = yr {
+                hit = hit && c.y >= ylo && c.y <= yhi;
+            }
             self.mesh.selected_tris[t] = hit;
             if hit { count += 1; }
         }
         self.mesh.gpu_version += 1;
         count
+    }
+
+    /// Strips hidden inward-facing interior lining triangles from double-walled `_hollow_` Meshy
+    /// meshes (triangles whose face normal points directly into the character body within 10 cm).
+    /// Undoable! Cuts polycount and stops hidden inner walls from poking through belts & outer armor!
+    pub fn strip_inner_hollow_wall(&mut self, body: &Mesh3D) -> usize {
+        let Some(body_bvh) = body.bvh.as_ref() else { return 0; };
+        let nt = self.mesh.indices.len() / 3;
+        let to_hide: Vec<usize> = (0..nt)
+            .into_par_iter()
+            .filter(|&t| !self.mesh.deleted_tris[t])
+            .filter_map(|t| {
+                let ia = self.mesh.indices[t * 3] as usize;
+                let ib = self.mesh.indices[t * 3 + 1] as usize;
+                let ic = self.mesh.indices[t * 3 + 2] as usize;
+                let pa = self.mesh.working_pos[ia];
+                let pb = self.mesh.working_pos[ib];
+                let pc = self.mesh.working_pos[ic];
+                let c = (pa + pb + pc) * (1.0 / 3.0);
+                let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, c)?;
+                if hit.dist_sq > 10.0 * 10.0 {
+                    return None;
+                }
+                let bn = interp_body_normal(body, hit.tri_idx, hit.bary);
+                let fnrm = (pc - pa).cross(pb - pa).normalize_or_zero();
+                if fnrm.len_sq() > 0.25 && fnrm.dot(bn) < -0.38 {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if to_hide.is_empty() || to_hide.len() * 10 >= self.mesh.active_tri_count() * 8 {
+            // Safety guard: never strip if >80% of mesh had inverted winding!
+            return 0;
+        }
+        self.push_undo();
+        for &t in &to_hide {
+            self.mesh.deleted_tris[t] = true;
+            self.mesh.selected_tris[t] = false;
+        }
+        self.mesh.rebuild_bvh();
+        self.mesh.gpu_version += 1;
+        to_hide.len()
     }
 
     /// Soft-Feathered Regional Transform on the Painted Selection!
@@ -1974,7 +2027,13 @@ impl ArmorWorkspace {
     }
 
     /// Bakes neutral edits into base geometry and runs `Mesh3D::cleanup_mesh`.
+    /// Only bakes/clears undo when cleanup actually removes deleted, degenerate, duplicate, or debris geometry!
     pub fn cleanup_geometry(&mut self, remove_tiny_islands: bool) -> (usize, usize, usize) {
+        let mut probe = self.mesh.clone();
+        let (rt, ri, rv) = probe.cleanup_mesh(remove_tiny_islands);
+        if rt == 0 && ri == 0 && rv == 0 {
+            return (0, 0, 0);
+        }
         self.bake_neutral_into_base();
         let res = self.mesh.cleanup_mesh(remove_tiny_islands);
         self.neutral = TransformLayer::default();

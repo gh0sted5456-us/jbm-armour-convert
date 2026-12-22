@@ -399,6 +399,63 @@ pub fn apply_arap_warp_free_conform(
         })
         .collect();
 
+    // 1B. Layer- & Hollow-Shell-Aware Thickness Preservation!
+    // Measures each vertex's initial proud radial offset above the innermost local armor layer
+    // (within 4 cm body-surface patches) so outer belts, buckles, leaves, and hollow outer walls
+    // ALWAYS preserve their real thickness above underlying layers & NEVER self-intersect!
+    let init_samples: Vec<(Option<(i32, i32, i32)>, f32, bool)> = (0..nv)
+        .into_par_iter()
+        .map(|i| {
+            let p = start_pos[i];
+            let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) else {
+                return (None, 0.0, false);
+            };
+            let ia = body.indices[hit.tri_idx * 3] as usize;
+            let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
+            let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
+            let bn = (body.working_norm[ia] * hit.bary[0]
+                + body.working_norm[ib] * hit.bary[1]
+                + body.working_norm[ic] * hit.bary[2])
+                .normalize_or_zero();
+            let signed = (p - hit.point).dot(bn);
+            let is_inner = ws.mesh.working_norm[i].dot(bn) < -0.22 && hit.dist_sq < 12.0 * 12.0;
+            let cell = (
+                (hit.point.x / 4.0).floor() as i32,
+                (hit.point.y / 4.0).floor() as i32,
+                (hit.point.z / 4.0).floor() as i32,
+            );
+            (Some(cell), signed, is_inner)
+        })
+        .collect();
+
+    let mut cell_dists: HashMap<(i32, i32, i32), Vec<f32>> = HashMap::new();
+    for &(cell_opt, signed, _) in &init_samples {
+        if let Some(c) = cell_opt {
+            cell_dists.entry(c).or_default().push(signed);
+        }
+    }
+    let mut cell_base_d: HashMap<(i32, i32, i32), f32> = HashMap::with_capacity(cell_dists.len());
+    for (c, mut ds) in cell_dists {
+        ds.sort_by(|a, b| a.total_cmp(b));
+        let p15 = ds[(ds.len() as f32 * 0.15) as usize];
+        cell_base_d.insert(c, p15);
+    }
+    let vert_target_clr: Vec<f32> = init_samples
+        .iter()
+        .map(|&(cell_opt, signed, is_inner)| {
+            if is_inner {
+                (clearance_cm * 0.72).max(0.22)
+            } else if let Some(c) = cell_opt {
+                let base_d = cell_base_d.get(&c).copied().unwrap_or(signed);
+                // Preserve up to 3.5 cm of true layered thickness (e.g. belt sitting proud over leaves/tunic!)
+                let layer_thick = (signed - base_d).clamp(0.0, 3.5);
+                clearance_cm + layer_thick * 0.90
+            } else {
+                clearance_cm
+            }
+        })
+        .collect();
+
     let mut pos = start_pos.clone();
     let iters = iterations.clamp(1, 8);
     let c_str = conform_strength.clamp(0.0, 1.0);
@@ -406,7 +463,7 @@ pub fn apply_arap_warp_free_conform(
 
     for iter in 0..iters {
         let pull_w = (c_str / iters as f32) * 1.15;
-        // Phase A: Region-safe gentle surface conform + strict outward anti-clip
+        // Phase A: Region-safe & Layer-thickness-preserving surface conform + outward anti-clip
         let next_surface: Vec<Vec3> = (0..nv)
             .into_par_iter()
             .map(|i| {
@@ -416,7 +473,6 @@ pub fn apply_arap_warp_free_conform(
                     return p;
                 };
                 let hit_reg = point_body_region(hit.point);
-                // Block cross-limb snapping (e.g. left arm pulling onto ribcage or left leg onto right leg)
                 if my_reg != hit_reg && my_reg != 0 && hit_reg != 0 {
                     return p;
                 }
@@ -428,15 +484,14 @@ pub fn apply_arap_warp_free_conform(
                     + body.working_norm[ic] * hit.bary[2])
                     .normalize_or_zero();
                 let signed = (p - hit.point).dot(bn);
-                if signed < clearance_cm && signed > -18.0 {
-                    // Always push clipping vertices cleanly outside skin (even deep chest/hip penetrations!)
-                    let push = (clearance_cm - signed).min(8.0);
+                let my_clr = vert_target_clr[i];
+                if signed < my_clr && signed > -18.0 {
+                    let push = (my_clr - signed).min(8.0);
                     p + bn * (push * 0.78)
-                } else if signed > clearance_cm && signed < pull_reach && c_str > 0.02 {
-                    // Gently seat floating loose shell, damped heavily by per-vertex rigidity so plates never collapse!
+                } else if signed > my_clr && signed < (my_clr + pull_reach) && c_str > 0.02 {
                     let flex = (1.0 - vert_rigidity[i]).max(0.02);
-                    let falloff = 1.0 - ((signed - clearance_cm) / (pull_reach - clearance_cm).max(0.5)).clamp(0.0, 1.0);
-                    let seat = hit.point + bn * clearance_cm;
+                    let falloff = 1.0 - ((signed - my_clr) / pull_reach.max(0.5)).clamp(0.0, 1.0);
+                    let seat = hit.point + bn * my_clr;
                     p + (seat - p) * (pull_w * flex * (0.35 + 0.65 * falloff))
                 } else {
                     p
@@ -499,7 +554,8 @@ pub fn apply_arap_warp_free_conform(
             }
             for _ in 0..3 {
                 if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) {
-                    if hit.dist_sq < (clearance_cm + 18.0).powi(2) {
+                    let my_clr = vert_target_clr[i];
+                    if hit.dist_sq < (my_clr + 18.0).powi(2) {
                         let ia = body.indices[hit.tri_idx * 3] as usize;
                         let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
                         let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
@@ -508,8 +564,8 @@ pub fn apply_arap_warp_free_conform(
                             + body.working_norm[ic] * hit.bary[2])
                             .normalize_or_zero();
                         let signed = (p - hit.point).dot(bn);
-                        if signed < clearance_cm && signed > -18.0 {
-                            p += bn * (clearance_cm - signed + 0.08);
+                        if signed < my_clr && signed > -18.0 {
+                            p += bn * (my_clr - signed + 0.05);
                         }
                     }
                 }
@@ -1576,5 +1632,44 @@ mod tests {
         let _rep = smart_fit_in_place(&mut ws, &body, None, BodyAnchor::Legs, 'F', false, &HashMap::new(), 0.55, FitStyle::Balanced, true);
         let z_after = ws.live_center().z;
         assert!((z_after - z_before).abs() < 6.0, "smart_fit_in_place must keep user's chosen Z height! before={z_before} after={z_after}");
+    }
+
+    #[test]
+    fn arap_preserves_layered_belt_above_inner_leaves_without_self_intersection() {
+        // Flat lower-back body surface at Y = -10.0 facing -Y (outward back normal!)
+        let bpos = vec![
+            Vec3::new(-12.0, -10.0, 90.0), Vec3::new(12.0, -10.0, 90.0),
+            Vec3::new(12.0, -10.0, 114.0), Vec3::new(-12.0, -10.0, 114.0),
+        ];
+        let bidx = vec![0, 1, 2, 0, 2, 3];
+        let bnrm = vec![Vec3::new(0.0, -1.0, 0.0); 4];
+        let body = Mesh3D::new("LowerBack".into(), bpos, bnrm, vec![Vec2::ZERO; 4], bidx, vec![0; 2], vec![], vec![]);
+
+        // Two stacked armor layers:
+        // - Inner leaves layer at Y = -12.0 (2.0 cm behind lower back skin)
+        // - Outer belt layer at Y = -14.0 (4.0 cm behind lower back skin — 2.0 cm proud outside leaves!)
+        let apos = vec![
+            // Inner leaves (verts 0..4)
+            Vec3::new(-6.0, -12.0, 96.0), Vec3::new(6.0, -12.0, 96.0),
+            Vec3::new(6.0, -12.0, 108.0), Vec3::new(-6.0, -12.0, 108.0),
+            // Outer belt (verts 4..8)
+            Vec3::new(-6.0, -14.0, 96.0), Vec3::new(6.0, -14.0, 96.0),
+            Vec3::new(6.0, -14.0, 108.0), Vec3::new(-6.0, -14.0, 108.0),
+        ];
+        let aidx = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let anrm = vec![Vec3::new(0.0, -1.0, 0.0); 8];
+        let armor = Mesh3D::new("LayeredBack".into(), apos, anrm, vec![Vec2::ZERO; 8], aidx, vec![0; 4], vec![], vec![]);
+        let mut ws = ArmorWorkspace::from_mesh(armor, ArmorSlot::Torso, 'F', None);
+
+        apply_arap_warp_free_conform(&mut ws, &body, "neutral", 0.55, 0.40, 0.90, 0.85, 5);
+        ws.evaluate(false, &HashMap::new(), true);
+
+        let leaves_y = ws.mesh.working_pos[0].y;
+        let belt_y = ws.mesh.working_pos[4].y;
+        // Belt (more negative Y = further outward on back) MUST stay cleanly outside leaves by >= 1.2 cm!
+        assert!(
+            belt_y < leaves_y - 1.2,
+            "Inner leaves poked through outer belt! leaves_y={leaves_y}, belt_y={belt_y}"
+        );
     }
 }

@@ -237,6 +237,8 @@ pub fn mcp_tools_list() -> Value {
                 "properties": {
                     "z_min": { "type": "number", "description": "Optional lower Z bound in cm to auto-select a horizontal band (e.g. waist 90..112)" },
                     "z_max": { "type": "number", "description": "Optional upper Z bound in cm" },
+                    "y_min": { "type": "number", "description": "Optional lower Y bound in cm (+Y is Front/Bust, -Y is Back/Butt)" },
+                    "y_max": { "type": "number", "description": "Optional upper Y bound in cm" },
                     "raise_z_cm": { "type": "number", "description": "Smoothly lift (+cm) or lower (-cm) the region along Z" },
                     "shrink_cm": { "type": "number", "description": "Smoothly pull inward toward body (+cm) or expand (-cm)" },
                     "scale_xy": { "type": "number", "description": "Horizontal X/Y taper factor around region center (e.g. 0.88 to cinch waist 12% narrower)" },
@@ -806,8 +808,12 @@ impl HeadlessSession {
                 let feather = args["feather_cm"].as_f64().unwrap_or(6.0) as f32;
                 let skin_stop = args["skin_stop"].as_bool().unwrap_or(true);
                 let c = self.armor_set.active_mut().ok_or("No active piece")?;
+                let y_range = match (args["y_min"].as_f64(), args["y_max"].as_f64()) {
+                    (Some(a), Some(b)) => Some((a as f32, b as f32)),
+                    _ => None,
+                };
                 if let (Some(z1), Some(z2)) = (args["z_min"].as_f64(), args["z_max"].as_f64()) {
-                    c.workspace.select_z_band(z1 as f32, z2 as f32);
+                    c.workspace.select_region_band(z1 as f32, z2 as f32, y_range);
                 }
                 let moved = c.workspace.transform_selected_feathered(
                     body_opt.as_ref(), "neutral", raise_z, shrink_cm, scale_xy, feather, skin_stop, 0.55,
@@ -876,6 +882,13 @@ impl HeadlessSession {
                 let _ = self.execute_studio_command(StudioCommand::Clean { remove_tiny_islands: true, all })?;
                 let _ = self.execute_tool("studio_conform_arap", json!({ "fit_all": all, "rigidity": 0.72, "clearance_cm": 0.55 }))?;
                 self.execute_studio_command(StudioCommand::CleanClip { all, clearance_cm: Some(0.55) })
+            }
+            StudioCommand::StripInnerWall => {
+                let body = self.active_body().cloned().ok_or("No body loaded")?;
+                let c = self.armor_set.active_mut().ok_or("No active piece")?;
+                let n = c.workspace.strip_inner_hollow_wall(&body);
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                Ok(json!({ "stripped_inner_tris": n }))
             }
             StudioCommand::ReplaceMesh(p) => self.execute_tool("studio_replace_mesh", json!({ "path": p })),
             StudioCommand::ReloadMesh => {
