@@ -147,8 +147,13 @@ fn fs_mesh(i: MeshOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32
     if (u.pbr_flags.w > 0.5) {
         col = mix(col, vec3<f32>(0.85, 0.05, 0.07), 0.55);
     }
-    if (i.selected > 0.5) {
+    if (i.selected > 1.5) {
+        col = mix(col, vec3<f32>(0.10, 0.86, 0.54), 0.42);
+    } else if (i.selected > 0.5) {
         col = mix(col, vec3<f32>(0.95, 0.55, 0.06), 0.50);
+    } else if (i.selected < -0.05) {
+        let mw = clamp(-i.selected, 0.0, 1.0);
+        col = mix(col, vec3<f32>(0.10, 0.14, 0.36), 0.65 * mw);
     }
     return vec4<f32>(col, 1.0);
 }

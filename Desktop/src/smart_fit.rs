@@ -635,10 +635,13 @@ pub fn apply_arap_warp_free_conform(
         ws.mesh.sync_seam_positions(&mut final_pos);
     }
     ws.mesh.sync_seam_positions(&mut final_pos);
+    // Keep pinned Rigid Props (hip pouches, buckles, ornaments) 100% rigid — zero squishing!
+    ws.mesh.enforce_rigid_props(&start_pos, &mut final_pos);
 
     let deltas: Vec<(u32, [f32; 3])> = (0..nv)
         .filter_map(|i| {
-            let d = final_pos[i] - start_pos[i];
+            let free_w = 1.0 - ws.mesh.masked_verts.get(i).copied().unwrap_or(0.0);
+            let d = (final_pos[i] - start_pos[i]) * free_w;
             if d.len_sq() > 1e-6 {
                 Some((i as u32, d.to_array()))
             } else {

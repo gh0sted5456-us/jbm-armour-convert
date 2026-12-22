@@ -22,6 +22,12 @@ pub enum StudioCommand {
     GrowSelection,
     InvertSelection,
     ClearSelection,
+    PinRigid,
+    ClearRigid,
+    ClearMask,
+    InvertMask,
+    BlurMask,
+    Screenshot { view: String, path: Option<String> },
     SelectBand { z_min: f32, z_max: f32 },
     RegionEdit { raise_z: f32, shrink_cm: f32, scale_xy: f32, feather_cm: f32 },
     SlicePlane { axis: usize, pos: f32, mode: String },
@@ -54,6 +60,7 @@ pub enum StudioCommand {
 }
 
 pub const CMD_HELP_TEXT: &str = "\
+MASK/PIN: pin-rigid · clear-rigid · blur-mask · invert-mask · clear-mask · screenshot <front|back|side|3q_back> [path.png]
 SLICE:    slice-split <x|y|z> <cm> · slice-below <x|y|z> <cm> · slice-above <x|y|z> <cm>
 REGION:   select-band <z1> <z2> · raise-sel <cm> [feather] · shrink-sel <cm> [feather] · scale-sel <f> [feather]
 CLEANUP:  clean [all] · strip-inner · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
@@ -164,6 +171,16 @@ pub fn parse_command(raw: &str) -> Result<StudioCommand, String> {
         "grow-sel" | "grow" => Ok(StudioCommand::GrowSelection),
         "invert-sel" | "invert" => Ok(StudioCommand::InvertSelection),
         "clear-sel" | "deselect" => Ok(StudioCommand::ClearSelection),
+        "pin-rigid" | "pin" | "lock-pouch" => Ok(StudioCommand::PinRigid),
+        "clear-rigid" | "unpin" => Ok(StudioCommand::ClearRigid),
+        "clear-mask" | "unmask" => Ok(StudioCommand::ClearMask),
+        "invert-mask" => Ok(StudioCommand::InvertMask),
+        "blur-mask" => Ok(StudioCommand::BlurMask),
+        "screenshot" | "snap-png" | "capture" => {
+            let view = args.first().cloned().unwrap_or_else(|| "front".into());
+            let path = if args.len() > 1 { Some(args[1..].join(" ")) } else { None };
+            Ok(StudioCommand::Screenshot { view, path })
+        }
         "select-band" | "band" => {
             if args.len() != 2 {
                 return Err("Usage: select-band <z_min_cm> <z_max_cm> (e.g. select-band 88 112)".into());

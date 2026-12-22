@@ -3,6 +3,7 @@ mod animation;
 mod app;
 mod armor_set;
 mod bvh;
+mod cage;
 mod cmd_console;
 mod conversion;
 mod io_fbx;

@@ -222,14 +222,21 @@ impl Camera {
     }
 
     pub fn frame(&mut self, preset: &str) {
-        match preset {
+        match preset.to_ascii_lowercase().as_str() {
             "full" => { self.yaw = 0.24; self.pitch = 0.05; self.dist = 312.0; self.target = Vec3::new(0.0, 0.0, 102.0); }
-            "torso" => { self.yaw = 0.16; self.pitch = 0.05; self.dist = 122.0; self.target = Vec3::new(0.0, 0.0, 128.0); }
+            "torso" => { self.yaw = 0.16; self.pitch = 0.05; self.dist = 122.0; self.target = Vec3::new(0.0, 0.0, 124.0); }
+            "bust" => { self.yaw = 0.18; self.pitch = 0.04; self.dist = 92.0; self.target = Vec3::new(0.0, 0.0, 128.0); }
+            "waist" => { self.yaw = 0.18; self.pitch = 0.03; self.dist = 104.0; self.target = Vec3::new(0.0, 0.0, 104.0); }
+            "hips" => { self.yaw = 0.22; self.pitch = 0.03; self.dist = 112.0; self.target = Vec3::new(0.0, 0.0, 92.0); }
+            "back_waist" | "back_hips" | "back_butt" => { self.yaw = std::f32::consts::PI - 0.18; self.pitch = 0.04; self.dist = 112.0; self.target = Vec3::new(0.0, 0.0, 98.0); }
             "head" => { self.yaw = 0.12; self.pitch = 0.04; self.dist = 64.0; self.target = Vec3::new(0.0, 0.0, 174.0); }
             "legs" => { self.yaw = 0.18; self.pitch = 0.05; self.dist = 148.0; self.target = Vec3::new(0.0, 0.0, 56.0); }
-            "front" => { self.yaw = 0.0; self.pitch = 0.05; }
-            "back" => { self.yaw = std::f32::consts::PI; self.pitch = 0.05; }
-            "side" => { self.yaw = std::f32::consts::FRAC_PI_2; self.pitch = 0.05; }
+            "front" => { self.yaw = 0.0; self.pitch = 0.05; self.dist = 240.0; self.target = Vec3::new(0.0, 0.0, 104.0); }
+            "back" => { self.yaw = std::f32::consts::PI; self.pitch = 0.05; self.dist = 240.0; self.target = Vec3::new(0.0, 0.0, 104.0); }
+            "3q_front" => { self.yaw = 0.45; self.pitch = 0.06; self.dist = 220.0; self.target = Vec3::new(0.0, 0.0, 106.0); }
+            "3q_back" => { self.yaw = std::f32::consts::PI - 0.48; self.pitch = 0.06; self.dist = 220.0; self.target = Vec3::new(0.0, 0.0, 104.0); }
+            "side" | "left" => { self.yaw = std::f32::consts::FRAC_PI_2; self.pitch = 0.05; self.dist = 220.0; self.target = Vec3::new(0.0, 0.0, 104.0); }
+            "right" => { self.yaw = -std::f32::consts::FRAC_PI_2; self.pitch = 0.05; self.dist = 220.0; self.target = Vec3::new(0.0, 0.0, 104.0); }
             _ => {}
         }
     }
@@ -288,6 +295,24 @@ pub fn build_render_input(
     let mut verts = Vec::with_capacity(nt * 3);
     let mut wire_verts = if wireframe { Some(Vec::with_capacity(nt * 6)) } else { None };
     let mut sections = Vec::new();
+    let rigid_set: std::collections::HashSet<u32> = if !is_body && !mesh.rigid_props.is_empty() {
+        mesh.rigid_props.iter().flat_map(|g| g.iter().copied()).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let vert_flag = |t: usize, vi: usize| -> f32 {
+        if is_body {
+            return 0.0;
+        }
+        if rigid_set.contains(&(vi as u32)) {
+            2.0
+        } else if mesh.selected_tris[t] {
+            1.0
+        } else {
+            let m = mesh.masked_verts.get(vi).copied().unwrap_or(0.0);
+            if m > 0.05 { -m } else { 0.0 }
+        }
+    };
     for (m_idx, tris) in by_mat.into_iter().enumerate() {
         if tris.is_empty() {
             continue;
@@ -297,7 +322,6 @@ pub fn build_render_input(
             let chunk: Vec<[GpuVertex; 3]> = tris
                 .par_iter()
                 .map(|&t| {
-                    let sel = if !is_body && mesh.selected_tris[t] { 1.0 } else { 0.0 };
                     let ia = mesh.indices[t * 3] as usize;
                     let ib = mesh.indices[t * 3 + 1] as usize;
                     let ic = mesh.indices[t * 3 + 2] as usize;
@@ -316,7 +340,7 @@ pub fn build_render_input(
                         pos: mesh.working_pos[vi].to_array(),
                         norm: mesh.working_norm[vi].to_array(),
                         uv: [mesh.uvs[vi].x, mesh.uvs[vi].y],
-                        selected: sel,
+                        selected: vert_flag(t, vi),
                         stretch,
                     };
                     [mk(ia), mk(ib), mk(ic)]
@@ -327,7 +351,6 @@ pub fn build_render_input(
             }
         } else {
             for t in tris {
-                let sel = if !is_body && mesh.selected_tris[t] { 1.0 } else { 0.0 };
                 let ia = mesh.indices[t * 3] as usize;
                 let ib = mesh.indices[t * 3 + 1] as usize;
                 let ic = mesh.indices[t * 3 + 2] as usize;
@@ -347,7 +370,7 @@ pub fn build_render_input(
                         pos: mesh.working_pos[vi].to_array(),
                         norm: mesh.working_norm[vi].to_array(),
                         uv: [mesh.uvs[vi].x, mesh.uvs[vi].y],
-                        selected: sel,
+                        selected: vert_flag(t, vi),
                         stretch,
                     });
                 }
@@ -1194,6 +1217,177 @@ impl CallbackTrait for ViewportCallback {
         render_pass.set_bind_group(0, bg, &[]);
         render_pass.draw(0..3, 0..1);
     }
+}
+
+/// Offscreen `wgpu` PNG renderer for Visual MCP (`studio_screenshot`) — renders crisp Front,
+/// Back, Side, or 3/4 views directly on the GPU without touching or stealing the user's window!
+pub fn render_offscreen_png_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    camera: Camera,
+    lighting: StudioLighting,
+    show_outline: bool,
+    meshes: &[Arc<RenderMeshInput>],
+    out_path: &std::path::Path,
+) -> Result<(), String> {
+    let w = width.clamp(128, 2048);
+    let h = height.clamp(128, 2048);
+    // shader.wgsl outputs sRGB-encoded gamma values directly (matching egui_wgpu Unorm swapchain)
+    let fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let mut gpu = StudioGpuState::new(device, queue, fmt);
+
+    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("snap_color"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("snap_depth"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&Default::default());
+
+    let aspect = w as f32 / h as f32;
+    let mvp = camera.view_proj(aspect);
+    let eye = camera.eye();
+    queue.write_buffer(&gpu.grid_ubuf, 0, bytemuck::bytes_of(&LineUniforms { mvp: mvp.m, color: [0.55, 0.82, 0.90, 0.16] }));
+    let active_thick = (camera.dist * 0.0022).clamp(0.18, 0.85);
+    let sub_thick = (camera.dist * 0.0014).clamp(0.12, 0.55);
+    queue.write_buffer(&gpu.outline_active_ubuf, 0, bytemuck::bytes_of(&OutlineUniforms { mvp: mvp.m, color: [0.35, 0.96, 0.88, 0.95], params: [active_thick, 0.0, 0.0, 0.0] }));
+    queue.write_buffer(&gpu.outline_sub_ubuf, 0, bytemuck::bytes_of(&OutlineUniforms { mvp: mvp.m, color: [0.94, 0.78, 0.44, 0.65], params: [sub_thick, 0.0, 0.0, 0.0] }));
+
+    for m in meshes {
+        gpu.sync_mesh(device, queue, m, mvp, eye, lighting);
+    }
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snap_enc") });
+    {
+        let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("snap_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(lighting.clear_color()), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&gpu.line_pipeline);
+        rpass.set_bind_group(0, &gpu.grid_bg, &[]);
+        rpass.set_vertex_buffer(0, gpu.grid_buf.slice(..));
+        rpass.draw(0..gpu.grid_verts, 0..1);
+        for m in meshes {
+            if let Some(gm) = gpu.meshes.get(&m.key) {
+                rpass.set_pipeline(&gpu.mesh_pipeline);
+                rpass.set_vertex_buffer(0, gm.vbuf.slice(..));
+                for sec in &gm.sections {
+                    rpass.set_bind_group(0, &sec.bind_group, &[]);
+                    rpass.draw(sec.start_vert..(sec.start_vert + sec.vert_count), 0..1);
+                }
+                if show_outline && !m.is_body {
+                    rpass.set_pipeline(&gpu.outline_pipeline);
+                    rpass.set_bind_group(0, if m.is_active { &gpu.outline_active_bg } else { &gpu.outline_sub_bg }, &[]);
+                    rpass.set_vertex_buffer(0, gm.vbuf.slice(..));
+                    for sec in &gm.sections {
+                        rpass.draw(sec.start_vert..(sec.start_vert + sec.vert_count), 0..1);
+                    }
+                }
+            }
+        }
+    }
+
+    let bytes_per_pixel = 4u32;
+    let unpadded_row = w * bytes_per_pixel;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_row = unpadded_row.div_ceil(align) * align;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("snap_readback"),
+        size: (padded_row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(enc.finish()));
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|e| format!("GPU readback channel error: {e}"))?
+        .map_err(|e| format!("GPU readback map failed: {e}"))?;
+
+    let mapped = slice.get_mapped_range().map_err(|e| format!("GPU readback range error: {e}"))?;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let start = (y * padded_row) as usize;
+        rgba.extend_from_slice(&mapped[start..start + unpadded_row as usize]);
+    }
+    drop(mapped);
+    readback.unmap();
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid RGBA image dimensions")?;
+    img.save(out_path).map_err(|e| format!("Save PNG '{}': {e}", out_path.display()))
+}
+
+/// Headless convenience wrapper creating a temporary offscreen wgpu device for `--mcp` screenshot rendering.
+pub fn render_offscreen_png_headless(
+    width: u32,
+    height: u32,
+    camera: Camera,
+    lighting: StudioLighting,
+    show_outline: bool,
+    meshes: &[Arc<RenderMeshInput>],
+    out_path: &std::path::Path,
+) -> Result<(), String> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .map_err(|e| format!("No wgpu adapter for screenshot: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .map_err(|e| format!("No wgpu device for screenshot: {e}"))?;
+    render_offscreen_png_with_device(&device, &queue, width, height, camera, lighting, show_outline, meshes, out_path)
 }
 
 #[cfg(test)]

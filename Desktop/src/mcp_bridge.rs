@@ -1,10 +1,11 @@
 use crate::armor_set::{ArmorSet, BodyAnchor};
+use crate::cage::BodyCage;
 use crate::cmd_console::{self, StudioCommand};
 use crate::io_fbx;
 use crate::io_glb;
 use crate::mesh::{ArmorWorkspace, Mesh3D, parse_jbm3};
 use crate::project::{ProjectCaptureState, StudioProject};
-use crate::renderer::StudioLighting;
+use crate::renderer::{Camera, StudioLighting, build_render_input, render_offscreen_png_headless};
 use crate::scripting::{self, FitScript};
 use crate::smart_fit::{self, FitStyle};
 use crate::updater;
@@ -244,6 +245,47 @@ pub fn mcp_tools_list() -> Value {
                     "scale_xy": { "type": "number", "description": "Horizontal X/Y taper factor around region center (e.g. 0.88 to cinch waist 12% narrower)" },
                     "feather_cm": { "type": "number", "description": "Smooth cosine falloff feather radius in cm (default 6.0)" },
                     "skin_stop": { "type": "boolean", "description": "Hard-clamp outside body skin (default true)" }
+                }
+            }
+        },
+        {
+            "name": "studio_cage_deform",
+            "description": "Apply smooth 3D Body-Zone Control Cage adjustments (Shoulders, Bust, Underbust, Waist/Belt, Hips/Butt, Lower Hem) with cubic Hermite Z blending — respects Freeze Masks, locks UV seams, keeps pinned hip pouches/buckles 100% rigid, and enforces Skin Stop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rings": {
+                        "type": "array",
+                        "description": "List of ring adjustments matched by label substring (e.g. 'Waist', 'Bust', 'Hips', 'Shoulders', 'Underbust', 'Hem') or index",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ring": { "type": "string", "description": "Ring label substring (e.g. 'Waist', 'Bust', 'Hips')" },
+                                "dz": { "type": "number", "description": "Raise (+cm) or lower (-cm)" },
+                                "scale_x": { "type": "number", "description": "Width scale (1.0 = unchanged, 0.88 = cinch narrower)" },
+                                "scale_y_front": { "type": "number", "description": "Front (+Y) depth scale (bust / belly)" },
+                                "scale_y_back": { "type": "number", "description": "Back (-Y) depth scale (lower back / over-butt)" }
+                            }
+                        }
+                    },
+                    "skin_stop": { "type": "boolean", "description": "Hard-clamp outside body skin (default true)" },
+                    "clearance_cm": { "type": "number", "description": "Skin clearance in cm (default 0.55)" }
+                },
+                "required": ["rings"]
+            }
+        },
+        {
+            "name": "studio_screenshot",
+            "description": "Render crisp offscreen wgpu PNG screenshot(s) of the current 3D Studio scene (character + fitted armor) from any view preset (front, back, 3q_front, 3q_back, side, left, right, bust, waist, hips, back_waist, full) for direct visual inspection!",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "view": { "type": "string", "description": "Single camera preset (default 'front')" },
+                    "views": { "type": "array", "items": { "type": "string" }, "description": "Optional list of multiple views to render at once (e.g. ['front','back','3q_back','side'])" },
+                    "out_dir": { "type": "string", "description": "Optional destination directory (defaults to AppData screenshots/)" },
+                    "width": { "type": "integer", "description": "Image width px (default 720)" },
+                    "height": { "type": "integer", "description": "Image height px (default 960)" },
+                    "red_skin": { "type": "boolean", "description": "Tint body skin bright red to highlight any clipping (default false)" }
                 }
             }
         }
@@ -821,6 +863,77 @@ impl HeadlessSession {
                 c.workspace.evaluate(jbm_f, &self.sliders, true);
                 let state = self.execute_tool("studio_get_state", json!({}))?;
                 Ok(json!({ "moved_verts": moved, "state": state }))
+            }
+            "studio_cage_deform" => {
+                let body_opt = self.active_body().cloned();
+                let jbm_f = self.jbm_f();
+                let skin_stop = args["skin_stop"].as_bool().unwrap_or(true);
+                let clr = args["clearance_cm"].as_f64().unwrap_or(0.55) as f32;
+                let c = self.armor_set.active_mut().ok_or("No active piece")?;
+                let mut cage = BodyCage::fit_to_workspace(c.id, &c.workspace, "neutral");
+                if let Some(arr) = args["rings"].as_array() {
+                    for item in arr {
+                        let q = item["ring"].as_str().unwrap_or("").to_ascii_lowercase();
+                        for r in &mut cage.rings {
+                            if !q.is_empty() && r.label.to_ascii_lowercase().contains(&q) {
+                                if let Some(v) = item["dz"].as_f64() { r.dz = v as f32; }
+                                if let Some(v) = item["scale_x"].as_f64() { r.scale_x = (v as f32).clamp(0.4, 2.0); }
+                                if let Some(v) = item["scale_y_front"].as_f64() { r.scale_y_front = (v as f32).clamp(0.4, 2.0); }
+                                if let Some(v) = item["scale_y_back"].as_f64() { r.scale_y_back = (v as f32).clamp(0.4, 2.0); }
+                            }
+                        }
+                    }
+                }
+                c.workspace.push_undo();
+                cage.apply_to_workspace(&mut c.workspace, body_opt.as_ref(), "neutral", skin_stop, clr);
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                self.execute_tool("studio_get_state", json!({}))
+            }
+            "studio_screenshot" => {
+                let views: Vec<String> = if let Some(arr) = args["views"].as_array() {
+                    arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()
+                } else {
+                    vec![args["view"].as_str().unwrap_or("front").to_string()]
+                };
+                let w = args["width"].as_u64().unwrap_or(720) as u32;
+                let h = args["height"].as_u64().unwrap_or(960) as u32;
+                let red_skin = args["red_skin"].as_bool().unwrap_or(false);
+                let out_dir = args["out_dir"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| updater::app_data_dir().join("screenshots"));
+                let mut render_meshes = Vec::new();
+                if let Some(b) = self.active_body() {
+                    render_meshes.push(Arc::new(build_render_input("body", b, None, true, false, true, red_skin, false, [0.0; 4], false)));
+                }
+                if let Some(hd) = self.active_head() {
+                    render_meshes.push(Arc::new(build_render_input("head", hd, None, true, false, true, red_skin, false, [0.0; 4], false)));
+                }
+                for (ci, comp) in self.armor_set.components.iter().enumerate() {
+                    if !comp.visible { continue; }
+                    render_meshes.push(Arc::new(build_render_input(
+                        &format!("c_{}", comp.id),
+                        &comp.workspace.mesh,
+                        Some(&comp.workspace.config.material_slots),
+                        false,
+                        self.armor_set.active_idx == Some(ci),
+                        true,
+                        false,
+                        false,
+                        [0.0; 4],
+                        false,
+                    )));
+                }
+                let mut saved = Vec::new();
+                for v in &views {
+                    let mut cam = Camera::default();
+                    cam.frame(v);
+                    let clean_v: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                    let p = out_dir.join(format!("studio_{clean_v}.png"));
+                    render_offscreen_png_headless(w, h, cam, StudioLighting::default(), true, &render_meshes, &p)?;
+                    saved.push(json!({ "view": v, "path": p.display().to_string() }));
+                }
+                Ok(json!({ "screenshots": saved }))
             }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }

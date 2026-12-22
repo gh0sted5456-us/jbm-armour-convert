@@ -5,6 +5,7 @@ use crate::animation::{
 };
 use crate::armor_set::{ArmorSet, BodyAnchor, detect_set_name};
 use crate::bvh::RayHit;
+use crate::cage::BodyCage;
 use crate::cmd_console::{self, StudioCommand};
 use crate::conversion::{self, Input};
 use crate::io_fbx;
@@ -17,7 +18,7 @@ use crate::mesh::{ArmorWorkspace, Mesh3D, SculptMode, brush_falloff, parse_jbm3}
 use crate::project::{ProjectCaptureState, StudioProject};
 use crate::renderer::{
     Camera, LightPreset, RenderMeshInput, StudioGpuState, StudioLighting, ViewportCallback,
-    build_render_input,
+    build_render_input, render_offscreen_png_with_device,
 };
 use crate::runtime;
 use crate::scripting::{self, FitScript};
@@ -197,6 +198,13 @@ pub struct StudioApp {
     magnet_snap: bool,
     hover_armor_idx: Option<usize>,
 
+    // Interactive 3D Body-Zone Control Cage (L) & Live Offscreen wgpu Handles for Visual MCP
+    active_cage: Option<BodyCage>,
+    cage_active_ring: usize,
+    cage_dragging: Option<(usize, usize)>,
+    wgpu_device: Option<wgpu::Device>,
+    wgpu_queue: Option<wgpu::Queue>,
+
     // Full Lossless Project Save (.jbmproj) & Interactive Studio Cmd> Command Line
     current_project_path: Option<PathBuf>,
     show_cmd_bar: bool,
@@ -271,9 +279,13 @@ pub struct StudioApp {
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, queued: Vec<PathBuf>) -> Self {
         apply_dragonwilds_theme(&cc.egui_ctx);
+        let mut wgpu_device = None;
+        let mut wgpu_queue = None;
         if let Some(wgpu_state) = cc.wgpu_render_state.as_ref() {
             let gpu = StudioGpuState::new(&wgpu_state.device, &wgpu_state.queue, wgpu_state.target_format);
             wgpu_state.renderer.write().callback_resources.insert(gpu);
+            wgpu_device = Some(wgpu_state.device.clone());
+            wgpu_queue = Some(wgpu_state.queue.clone());
         }
         let config = updater::load_config();
         let vanilla_catalog = jbm_morphs::load_vanilla_armor_catalog(&updater::jbm_data_dir(), &root);
@@ -355,6 +367,11 @@ impl StudioApp {
             move_whole_set: false,
             magnet_snap: false,
             hover_armor_idx: None,
+            active_cage: None,
+            cage_active_ring: 0,
+            cage_dragging: None,
+            wgpu_device,
+            wgpu_queue,
             current_project_path: None,
             show_cmd_bar: true,
             cmd_input: String::new(),
@@ -1124,7 +1141,182 @@ impl StudioApp {
                 let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
                 Ok(json!({ "message": msg, "state": state }))
             }
+            "studio_cage_deform" => {
+                if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }
+                let body_opt = self.active_body().cloned();
+                let jbm_f = self.body_mode.is_jbm_f();
+                let skin_stop = args["skin_stop"].as_bool().unwrap_or(self.skin_stop_clamp);
+                let clr = args["clearance_cm"].as_f64().unwrap_or(self.form_clearance_cm as f64) as f32;
+                let target = self.edit_target.clone();
+                let c = self.armor_set.active_mut().ok_or("No active piece")?;
+                let mut cage = BodyCage::fit_to_workspace(c.id, &c.workspace, &target);
+                if let Some(arr) = args["rings"].as_array() {
+                    for item in arr {
+                        let q = item["ring"].as_str().unwrap_or("").to_ascii_lowercase();
+                        for r in &mut cage.rings {
+                            if !q.is_empty() && r.label.to_ascii_lowercase().contains(&q) {
+                                if let Some(v) = item["dz"].as_f64() { r.dz = v as f32; }
+                                if let Some(v) = item["scale_x"].as_f64() { r.scale_x = (v as f32).clamp(0.4, 2.0); }
+                                if let Some(v) = item["scale_y_front"].as_f64() { r.scale_y_front = (v as f32).clamp(0.4, 2.0); }
+                                if let Some(v) = item["scale_y_back"].as_f64() { r.scale_y_back = (v as f32).clamp(0.4, 2.0); }
+                            }
+                        }
+                    }
+                }
+                c.workspace.push_undo();
+                cage.apply_to_workspace(&mut c.workspace, body_opt.as_ref(), &target, skin_stop, clr);
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                self.active_cage = None;
+                self.measure_active_diagnostics();
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
+            }
+            "studio_screenshot" => {
+                let views: Vec<String> = if let Some(arr) = args["views"].as_array() {
+                    arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()
+                } else {
+                    vec![args["view"].as_str().unwrap_or("front").to_string()]
+                };
+                let w = args["width"].as_u64().unwrap_or(720) as u32;
+                let h = args["height"].as_u64().unwrap_or(960) as u32;
+                let red_skin = args["red_skin"].as_bool().unwrap_or(false);
+                let out_dir = args["out_dir"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| updater::app_data_dir().join("screenshots"));
+                let saved = self.render_studio_screenshots(&views, &out_dir, w, h, red_skin)?;
+                Ok(json!({ "screenshots": saved }))
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
+        }
+    }
+
+    fn render_studio_screenshots(
+        &self,
+        views: &[String],
+        out_dir: &Path,
+        width: u32,
+        height: u32,
+        red_skin: bool,
+    ) -> Result<Vec<Value>, String> {
+        let (Some(dev), Some(q)) = (&self.wgpu_device, &self.wgpu_queue) else {
+            return Err("Live wgpu device not initialized".into());
+        };
+        let mut render_meshes = Vec::new();
+        if self.show_body {
+            if let Some(b) = self.active_body() {
+                render_meshes.push(Arc::new(build_render_input("body", b, None, true, false, self.textured, red_skin || self.clip_tint, false, [0.0; 4], false)));
+            }
+        }
+        if self.show_head {
+            if let Some(h) = self.active_head() {
+                render_meshes.push(Arc::new(build_render_input("head", h, None, true, false, self.textured, red_skin || self.clip_tint, false, [0.0; 4], false)));
+            }
+        }
+        if self.show_armor {
+            for (ci, comp) in self.armor_set.components.iter().enumerate() {
+                if !comp.visible { continue; }
+                let hl = if self.show_highlight && comp.highlight_enabled {
+                    [comp.highlight_color[0], comp.highlight_color[1], comp.highlight_color[2], self.highlight_strength]
+                } else {
+                    [0.0; 4]
+                };
+                render_meshes.push(Arc::new(build_render_input(
+                    &format!("comp_{}", comp.id),
+                    &comp.workspace.mesh,
+                    Some(&comp.workspace.config.material_slots),
+                    false,
+                    self.armor_set.active_idx == Some(ci),
+                    self.textured,
+                    false,
+                    self.wireframe,
+                    hl,
+                    self.show_stretch_map,
+                )));
+            }
+        }
+        let mut saved = Vec::new();
+        for v in views {
+            let mut cam = Camera::default();
+            cam.frame(v);
+            let clean_v: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            let p = out_dir.join(format!("studio_{clean_v}.png"));
+            render_offscreen_png_with_device(dev, q, width, height, cam, self.lighting, self.show_outline, &render_meshes, &p)?;
+            saved.push(json!({ "view": v, "path": p.display().to_string() }));
+        }
+        Ok(saved)
+    }
+
+    fn ensure_active_cage(&mut self) {
+        let Some(comp) = self.armor_set.active() else {
+            self.active_cage = None;
+            return;
+        };
+        let needs_new = match self.active_cage.as_ref() {
+            Some(c) => c.comp_id != comp.id || c.snap_pos.len() != comp.workspace.mesh.working_pos.len(),
+            None => true,
+        };
+        if needs_new {
+            let cage = BodyCage::fit_to_workspace(comp.id, &comp.workspace, &self.edit_target);
+            self.cage_active_ring = cage.rings.len() / 2;
+            self.active_cage = Some(cage);
+        }
+    }
+
+    fn apply_active_cage_live(&mut self, rebuild_bvh: bool) {
+        let Some(cage) = self.active_cage.clone() else { return; };
+        let anchor = self.armor_set.active().map(|c| c.anchor).unwrap_or(BodyAnchor::Torso);
+        let ref_body = if anchor == BodyAnchor::Head {
+            self.active_head().or_else(|| self.active_body()).cloned()
+        } else {
+            self.active_body().cloned()
+        };
+        let target = self.edit_target.clone();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let ss = self.skin_stop_clamp;
+        let clr = self.form_clearance_cm;
+        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
+            cage.apply_to_workspace(ws, ref_body.as_ref(), &target, ss, clr);
+            ws.evaluate(jbm_f, &self.sliders, rebuild_bvh);
+        }
+        if rebuild_bvh {
+            self.measure_active_diagnostics();
+        }
+    }
+
+    fn draw_3d_cage(&self, painter: &egui::Painter, rect: egui::Rect) {
+        if self.sculpt_mode != SculptMode::Cage || !self.show_armor || self.active_anim_idx > 0 {
+            return;
+        }
+        let Some(cage) = self.active_cage.as_ref() else { return; };
+        let cp = painter.with_clip_rect(rect);
+        for (ri, ring) in cage.rings.iter().enumerate() {
+            let is_sel = ri == self.cage_active_ring;
+            let handles = ring.handle_positions();
+            // Label at right side of ring
+            if let Some(p_lbl) = self.world_to_screen(rect, handles[0]) {
+                cp.text(
+                    p_lbl + egui::vec2(10.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    &ring.label,
+                    egui::FontId::proportional(if is_sel { 11.5 } else { 10.2 }),
+                    if is_sel { GOLD } else { Color32::from_rgba_unmultiplied(165, 220, 232, 200) },
+                );
+            }
+            for (hi, &hp) in handles.iter().enumerate() {
+                let Some(sp) = self.world_to_screen(rect, hp) else { continue; };
+                let dragging_this = self.cage_dragging == Some((ri, hi));
+                let fill = if dragging_this {
+                    Color32::WHITE
+                } else if hi < 2 {
+                    if is_sel { GOLD } else { AQUA }
+                } else if hi == 2 {
+                    Color32::from_rgb(92, 232, 152) // Front +Y handle (Emerald)
+                } else {
+                    Color32::from_rgb(245, 134, 108) // Back -Y handle (Coral)
+                };
+                let r = if dragging_this { 7.5 } else if is_sel { 6.0 } else { 4.8 };
+                cp.circle(sp, r, fill, Stroke::new(1.5, Color32::from_rgb(12, 22, 34)));
+            }
         }
     }
 
@@ -1765,6 +1957,47 @@ impl StudioApp {
                 let ws = self.active_ws_mut().ok_or("No active piece.")?;
                 ws.clear_face_selection();
                 Ok("Cleared painted face selection.".into())
+            }
+            StudioCommand::PinRigid => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                let n = ws.pin_selected_as_rigid_prop();
+                if n == 0 {
+                    return Err("Paint or Shift+Click a pouch/buckle with PaintSel (B) first before pinning rigid!".into());
+                }
+                let msg = format!("Pinned {n} vertices as Rigid Prop (moves solidly with 0% squishing!).");
+                self.set_status(msg.clone(), false);
+                Ok(msg)
+            }
+            StudioCommand::ClearRigid => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                ws.clear_rigid_props();
+                Ok("Cleared all Rigid Prop pins.".into())
+            }
+            StudioCommand::ClearMask => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                ws.clear_mask();
+                Ok("Cleared Freeze Mask.".into())
+            }
+            StudioCommand::InvertMask => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                ws.invert_mask();
+                Ok("Inverted Freeze Mask.".into())
+            }
+            StudioCommand::BlurMask => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                ws.blur_mask();
+                Ok("Blurred/feathered Freeze Mask boundary.".into())
+            }
+            StudioCommand::Screenshot { view, path } => {
+                let dir = path
+                    .as_ref()
+                    .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| updater::app_data_dir().join("screenshots"));
+                let saved = self.render_studio_screenshots(&[view.clone()], &dir, 720, 960, false)?;
+                let out_p = saved.first().and_then(|v| v["path"].as_str()).unwrap_or("").to_string();
+                let msg = format!("Saved {view} screenshot -> {out_p}");
+                self.set_status(msg.clone(), false);
+                Ok(msg)
             }
             StudioCommand::SelectBand { z_min, z_max } => {
                 let ws = self.active_ws_mut().ok_or("No active piece.")?;
@@ -2763,9 +2996,14 @@ impl StudioApp {
             }
             return (lines, color);
         }
+        if self.sculpt_mode == SculptMode::Cage && self.show_armor {
+            if let Some(ref cage) = self.active_cage {
+                return (cage.build_ring_lines(), [0.40, 0.94, 0.88, 0.88]);
+            }
+        }
         if !matches!(
             self.sculpt_mode,
-            SculptMode::Orbit | SculptMode::MoveGizmo | SculptMode::RotateGizmo | SculptMode::ScaleGizmo
+            SculptMode::Orbit | SculptMode::MoveGizmo | SculptMode::RotateGizmo | SculptMode::ScaleGizmo | SculptMode::Cage
         ) && self.show_armor {
             if let Some(hit) = self.hover_hit {
                 let n = hit.normal;
@@ -2783,6 +3021,7 @@ impl StudioApp {
                 }
                 color = match self.sculpt_mode {
                     SculptMode::SelectFaces => [1.0, 0.80, 0.28, 0.95],
+                    SculptMode::Mask => [0.48, 0.56, 1.0, 0.95],
                     SculptMode::SkinClean => [0.35, 0.98, 0.72, 0.95],
                     SculptMode::SkinPush => [0.32, 0.84, 1.0, 0.95],
                     SculptMode::Shrink => [1.0, 0.58, 0.24, 0.95],
@@ -3419,9 +3658,13 @@ impl StudioApp {
                                 (SculptMode::MoveGizmo, "Move", "Move (W) — Click & drag ANY armor piece directly onto the body, or drag X/Y/Z arrows · Drag background to orbit"),
                                 (SculptMode::RotateGizmo, "Rotate", "Rotate (E) — Drag X/Y/Z rings or drag armor directly"),
                                 (SculptMode::ScaleGizmo, "Scale", "Scale (R) — Drag X/Y/Z cubes or center diamond"),
+                                (SculptMode::Cage, "3D Cage", "Interactive 3D Body-Zone Cage (L) — Drag Shoulders / Bust / Waist / Hips rings smoothly without breaking triangles or squishing pinned pouches!"),
                             ] {
                                 if ui.selectable_label(self.sculpt_mode == mode, RichText::new(label).size(11.0).strong()).on_hover_text(tip).clicked() {
                                     self.sculpt_mode = mode;
+                                    if mode == SculptMode::Cage {
+                                        self.ensure_active_cage();
+                                    }
                                 }
                             }
                             ui.separator();
@@ -3429,7 +3672,8 @@ impl StudioApp {
                                 (SculptMode::Shrink, "Shrink", "Shrink / Cinch Brush (K) — smoothly pulls loose waist/sleeves inward (seam-locked & Skin-Stop protected · Alt: Expand)"),
                                 (SculptMode::SkinClean, "SkinClean", "Skin-Safe Clean Brush (C) — smooths bumps & lifts clipping, NEVER rips seams or crosses skin!"),
                                 (SculptMode::SkinPush, "SkinPush", "Skin-Stop Push Brush (P) — pushes armor outward, or Alt-drag inward STOPPING DEAD at body skin!"),
-                                (SculptMode::SelectFaces, "PaintSel", "Smart Paint-Select Brush (B) — paint ANY region to smoothly Raise, Shrink, Taper, Delete, or Detach! · Shift+Click: Island · Alt: Erase"),
+                                (SculptMode::SelectFaces, "PaintSel", "Smart Paint-Select Brush (B) — paint ANY region to smoothly Raise, Shrink, Pin Rigid, Delete, or Detach! · Shift+Click: Island · Alt: Erase"),
+                                (SculptMode::Mask, "Mask", "Freeze Mask Brush (M) — paint dark mask over finished areas (breasts, shoulders, pouches) to lock them from edits · Shift+Click: Mask Island · Alt: Unmask"),
                                 (SculptMode::Grab, "Grab", "Local sculpt Grab brush (G) — pull soft regions (seam-locked & protected by Skin Stop)"),
                                 (SculptMode::FormShape, "Form", "Form Shape brush (F) — paint to seat armor snugly onto body (Alt: loosen)"),
                                 (SculptMode::RestoreDetails, "Restore", "Restore Details brush (D) — restore crisp armor relief (Alt: erase sculpt)"),
@@ -3471,7 +3715,10 @@ impl StudioApp {
                         });
                     });
 
-                // Contextual 1-line Brush Bar whenever a Paint / Skin-Safe / Sculpt brush is active!
+                // Contextual 1-line Bar for 3D Cage OR Paint / Mask / Skin-Safe / Sculpt brushes!
+                if self.sculpt_mode == SculptMode::Cage {
+                    self.ensure_active_cage();
+                }
                 let is_brush_mode = !matches!(
                     self.sculpt_mode,
                     SculptMode::Orbit | SculptMode::MoveGizmo | SculptMode::RotateGizmo | SculptMode::ScaleGizmo
@@ -3485,9 +3732,68 @@ impl StudioApp {
                         .inner_margin(Margin::symmetric(9, 4))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().slider_width = 66.0;
-                                if self.sculpt_mode == SculptMode::SelectFaces {
+                                ui.spacing_mut().slider_width = 64.0;
+                                if self.sculpt_mode == SculptMode::Cage {
+                                    let mut cage_changed = false;
+                                    let mut do_reset = false;
+                                    let mut do_commit = false;
+                                    if let Some(ref mut cage) = self.active_cage {
+                                        ui.label(RichText::new("3D CAGE:").size(10.8).strong().color(AQUA));
+                                        for (ri, r) in cage.rings.iter().enumerate() {
+                                            let lbl = if r.is_modified() { format!("{}*", r.label) } else { r.label.clone() };
+                                            if ui.selectable_label(self.cage_active_ring == ri, RichText::new(lbl).size(10.4)).clicked() {
+                                                self.cage_active_ring = ri;
+                                            }
+                                        }
+                                        if let Some(r) = cage.rings.get_mut(self.cage_active_ring) {
+                                            ui.separator();
+                                            cage_changed |= ui.add(egui::Slider::new(&mut r.dz, -25.0..=25.0).text("Raise Z").fixed_decimals(1)).changed();
+                                            cage_changed |= ui.add(egui::Slider::new(&mut r.scale_x, 0.55..=1.60).text("Width").fixed_decimals(2)).changed();
+                                            cage_changed |= ui.add(egui::Slider::new(&mut r.scale_y_front, 0.55..=1.60).text("Front").fixed_decimals(2)).changed();
+                                            cage_changed |= ui.add(egui::Slider::new(&mut r.scale_y_back, 0.55..=1.60).text("Back").fixed_decimals(2)).changed();
+                                        }
+                                        let stop_col = if self.skin_stop_clamp { Color32::from_rgb(92, 232, 148) } else { MUTED };
+                                        if ui.checkbox(&mut self.skin_stop_clamp, RichText::new("Skin Stop").size(10.6).strong().color(stop_col)).changed() {
+                                            cage_changed = true;
+                                        }
+                                        if cage.has_edits() && ui.add(egui::Button::new(RichText::new("Apply").size(10.6).strong().color(Color32::WHITE)).fill(PRIMARY_FILL)).clicked() {
+                                            do_commit = true;
+                                        }
+                                        if cage.has_edits() && ui.small_button("Reset").clicked() {
+                                            do_reset = true;
+                                        }
+                                    }
+                                    if do_reset {
+                                        if let Some(ref mut cage) = self.active_cage { cage.reset_all(); }
+                                        self.apply_active_cage_live(true);
+                                    } else if do_commit {
+                                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) { ws.push_undo(); }
+                                        self.apply_active_cage_live(true);
+                                        self.active_cage = None;
+                                        self.ensure_active_cage();
+                                        self.set_status("Applied 3D Cage deformation cleanly (undoable with Ctrl+Z).", false);
+                                    } else if cage_changed {
+                                        self.apply_active_cage_live(false);
+                                    }
+                                } else if self.sculpt_mode == SculptMode::Mask {
+                                    let m_n = self.active_ws().map(|w| w.mesh.masked_vert_count()).unwrap_or(0);
+                                    ui.label(RichText::new(format!("FREEZE MASK ({m_n} verts):")).size(10.8).strong().color(Color32::from_rgb(138, 162, 255)));
+                                    ui.add(egui::Slider::new(&mut self.brush_radius, 1.5..=25.0).text("Size").fixed_decimals(1));
+                                    ui.add(egui::Slider::new(&mut self.brush_strength, 0.10..=1.0).text("Str").fixed_decimals(2));
+                                    ui.checkbox(&mut self.symmetry_x, RichText::new("Sym X").size(10.6));
+                                    ui.separator();
+                                    if ui.add_enabled(m_n > 0, egui::Button::new(RichText::new("Blur Edge").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::BlurMask);
+                                    }
+                                    if ui.small_button("Invert").clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::InvertMask);
+                                    }
+                                    if ui.add_enabled(m_n > 0, egui::Button::new(RichText::new("Clear Mask").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::ClearMask);
+                                    }
+                                } else if self.sculpt_mode == SculptMode::SelectFaces {
                                     let sel_n = self.active_ws().map(|w| w.mesh.selected_tri_count()).unwrap_or(0);
+                                    let rigid_n = self.active_ws().map(|w| w.mesh.rigid_props.len()).unwrap_or(0);
                                     ui.label(RichText::new(format!("PAINT SELECT ({sel_n} tris):")).size(10.8).strong().color(GOLD));
                                     ui.add(egui::Slider::new(&mut self.brush_radius, 1.5..=25.0).text("Size").fixed_decimals(1));
                                     ui.checkbox(&mut self.smart_select_normal, RichText::new("Smart Normal").size(10.6))
@@ -3496,8 +3802,14 @@ impl StudioApp {
                                         .on_hover_text("Restrict brush painting to triangles with the same material/dye slot");
                                     ui.checkbox(&mut self.symmetry_x, RichText::new("Sym X").size(10.6));
                                     ui.separator();
-                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Delete Sel").size(10.6))).clicked() {
-                                        let _ = self.run_studio_command(StudioCommand::DeleteSelected);
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Pin Rigid").size(10.6).strong().color(Color32::WHITE)).fill(Color32::from_rgb(24, 128, 92)))
+                                        .on_hover_text("Lock painted hip pouches, belt buckles, or ornaments as a Rigid 3D Prop so they NEVER squish or warp during fitting!")
+                                        .clicked()
+                                    {
+                                        let _ = self.run_studio_command(StudioCommand::PinRigid);
+                                    }
+                                    if rigid_n > 0 && ui.small_button(format!("Unpin ({rigid_n})")).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::ClearRigid);
                                     }
                                     if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Detach Piece").size(10.6).strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
                                         .on_hover_text("Extract painted faces into a brand-new standalone selectable armor piece!")
@@ -3506,6 +3818,9 @@ impl StudioApp {
                                         if let Err(e) = self.detach_selected_piece(None) {
                                             self.set_status(e, true);
                                         }
+                                    }
+                                    if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Delete Sel").size(10.6))).clicked() {
+                                        let _ = self.run_studio_command(StudioCommand::DeleteSelected);
                                     }
                                     if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Keep Only").size(10.6))).clicked() {
                                         let _ = self.run_studio_command(StudioCommand::KeepSelected);
@@ -3697,8 +4012,9 @@ impl StudioApp {
                     self.draw_skeleton_overlay(&ctx, ui.painter(), rect);
                 }
 
-                // Draw crisp anti-aliased 3D Move / Rotate / Scale Transform Gizmo over the viewport!
+                // Draw crisp anti-aliased 3D Move / Rotate / Scale Transform Gizmo + 3D Control Cage Handles!
                 self.draw_3d_gizmo(ui.painter(), rect);
+                self.draw_3d_cage(ui.painter(), rect);
 
                 // Floating Viewport HUD Pills (Top-Left: Active Tool & Piece · Top-Right: Live Fit & Clipping Badge)
                 if let Some(comp) = self.armor_set.active() {
@@ -3712,6 +4028,8 @@ impl StudioApp {
                         SculptMode::SkinPush => "SkinPush (P) · Alt: To Skin",
                         SculptMode::Shrink => "Shrink / Cinch (K) · Alt: Expand",
                         SculptMode::SelectFaces => "Smart PaintSel (B)",
+                        SculptMode::Mask => "Freeze Mask (M) · Alt: Unmask",
+                        SculptMode::Cage => "3D Body Cage (L) · Drag Handles",
                         SculptMode::Grab => if self.skin_stop_clamp { "Grab (G) · Skin Stop" } else { "Grab (G)" },
                         SculptMode::FormShape => "Form Shape (F)",
                         SculptMode::RestoreDetails => "Restore Details (D)",
@@ -3785,7 +4103,9 @@ impl StudioApp {
                         SculptMode::SkinClean => "Skin-Safe Clean (C): Paint to smooth bumps & lift clipping · Seam-locked, NEVER rips or crosses skin · [ / ]: Size",
                         SculptMode::SkinPush => "Skin-Stop Push (P): Paint to push outward · Alt+Paint: Push inward STOPPING DEAD at body skin! · [ / ]: Size",
                         SculptMode::Shrink => "Shrink / Cinch Brush (K): Paint waist/sleeves to smoothly shrink inward (stops at skin, zero cracks) · Alt: Expand · [ / ]: Size",
-                        SculptMode::SelectFaces => "Smart Paint-Select (B): Drag to paint faces · Shift+Click: Select Whole Island · Alt+Paint: Erase · Detach or Delete in Brush Bar!",
+                        SculptMode::SelectFaces => "Smart Paint-Select (B): Drag to paint faces · Shift+Click: Whole Island · Pin Rigid locks hip pouches/buckles!",
+                        SculptMode::Mask => "Freeze Mask (M): Paint dark mask to lock finished breasts/shoulders/pouches · Shift+Click: Mask Island · Alt: Unmask",
+                        SculptMode::Cage => "3D Body Cage (L): Drag Gold/Aqua side dots Up/Down (Raise) & Left/Right (Width) · Green = Front · Coral = Back · Drag bg: Orbit",
                         SculptMode::FormShape => "Form Shape Brush (F): Paint to conform armor onto body · Alt: Loosen · [ / ]: Brush Size",
                         SculptMode::RestoreDetails => "Restore Details Brush (D): Paint to restore crisp armor relief · Alt: Erase Sculpt · [ / ]: Brush Size",
                         _ => "Click any piece to select · W/E/R: Move/Rotate/Scale · C/P/B: SkinClean/SkinPush/PaintSel · /: Cmd> · Ctrl+S: Save",
@@ -4290,6 +4610,8 @@ impl StudioApp {
                 if i.key_pressed(egui::Key::P) { self.sculpt_mode = SculptMode::SkinPush; }
                 if i.key_pressed(egui::Key::K) { self.sculpt_mode = SculptMode::Shrink; }
                 if i.key_pressed(egui::Key::B) { self.sculpt_mode = SculptMode::SelectFaces; }
+                if i.key_pressed(egui::Key::M) { self.sculpt_mode = SculptMode::Mask; }
+                if i.key_pressed(egui::Key::L) { self.sculpt_mode = SculptMode::Cage; }
                 if i.key_pressed(egui::Key::G) { self.sculpt_mode = SculptMode::Grab; }
                 if i.key_pressed(egui::Key::F) { self.sculpt_mode = SculptMode::FormShape; }
                 if i.key_pressed(egui::Key::D) { self.sculpt_mode = SculptMode::RestoreDetails; }
@@ -4554,26 +4876,104 @@ impl StudioApp {
             self.hover_hit = None;
         }
 
-        // Smart Paint-Select: Shift+Click flood-selects an entire connected island (belt, buckle, pauldron, strap)!
-        if self.sculpt_mode == SculptMode::SelectFaces
+        // Interactive 3D Body-Zone Control Cage handle dragging (L)
+        if self.sculpt_mode == SculptMode::Cage && self.show_armor && self.active_anim_idx == 0 {
+            self.hover_hit = None;
+            let hovered_ptr = pointer_pos.filter(|p| rect.contains(*p));
+            let primary_down = resp.dragged_by(egui::PointerButton::Primary)
+                || (resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down()));
+            if primary_down && !shift {
+                if self.cage_dragging.is_none() && !self.gizmo_dragging_orbit {
+                    let mut hit_handle: Option<(usize, usize)> = None;
+                    if let (Some(p), Some(cage)) = (hovered_ptr, self.active_cage.as_ref()) {
+                        let mut best_d = 15.0f32;
+                        for (ri, r) in cage.rings.iter().enumerate() {
+                            for (hi, &hp) in r.handle_positions().iter().enumerate() {
+                                if let Some(sp) = self.world_to_screen(rect, hp) {
+                                    let d = sp.distance(p);
+                                    if d < best_d {
+                                        best_d = d;
+                                        hit_handle = Some((ri, hi));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ri, hi)) = hit_handle {
+                        self.cage_active_ring = ri;
+                        self.cage_dragging = Some((ri, hi));
+                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
+                            ws.push_undo();
+                        }
+                    } else {
+                        self.gizmo_dragging_orbit = true;
+                    }
+                }
+                if self.gizmo_dragging_orbit {
+                    if delta.length_sq() > 0.0 {
+                        self.camera.yaw -= delta.x * 0.008;
+                        self.camera.pitch = (self.camera.pitch + delta.y * 0.008).clamp(-1.45, 1.45);
+                    }
+                    return;
+                }
+                if let Some((ri, hi)) = self.cage_dragging {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if delta.length_sq() > 0.0 {
+                        let px_cm = (self.camera.dist * 0.0011).clamp(0.08, 0.45);
+                        if let Some(cage) = self.active_cage.as_mut() {
+                            if let Some(r) = cage.rings.get_mut(ri) {
+                                r.dz = (r.dz - delta.y * px_cm).clamp(-25.0, 25.0);
+                                let sx_sign = if hi == 1 { -1.0 } else { 1.0 };
+                                match hi {
+                                    0 | 1 => r.scale_x = (r.scale_x + delta.x * sx_sign * 0.0045).clamp(0.55, 1.60),
+                                    2 => r.scale_y_front = (r.scale_y_front + delta.x * 0.0045).clamp(0.55, 1.60),
+                                    _ => r.scale_y_back = (r.scale_y_back - delta.x * 0.0045).clamp(0.55, 1.60),
+                                }
+                            }
+                        }
+                        self.apply_active_cage_live(false);
+                    }
+                }
+            } else {
+                if self.cage_dragging.is_some() {
+                    self.cage_dragging = None;
+                    self.apply_active_cage_live(true);
+                }
+                self.gizmo_dragging_orbit = false;
+            }
+            return;
+        }
+
+        // Smart Paint-Select / Freeze Mask: Shift+Click flood-selects or flood-masks an entire connected island!
+        if matches!(self.sculpt_mode, SculptMode::SelectFaces | SculptMode::Mask)
             && shift
             && resp.clicked_by(egui::PointerButton::Primary)
             && self.show_armor
             && self.active_anim_idx == 0
         {
             if let Some(hit) = self.hover_hit {
-                let res = self.armor_set.active_mut().map(|c| {
-                    let n = c.workspace.select_connected_island(hit.tri_idx, !alt);
-                    (n, c.workspace.mesh.selected_tri_count())
-                });
-                if let Some((n, total)) = res {
-                    self.set_status(
-                        format!(
-                            "{} connected island ({n} tris · {total} total selected).",
-                            if alt { "Deselected" } else { "Selected" }
-                        ),
-                        false,
-                    );
+                if self.sculpt_mode == SculptMode::Mask {
+                    let res = self.armor_set.active_mut().map(|c| {
+                        let n = c.workspace.mask_connected_island(hit.tri_idx, !alt);
+                        (n, c.workspace.mesh.masked_vert_count())
+                    });
+                    if let Some((n, total)) = res {
+                        self.set_status(format!("{} island ({n} verts · {total} masked).", if alt { "Unmasked" } else { "Masked" }), false);
+                    }
+                } else {
+                    let res = self.armor_set.active_mut().map(|c| {
+                        let n = c.workspace.select_connected_island(hit.tri_idx, !alt);
+                        (n, c.workspace.mesh.selected_tri_count())
+                    });
+                    if let Some((n, total)) = res {
+                        self.set_status(
+                            format!(
+                                "{} connected island ({n} tris · {total} total selected).",
+                                if alt { "Deselected" } else { "Selected" }
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
             return;
@@ -4588,7 +4988,7 @@ impl StudioApp {
                     if let Some(hit) = self.hover_hit {
                         self.sculpt_stroke_active = true;
                         if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
-                            if self.sculpt_mode != SculptMode::SelectFaces {
+                            if !matches!(self.sculpt_mode, SculptMode::SelectFaces | SculptMode::Mask) {
                                 ws.push_undo();
                             }
                             if self.sculpt_mode == SculptMode::Grab {
@@ -4597,11 +4997,13 @@ impl StudioApp {
                                 let mut mirror = Vec::new();
                                 let mir = Vec3::new(-hit.pos.x, hit.pos.y, hit.pos.z);
                                 for (i, &p) in ws.mesh.working_pos.iter().enumerate() {
+                                    let free_w = 1.0 - ws.mesh.masked_verts.get(i).copied().unwrap_or(0.0);
+                                    if free_w <= 1e-3 { continue; }
                                     let d2 = (p - hit.pos).len_sq();
-                                    if d2 < r2 { verts.push((i as u32, brush_falloff(d2.sqrt(), self.brush_radius))); }
+                                    if d2 < r2 { verts.push((i as u32, brush_falloff(d2.sqrt(), self.brush_radius) * free_w)); }
                                     if self.symmetry_x {
                                         let md2 = (p - mir).len_sq();
-                                        if md2 < r2 { mirror.push((i as u32, brush_falloff(md2.sqrt(), self.brush_radius))); }
+                                        if md2 < r2 { mirror.push((i as u32, brush_falloff(md2.sqrt(), self.brush_radius) * free_w)); }
                                     }
                                 }
                                 let (_, _, right, up) = self.camera.basis();
@@ -4698,6 +5100,10 @@ impl StudioApp {
                                 ws.evaluate(jbm_f, &self.sliders, false);
                             }
                         }
+                    }
+                } else if self.sculpt_mode == SculptMode::Mask {
+                    if let (Some(hit), Some(ws)) = (self.hover_hit, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
+                        ws.paint_mask_verts(hit.pos, self.brush_radius, !alt, self.brush_strength, self.symmetry_x);
                     }
                 } else if self.sculpt_mode == SculptMode::SelectFaces {
                     if let (Some(hit), Some(ws)) = (self.hover_hit, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
@@ -5241,9 +5647,11 @@ impl StudioApp {
         });
         ui.add_space(4.0);
 
-        ui.label(RichText::new("SKIN-SAFE & SMART PAINT BRUSHES").color(GOLD).size(11.5).strong());
+        ui.label(RichText::new("SKIN-SAFE, CAGE & SMART PAINT BRUSHES").color(GOLD).size(11.5).strong());
         ui.horizontal_wrapped(|ui| {
             for (m, label) in [
+                (SculptMode::Cage, "3D Body Cage (L)"),
+                (SculptMode::Mask, "Freeze Mask (M)"),
                 (SculptMode::Shrink, "Shrink / Cinch (K)"),
                 (SculptMode::SkinClean, "Skin Clean (C)"),
                 (SculptMode::SkinPush, "Skin Push (P)"),
@@ -5257,6 +5665,9 @@ impl StudioApp {
             ] {
                 if ui.selectable_label(self.sculpt_mode == m, label).clicked() {
                     self.sculpt_mode = m;
+                    if m == SculptMode::Cage {
+                        self.ensure_active_cage();
+                    }
                 }
             }
         });
@@ -5319,10 +5730,12 @@ impl StudioApp {
             let can_redo = self.active_ws().is_some_and(|w| !w.redo.is_empty());
             if ui.add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)")).clicked() {
                 if let Some(ws) = self.active_ws_mut() { ws.do_undo(); }
+                self.active_cage = None;
                 self.refresh_armor_deform(true);
             }
             if ui.add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)")).clicked() {
                 if let Some(ws) = self.active_ws_mut() { ws.do_redo(); }
+                self.active_cage = None;
                 self.refresh_armor_deform(true);
             }
         });
@@ -5334,6 +5747,7 @@ impl StudioApp {
                     if target == "neutral" { ws.neutral = Default::default(); }
                     else { ws.morph_edits.remove(&target); }
                 }
+                self.active_cage = None;
                 self.refresh_armor_deform(true);
             }
             if ui.button("Reset All Edits").clicked() {
@@ -5343,6 +5757,7 @@ impl StudioApp {
                     ws.morph_edits.clear();
                     ws.mesh.deleted_tris.fill(false);
                 }
+                self.active_cage = None;
                 self.refresh_armor_deform(true);
             }
         });

@@ -95,6 +95,8 @@ pub struct Mesh3D {
     pub working_norm: Vec<Vec3>,
     pub deleted_tris: Vec<bool>,
     pub selected_tris: Vec<bool>,
+    pub masked_verts: Vec<f32>,
+    pub rigid_props: Vec<Vec<u32>>,
     pub bounds: Aabb,
     pub center: Vec3,
     pub neighbors: Option<Vec<Vec<u32>>>,
@@ -150,6 +152,8 @@ impl Mesh3D {
             morph_index,
             deleted_tris: vec![false; nt],
             selected_tris: vec![false; nt],
+            masked_verts: vec![0.0; nv],
+            rigid_props: Vec::new(),
             bounds,
             center,
             neighbors: None,
@@ -167,6 +171,43 @@ impl Mesh3D {
 
     pub fn selected_tri_count(&self) -> usize {
         self.selected_tris.iter().enumerate().filter(|&(i, &s)| s && !self.deleted_tris[i]).count()
+    }
+
+    /// Enforces Rigid-Prop preservation on any pinned 3D accessories (hip pouches, buckles,
+    /// daggers, brooches): each pinned group translates rigidly by its average attachment shift
+    /// so protruding 3D pouches NEVER squish, flatten, or lose structure during fitting!
+    pub fn enforce_rigid_props(&self, start_pos: &[Vec3], target_pos: &mut [Vec3]) {
+        for grp in &self.rigid_props {
+            if grp.is_empty() {
+                continue;
+            }
+            let mut sum_delta = Vec3::ZERO;
+            let mut n = 0.0f32;
+            for &vi in grp {
+                let idx = vi as usize;
+                if let (Some(&s), Some(&t)) = (start_pos.get(idx), target_pos.get(idx)) {
+                    sum_delta += t - s;
+                    n += 1.0;
+                }
+            }
+            if n > 0.0 {
+                let avg_delta = sum_delta / n;
+                for &vi in grp {
+                    let idx = vi as usize;
+                    if let (Some(&s), Some(t)) = (start_pos.get(idx), target_pos.get_mut(idx)) {
+                        *t = s + avg_delta;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_vert_rigid(&self, vi: u32) -> bool {
+        self.rigid_props.iter().any(|g| g.contains(&vi))
+    }
+
+    pub fn masked_vert_count(&self) -> usize {
+        self.masked_verts.iter().filter(|&&m| m > 0.05).count()
     }
 
     pub fn rebuild_bvh(&mut self) {
@@ -469,6 +510,8 @@ impl Mesh3D {
         self.morphs = new_morphs;
         self.deleted_tris = vec![false; new_nt];
         self.selected_tris = vec![false; new_nt];
+        self.masked_verts = vec![0.0; self.base_pos.len()];
+        self.rigid_props.clear();
         self.base_norm = compute_smooth_normals(&self.base_pos, &self.indices, None);
         self.working_norm = compute_smooth_normals(&self.working_pos, &self.indices, None);
         self.neighbors = None;
@@ -730,6 +773,8 @@ impl Mesh3D {
         self.tri_materials = best_tmat;
         self.deleted_tris = vec![false; nt];
         self.selected_tris = vec![false; nt];
+        self.masked_verts = vec![0.0; self.base_pos.len()];
+        self.rigid_props.clear();
         self.working_pos = self.base_pos.clone();
         self.working_norm = self.base_norm.clone();
         self.morphs.clear();
@@ -1287,6 +1332,11 @@ impl ArmorWorkspace {
                 if w <= 1e-4 {
                     return None;
                 }
+                let free_w = 1.0 - self.mesh.masked_verts.get(i).copied().unwrap_or(0.0);
+                if free_w <= 1e-3 {
+                    return None;
+                }
+                let w = w * free_w;
                 let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, p)?;
                 let ia = body.indices[hit.tri_idx * 3] as usize;
                 let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
@@ -1440,11 +1490,13 @@ impl ArmorWorkspace {
         count
     }
 
-    /// Strips hidden inward-facing interior lining triangles from double-walled `_hollow_` Meshy
-    /// meshes (triangles whose face normal points directly into the character body within 10 cm).
-    /// Undoable! Cuts polycount and stops hidden inner walls from poking through belts & outer armor!
+    /// Ray-Verified Smart `Strip Inner Wall`:
+    /// Removes ONLY thin double-walled hollow interior linings (inward-facing triangles within 5.5 cm
+    /// of the body whose outward normal ray hits an outward-facing outer armor wall within 0.04..2.0 cm).
+    /// Protruding 3D hip pouches, belt buckles, and open hems are 100% preserved! Undoable!
     pub fn strip_inner_hollow_wall(&mut self, body: &Mesh3D) -> usize {
         let Some(body_bvh) = body.bvh.as_ref() else { return 0; };
+        let Some(armor_bvh) = self.mesh.bvh.as_ref() else { return 0; };
         let nt = self.mesh.indices.len() / 3;
         let to_hide: Vec<usize> = (0..nt)
             .into_par_iter()
@@ -1453,17 +1505,28 @@ impl ArmorWorkspace {
                 let ia = self.mesh.indices[t * 3] as usize;
                 let ib = self.mesh.indices[t * 3 + 1] as usize;
                 let ic = self.mesh.indices[t * 3 + 2] as usize;
+                // Never touch vertices pinned as a rigid 3D prop (hip pouches, buckles, etc.)!
+                if self.mesh.is_vert_rigid(ia as u32) || self.mesh.is_vert_rigid(ib as u32) || self.mesh.is_vert_rigid(ic as u32) {
+                    return None;
+                }
                 let pa = self.mesh.working_pos[ia];
                 let pb = self.mesh.working_pos[ib];
                 let pc = self.mesh.working_pos[ic];
                 let c = (pa + pb + pc) * (1.0 / 3.0);
                 let hit = body_bvh.nearest_surface(&body.working_pos, &body.indices, c)?;
-                if hit.dist_sq > 10.0 * 10.0 {
+                if hit.dist_sq > 5.5 * 5.5 {
                     return None;
                 }
                 let bn = interp_body_normal(body, hit.tri_idx, hit.bary);
                 let fnrm = (pc - pa).cross(pb - pa).normalize_or_zero();
-                if fnrm.len_sq() > 0.25 && fnrm.dot(bn) < -0.38 {
+                if fnrm.len_sq() < 0.25 || fnrm.dot(bn) > -0.38 {
+                    return None;
+                }
+                // Cast an outward ray along +bn against the armor's OWN BVH:
+                // Only strip if a thin outer armor shell covers this triangle within 0.04..2.0 cm!
+                let ray = crate::math::Ray { origin: c + bn * 0.04, dir: bn };
+                let outer = armor_bvh.raycast(&self.mesh.working_pos, &self.mesh.working_norm, &self.mesh.indices, ray)?;
+                if outer.tri_idx != t && outer.t <= 2.0 && outer.normal.dot(bn) > 0.18 {
                     Some(t)
                 } else {
                     None
@@ -1471,7 +1534,6 @@ impl ArmorWorkspace {
             })
             .collect();
         if to_hide.is_empty() || to_hide.len() * 10 >= self.mesh.active_tri_count() * 8 {
-            // Safety guard: never strip if >80% of mesh had inverted winding!
             return 0;
         }
         self.push_undo();
@@ -1482,6 +1544,139 @@ impl ArmorWorkspace {
         self.mesh.rebuild_bvh();
         self.mesh.gpu_version += 1;
         to_hide.len()
+    }
+
+    /// Paint or erase the ZBrush-style Freeze Mask (`masked_verts`: 1.0 = frozen, 0.0 = free).
+    pub fn paint_mask_verts(&mut self, center: Vec3, radius: f32, mask_on: bool, strength: f32, symmetry_x: bool) {
+        let nv = self.mesh.working_pos.len();
+        if self.mesh.masked_verts.len() != nv {
+            self.mesh.masked_verts.resize(nv, 0.0);
+        }
+        let r2 = radius * radius;
+        let centers = if symmetry_x {
+            vec![center, Vec3::new(-center.x, center.y, center.z)]
+        } else {
+            vec![center]
+        };
+        let mut changed = false;
+        for i in 0..nv {
+            let p = self.mesh.working_pos[i];
+            let mut w = 0.0f32;
+            for &c in &centers {
+                let d2 = (p - c).len_sq();
+                if d2 < r2 {
+                    w = w.max(brush_falloff(d2.sqrt(), radius));
+                }
+            }
+            if w > 1e-4 {
+                let delta = w * (strength * 0.85 + 0.15);
+                let prev = self.mesh.masked_verts[i];
+                self.mesh.masked_verts[i] = if mask_on {
+                    (prev + delta).min(1.0)
+                } else {
+                    (prev - delta).max(0.0)
+                };
+                if (self.mesh.masked_verts[i] - prev).abs() > 1e-4 {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.mesh.gpu_version += 1;
+        }
+    }
+
+    /// Flood-masks (or unmasks) a spatially welded connected island (e.g. Shift+Click a hip pouch or buckle!).
+    pub fn mask_connected_island(&mut self, seed_tri: usize, mask_on: bool) -> usize {
+        let prev_sel = self.mesh.selected_tris.clone();
+        self.mesh.selected_tris.fill(false);
+        let _ = self.select_connected_island(seed_tri, true);
+        let nv = self.mesh.working_pos.len();
+        if self.mesh.masked_verts.len() != nv {
+            self.mesh.masked_verts.resize(nv, 0.0);
+        }
+        let val = if mask_on { 1.0 } else { 0.0 };
+        let mut count = 0usize;
+        for t in 0..(self.mesh.indices.len() / 3) {
+            if self.mesh.selected_tris[t] {
+                for k in 0..3 {
+                    let vi = self.mesh.indices[t * 3 + k] as usize;
+                    if (self.mesh.masked_verts[vi] - val).abs() > 1e-3 {
+                        self.mesh.masked_verts[vi] = val;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        self.mesh.selected_tris = prev_sel;
+        self.mesh.gpu_version += 1;
+        count
+    }
+
+    pub fn blur_mask(&mut self) {
+        self.mesh.ensure_neighbors();
+        let nv = self.mesh.working_pos.len();
+        if self.mesh.masked_verts.len() != nv { return; }
+        let nbrs = self.mesh.neighbors.as_deref().unwrap();
+        let prev = self.mesh.masked_verts.clone();
+        for i in 0..nv {
+            let nb = &nbrs[i];
+            if nb.is_empty() { continue; }
+            let mut sum = prev[i];
+            for &j in nb { sum += prev[j as usize]; }
+            self.mesh.masked_verts[i] = sum / (nb.len() as f32 + 1.0);
+        }
+        self.mesh.gpu_version += 1;
+    }
+
+    pub fn invert_mask(&mut self) {
+        let nv = self.mesh.working_pos.len();
+        if self.mesh.masked_verts.len() != nv {
+            self.mesh.masked_verts.resize(nv, 0.0);
+        }
+        for m in &mut self.mesh.masked_verts {
+            *m = 1.0 - *m;
+        }
+        self.mesh.gpu_version += 1;
+    }
+
+    pub fn clear_mask(&mut self) {
+        if self.mesh.masked_verts.iter().any(|&m| m > 1e-4) {
+            self.mesh.masked_verts.fill(0.0);
+            self.mesh.gpu_version += 1;
+        }
+    }
+
+    /// Pins all vertices of the currently selected triangles (e.g. hip pouches, buckles, daggers)
+    /// as a Rigid Prop so they ride rigidly with 0% squishing during Smart Fit, ARAP, and 3D Cage!
+    pub fn pin_selected_as_rigid_prop(&mut self) -> usize {
+        let mut verts = Vec::new();
+        let mut seen = HashSet::new();
+        for t in 0..(self.mesh.indices.len() / 3) {
+            if !self.mesh.deleted_tris[t] && self.mesh.selected_tris[t] {
+                for k in 0..3 {
+                    let vi = self.mesh.indices[t * 3 + k];
+                    if seen.insert(vi) {
+                        verts.push(vi);
+                    }
+                }
+            }
+        }
+        if verts.is_empty() {
+            return 0;
+        }
+        let n = verts.len();
+        self.mesh.rigid_props.push(verts);
+        self.mesh.selected_tris.fill(false);
+        self.mesh.gpu_version += 1;
+        n
+    }
+
+    pub fn clear_rigid_props(&mut self) {
+        if !self.mesh.rigid_props.is_empty() {
+            self.mesh.rigid_props.clear();
+            self.mesh.gpu_version += 1;
+        }
     }
 
     /// Soft-Feathered Regional Transform on the Painted Selection!
@@ -1566,6 +1761,11 @@ impl ArmorWorkspace {
                 if w <= 1e-4 {
                     return None;
                 }
+                let free_w = 1.0 - self.mesh.masked_verts.get(i).copied().unwrap_or(0.0);
+                if free_w <= 1e-3 {
+                    return None;
+                }
+                let w = w * free_w;
                 let mut desired = p;
                 if (scale_xy - 1.0).abs() > 1e-4 {
                     let s = 1.0 + (scale_xy - 1.0) * w;
@@ -2190,6 +2390,11 @@ impl ArmorWorkspace {
                 if w <= 1e-4 {
                     return None;
                 }
+                let free_w = 1.0 - self.mesh.masked_verts.get(i).copied().unwrap_or(0.0);
+                if free_w <= 1e-3 {
+                    return None;
+                }
+                let w = w * free_w;
                 let mut desired = match mode {
                     SculptMode::SkinClean => {
                         // Smooth bumpy/wrinkled geometry with Laplacian neighbor average
@@ -2294,6 +2499,7 @@ impl ArmorWorkspace {
         };
         let pos = self.mesh.working_pos.clone();
         let norm = self.mesh.working_norm.clone();
+        let mask = self.mesh.masked_verts.clone();
         let nv = pos.len();
         match mode {
             SculptMode::Push => {
@@ -2303,7 +2509,9 @@ impl ArmorWorkspace {
                     for i in 0..nv {
                         let d2 = (pos[i] - *c).len_sq();
                         if d2 >= r2 { continue; }
-                        let w = brush_falloff(d2.sqrt(), radius) * amp;
+                        let free_w = 1.0 - mask.get(i).copied().unwrap_or(0.0);
+                        if free_w <= 1e-3 { continue; }
+                        let w = brush_falloff(d2.sqrt(), radius) * amp * free_w;
                         let e = layer.sculpt.entry(i as u32).or_insert([0.0; 3]);
                         e[0] += norm[i].x * w;
                         e[1] += norm[i].y * w;
@@ -2319,9 +2527,11 @@ impl ArmorWorkspace {
                         let diff = pos[i] - *c;
                         let d2 = diff.len_sq();
                         if d2 >= r2 || d2 < 1e-6 { continue; }
+                        let free_w = 1.0 - mask.get(i).copied().unwrap_or(0.0);
+                        if free_w <= 1e-3 { continue; }
                         let d = d2.sqrt();
                         let dir = diff / d;
-                        let w = brush_falloff(d, radius) * amp;
+                        let w = brush_falloff(d, radius) * amp * free_w;
                         let e = layer.sculpt.entry(i as u32).or_insert([0.0; 3]);
                         e[0] += dir.x * w;
                         e[1] += dir.y * w;
@@ -2338,7 +2548,9 @@ impl ArmorWorkspace {
                     for i in 0..nv {
                         let d2 = (pos[i] - *c).len_sq();
                         if d2 >= r2 || nbrs[i].is_empty() { continue; }
-                        let w = brush_falloff(d2.sqrt(), radius) * strength * 0.50;
+                        let free_w = 1.0 - mask.get(i).copied().unwrap_or(0.0);
+                        if free_w <= 1e-3 { continue; }
+                        let w = brush_falloff(d2.sqrt(), radius) * strength * 0.50 * free_w;
                         let mut avg = Vec3::ZERO;
                         for &j in &nbrs[i] {
                             if let Some(&sv) = cur_map.get(&j) {
@@ -2366,7 +2578,9 @@ impl ArmorWorkspace {
                         for i in 0..nv {
                             let d2 = (pos[i] - *c).len_sq();
                             if d2 >= r2 { continue; }
-                            let w = (brush_falloff(d2.sqrt(), radius) * strength * 0.55).clamp(0.0, 1.0);
+                            let free_w = 1.0 - mask.get(i).copied().unwrap_or(0.0);
+                            if free_w <= 1e-3 { continue; }
+                            let w = (brush_falloff(d2.sqrt(), radius) * strength * 0.55 * free_w).clamp(0.0, 1.0);
                             if let Some(sv) = layer.sculpt.get_mut(&(i as u32)) {
                                 sv[0] *= 1.0 - w;
                                 sv[1] *= 1.0 - w;
@@ -2381,7 +2595,9 @@ impl ArmorWorkspace {
                         for i in 0..nv {
                             let d2 = (pos[i] - *c).len_sq();
                             if d2 >= r2 || nbrs[i].is_empty() { continue; }
-                            let w = brush_falloff(d2.sqrt(), radius) * strength * 0.65 * target_scale;
+                            let free_w = 1.0 - mask.get(i).copied().unwrap_or(0.0);
+                            if free_w <= 1e-3 { continue; }
+                            let w = brush_falloff(d2.sqrt(), radius) * strength * 0.65 * target_scale * free_w;
                             let mut base_avg = Vec3::ZERO;
                             let mut cur_avg = Vec3::ZERO;
                             for &j in &nbrs[i] {
@@ -2446,6 +2662,8 @@ pub enum SculptMode {
     FormShape,
     RestoreDetails,
     SelectFaces,
+    Mask,
+    Cage,
 }
 
 #[inline]
@@ -2877,5 +3095,57 @@ mod tests {
         ws.evaluate(false, &HashMap::new(), true);
         assert!((ws.mesh.working_pos[2] - ws.mesh.working_pos[7]).len() < 1e-4, "UV seam ripped during feathered raise/shrink!");
         assert!(ws.mesh.working_pos[2].z > 122.5, "Expected upper edge raised ~+3cm, got {}", ws.mesh.working_pos[2].z);
+    }
+
+    #[test]
+    fn ray_verified_strip_inner_keeps_protruding_pouch_and_strips_thin_lining() {
+        // Flat body wall at Y = 10.0 facing +Y
+        let body_pos = vec![
+            Vec3::new(-30.0, 10.0, 80.0), Vec3::new(30.0, 10.0, 80.0),
+            Vec3::new(30.0, 10.0, 140.0), Vec3::new(-30.0, 10.0, 140.0),
+        ];
+        let body = Mesh3D::new(
+            "Body".into(),
+            body_pos,
+            vec![Vec3::new(0.0, 1.0, 0.0); 4],
+            vec![Vec2::ZERO; 4],
+            vec![0, 2, 1, 0, 3, 2],
+            vec![0, 0],
+            vec![],
+            vec![],
+        );
+
+        // Armor has 3 quads:
+        // 1. Outer tunic wall at X in [-10..0], Y = 12.0 facing +Y (outward)
+        // 2. Thin hollow inner lining at X in [-10..0], Y = 11.2 facing -Y (0.8 cm behind outer wall -> MUST BE STRIPPED!)
+        // 3. Thick 3D protruding hip pouch at X in [6..14]: back face at Y = 11.5 facing -Y, front face at Y = 16.0 facing +Y (4.5 cm thick -> MUST BE KEPT!)
+        let apos = vec![
+            // Outer tunic (+Y): (0,2,1), (0,3,2)
+            Vec3::new(-10.0, 12.0, 95.0), Vec3::new(0.0, 12.0, 95.0), Vec3::new(0.0, 12.0, 115.0), Vec3::new(-10.0, 12.0, 115.0),
+            // Thin hollow inner lining (-Y): (4,5,6), (4,6,7)
+            Vec3::new(-10.0, 11.2, 95.0), Vec3::new(0.0, 11.2, 95.0), Vec3::new(0.0, 11.2, 115.0), Vec3::new(-10.0, 11.2, 115.0),
+            // 3D protruding hip pouch back (-Y) at Y = 11.5: (8,9,10), (8,10,11)
+            Vec3::new(6.0, 11.5, 95.0), Vec3::new(14.0, 11.5, 95.0), Vec3::new(14.0, 11.5, 110.0), Vec3::new(6.0, 11.5, 110.0),
+            // 3D protruding hip pouch front (+Y) at Y = 16.0 (4.5 cm away > 2.0 cm!): (12,14,13), (12,15,14)
+            Vec3::new(6.0, 16.0, 95.0), Vec3::new(14.0, 16.0, 95.0), Vec3::new(14.0, 16.0, 110.0), Vec3::new(6.0, 16.0, 110.0),
+        ];
+        let aidx = vec![
+            0, 1, 2, 0, 2, 3,       // tris 0,1: outer tunic (+Y in UE (pc-pa)x(pb-pa) winding)
+            4, 6, 5, 4, 7, 6,       // tris 2,3: thin hollow lining (-Y, 0.8cm behind outer)
+            8, 10, 9, 8, 11, 10,    // tris 4,5: thick pouch back (-Y, 4.5cm behind pouch front)
+            12, 13, 14, 12, 14, 15, // tris 6,7: thick pouch front (+Y)
+        ];
+        let mut ws = ArmorWorkspace::from_mesh(
+            Mesh3D::new("TunicAndPouch".into(), apos, vec![], vec![], aidx, vec![0; 8], vec![], vec![]),
+            ArmorSlot::Torso,
+            'F',
+            None,
+        );
+        let stripped = ws.strip_inner_hollow_wall(&body);
+        assert_eq!(stripped, 2, "Expected ONLY the 2 thin hollow lining tris stripped, got {stripped}");
+        assert!(!ws.mesh.deleted_tris[0] && !ws.mesh.deleted_tris[1], "Outer tunic must stay intact!");
+        assert!(ws.mesh.deleted_tris[2] && ws.mesh.deleted_tris[3], "Thin hollow inner wall must be stripped!");
+        assert!(!ws.mesh.deleted_tris[4] && !ws.mesh.deleted_tris[5], "Protruding 3D hip pouch back face must stay intact!");
+        assert!(!ws.mesh.deleted_tris[6] && !ws.mesh.deleted_tris[7], "Protruding 3D hip pouch front face must stay intact!");
     }
 }
