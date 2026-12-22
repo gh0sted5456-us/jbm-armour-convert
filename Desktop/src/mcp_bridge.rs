@@ -568,7 +568,9 @@ impl HeadlessSession {
                 let p_str = args["path"].as_str().ok_or("Missing 'path'")?;
                 let path = PathBuf::from(p_str);
                 let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-                let meshes = if ext == "fbx" {
+                let meshes = if ext == "zip" && io_fbx::is_3d_asset_zip(&path) {
+                    io_fbx::load_3d_asset_zip(&path)?
+                } else if ext == "fbx" {
                     vec![io_fbx::load_fbx(&path)?]
                 } else {
                     io_glb::load_glb_or_gltf_parts(&path)?
@@ -765,7 +767,12 @@ impl HeadlessSession {
                 let path = PathBuf::from(p_str);
                 let auto_fit = args["smart_fit"].as_bool().unwrap_or(true);
                 let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-                let new_mesh = if ext == "fbx" {
+                let new_mesh = if ext == "zip" && io_fbx::is_3d_asset_zip(&path) {
+                    io_fbx::load_3d_asset_zip(&path)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| format!("No 3D mesh found inside '{}'.", path.display()))?
+                } else if ext == "fbx" {
                     io_fbx::load_fbx(&path)?
                 } else {
                     io_glb::load_glb_or_gltf(&path)?

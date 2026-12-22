@@ -1453,7 +1453,12 @@ impl StudioApp {
             return Err(format!("Updated mesh file not found: {}", path.display()));
         }
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        let new_mesh = if ext == "fbx" {
+        let new_mesh = if ext == "zip" && io_fbx::is_3d_asset_zip(path) {
+            io_fbx::load_3d_asset_zip(path)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("No 3D mesh found inside '{}'.", path.display()))?
+        } else if ext == "fbx" {
             io_fbx::load_fbx(path)?
         } else {
             io_glb::load_glb_or_gltf(path)?
@@ -1515,7 +1520,7 @@ impl StudioApp {
             return;
         }
         if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Updated 3D Armor Mesh (.glb, .gltf, .fbx)", &["glb", "gltf", "fbx"])
+            .add_filter("Updated 3D Armor Mesh (.glb, .gltf, .fbx, Meshy .zip)", &["glb", "gltf", "fbx", "zip"])
             .pick_file()
         {
             if let Err(e) = self.replace_active_component_mesh(&p, true) {
@@ -2451,6 +2456,33 @@ impl StudioApp {
             }
             return;
         }
+        if ext == "zip" && io_fbx::is_3d_asset_zip(&path) {
+            match io_fbx::load_3d_asset_zip(&path) {
+                Ok(parts) => {
+                    let n_parts = parts.len();
+                    let tex_bound: usize = parts
+                        .iter()
+                        .map(|m| m.materials.iter().filter(|mat| mat.texture.is_some()).count())
+                        .sum();
+                    for mesh in parts {
+                        self.ingest_raw_3d_mesh(&path, mesh);
+                    }
+                    if n_parts > 1 {
+                        self.camera.frame("full");
+                        self.camera_preset_label = "Full";
+                    }
+                    self.set_status(
+                        format!(
+                            "Imported Meshy/3D ZIP '{}' ({n_parts} piece(s), {tex_bound} texture(s) bound) · Drag armor or click Smart Fit!",
+                            fname
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => self.set_status(format!("Failed to load 3D ZIP '{}': {e}", fname), true),
+            }
+            return;
+        }
         // Otherwise treat as Dragonwilds mod ZIP / folder / trio
         self.inspect_mod_archive(path);
     }
@@ -2562,7 +2594,13 @@ impl StudioApp {
                 continue;
             }
             let ext = p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            let res = if ext == "fbx" { io_fbx::load_fbx(&p) } else { io_glb::load_glb_or_gltf(&p) };
+            let res = if ext == "zip" && io_fbx::is_3d_asset_zip(&p) {
+                io_fbx::load_3d_asset_zip(&p).and_then(|mut v| v.pop().ok_or_else(|| "Empty 3D ZIP".into()))
+            } else if ext == "fbx" {
+                io_fbx::load_fbx(&p)
+            } else {
+                io_glb::load_glb_or_gltf(&p)
+            };
             let Ok(mut mesh) = res else {
                 missing_n += 1;
                 continue;
@@ -3078,7 +3116,7 @@ impl StudioApp {
                             .clicked()
                         {
                             if let Some(paths) = rfd::FileDialog::new()
-                                .add_filter("3D Armor Meshes / Projects", &["glb", "gltf", "fbx", "jbmproj", "json"])
+                                .add_filter("3D Armor Meshes / Meshy ZIP / Projects", &["glb", "gltf", "fbx", "zip", "jbmproj", "json"])
                                 .pick_files()
                             {
                                 for p in paths {
@@ -4094,7 +4132,7 @@ impl StudioApp {
                 }
 
                 let hint = if self.armor_set.components.is_empty() {
-                    "Drop Meshy .glb/.fbx files here · Right-drag: Orbit · Shift-drag: Pan · Wheel: Zoom"
+                    "Drop Meshy .glb / .fbx / FBX+.png .zip files here · Right-drag: Orbit · Shift-drag: Pan · Wheel: Zoom"
                 } else {
                     match self.sculpt_mode {
                         SculptMode::MoveGizmo => "Drag ANY armor piece directly onto the body · Hold Ctrl (or Magnet): Snap to Body · Drag background / Right-drag: Orbit",
