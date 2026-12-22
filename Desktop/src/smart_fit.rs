@@ -477,6 +477,8 @@ pub fn apply_arap_warp_free_conform(
                 }
             })
             .collect();
+        // Lock all coincident UV-seam vertices together after every ARAP iteration so seams NEVER tear!
+        ws.mesh.sync_seam_positions(&mut pos);
     }
 
     // Phase C: Re-inject original high-frequency crisp surface relief (straps, rivets, plate bevels)
@@ -573,7 +575,10 @@ pub fn apply_arap_warp_free_conform(
         for (vi, push) in tri_pushes {
             final_pos[vi as usize] += push;
         }
+        // Keep UV-seam twins locked together after centroid pushout so Phase D NEVER cracks seams!
+        ws.mesh.sync_seam_positions(&mut final_pos);
     }
+    ws.mesh.sync_seam_positions(&mut final_pos);
 
     let deltas: Vec<(u32, [f32; 3])> = (0..nv)
         .filter_map(|i| {
@@ -595,6 +600,7 @@ pub fn apply_arap_warp_free_conform(
         e[1] += d[1];
         e[2] += d[2];
     }
+    ws.sync_seam_sculpt(target);
     deltas.len()
 }
 

@@ -215,6 +215,35 @@ pub fn mcp_tools_list() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "studio_slice_plane",
+            "description": "Exact straight-line triangle-plane slicer! Cleanly splits or trims the active armor along an exact straight X, Y, or Z plane (interpolating positions & UVs with zero jagged triangles).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Plane axis (z = horizontal height line, x = side line, y = front/back)" },
+                    "pos_cm": { "type": "number", "description": "Plane position in cm (e.g. 102.0 for female waist height)" },
+                    "mode": { "type": "string", "enum": ["split", "trim_below", "trim_above"], "description": "split into two pieces, or cleanly trim below/above the straight line" }
+                },
+                "required": ["axis", "pos_cm", "mode"]
+            }
+        },
+        {
+            "name": "studio_region_edit",
+            "description": "Soft-feathered regional edit (raise/lower, shrink/cinch inward, or taper X/Y width) on a Z height band or currently painted selection — seam-locked (zero cracks!) and Skin-Stop protected.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "z_min": { "type": "number", "description": "Optional lower Z bound in cm to auto-select a horizontal band (e.g. waist 90..112)" },
+                    "z_max": { "type": "number", "description": "Optional upper Z bound in cm" },
+                    "raise_z_cm": { "type": "number", "description": "Smoothly lift (+cm) or lower (-cm) the region along Z" },
+                    "shrink_cm": { "type": "number", "description": "Smoothly pull inward toward body (+cm) or expand (-cm)" },
+                    "scale_xy": { "type": "number", "description": "Horizontal X/Y taper factor around region center (e.g. 0.88 to cinch waist 12% narrower)" },
+                    "feather_cm": { "type": "number", "description": "Smooth cosine falloff feather radius in cm (default 6.0)" },
+                    "skin_stop": { "type": "boolean", "description": "Hard-clamp outside body skin (default true)" }
+                }
+            }
         }
     ])
 }
@@ -262,6 +291,7 @@ fn handle_http_connection(mut stream: TcpStream, req_tx: &mpsc::Sender<LiveBridg
     let path = parts.get(1).copied().unwrap_or("/");
 
     let mut content_len = 0usize;
+    let mut expect_continue = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
@@ -270,8 +300,14 @@ fn handle_http_connection(mut stream: TcpStream, req_tx: &mpsc::Sender<LiveBridg
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0).min(4 * 1024 * 1024);
+            } else if k.trim().eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue") {
+                expect_continue = true;
             }
         }
+    }
+    if expect_continue {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
     }
 
     if method == "GET" && path == "/health" {
@@ -708,6 +744,77 @@ impl HeadlessSession {
                     comp.workspace.evaluate(jbm_f, &self.sliders, true);
                 }
                 self.execute_tool("studio_get_state", json!({}))
+            }
+            "studio_slice_plane" => {
+                let axis = match args["axis"].as_str().unwrap_or("z").to_ascii_lowercase().as_str() {
+                    "x" => 0, "y" => 1, _ => 2,
+                };
+                let pos = args["pos_cm"].as_f64().ok_or("Missing 'pos_cm'")? as f32;
+                let mode = args["mode"].as_str().unwrap_or("split");
+                let idx = self.armor_set.active_idx.ok_or("No active piece to slice")?;
+                let (base_name, src_file, src_group) = {
+                    let c = &self.armor_set.components[idx];
+                    (c.name.clone(), c.source_file.clone(), c.set_group.clone())
+                };
+                let (above_opt, below_opt) = self.armor_set.components[idx].workspace.mesh.slice_at_plane(
+                    axis,
+                    pos,
+                    format!("{base_name}_Upper"),
+                    format!("{base_name}_Lower"),
+                );
+                let sex = self.sex();
+                let jbm_f = self.jbm_f();
+                let body_opt = self.active_body().cloned();
+                let add_half = |mesh: Mesh3D, anchor_hint: Option<BodyAnchor>, set: &mut ArmorSet| {
+                    let an = anchor_hint.unwrap_or_else(|| smart_fit::classify_armor_geometry(&mesh, &mesh.name));
+                    let mut ws = ArmorWorkspace::from_mesh(mesh, an.default_slot(), sex, None);
+                    if let Some(ref b) = body_opt { ws.project_jbm_morphs_from_body(b, sex); }
+                    ws.evaluate(jbm_f, &self.sliders, true);
+                    let ni = set.add_component(ws.mesh.name.clone(), an, src_file.clone(), ws);
+                    set.components[ni].set_group = src_group.clone();
+                };
+                match mode {
+                    "trim_below" => {
+                        let kept = above_opt.ok_or("Plane is above the entire mesh — nothing left to keep")?;
+                        self.armor_set.components[idx].workspace.replace_mesh_preserving_config(kept);
+                        if let Some(ref b) = body_opt { self.armor_set.components[idx].workspace.project_jbm_morphs_from_body(b, sex); }
+                        self.armor_set.components[idx].workspace.evaluate(jbm_f, &self.sliders, true);
+                    }
+                    "trim_above" => {
+                        let kept = below_opt.ok_or("Plane is below the entire mesh — nothing left to keep")?;
+                        self.armor_set.components[idx].workspace.replace_mesh_preserving_config(kept);
+                        if let Some(ref b) = body_opt { self.armor_set.components[idx].workspace.project_jbm_morphs_from_body(b, sex); }
+                        self.armor_set.components[idx].workspace.evaluate(jbm_f, &self.sliders, true);
+                    }
+                    _ => {
+                        let (Some(a), Some(b)) = (above_opt, below_opt) else {
+                            return Err("Plane does not intersect the active mesh — adjust pos_cm.".into());
+                        };
+                        self.armor_set.remove_component(idx);
+                        add_half(a, None, &mut self.armor_set);
+                        add_half(b, None, &mut self.armor_set);
+                    }
+                }
+                self.execute_tool("studio_get_state", json!({}))
+            }
+            "studio_region_edit" => {
+                let body_opt = self.active_body().cloned();
+                let jbm_f = self.jbm_f();
+                let raise_z = args["raise_z_cm"].as_f64().unwrap_or(0.0) as f32;
+                let shrink_cm = args["shrink_cm"].as_f64().unwrap_or(0.0) as f32;
+                let scale_xy = args["scale_xy"].as_f64().unwrap_or(1.0) as f32;
+                let feather = args["feather_cm"].as_f64().unwrap_or(6.0) as f32;
+                let skin_stop = args["skin_stop"].as_bool().unwrap_or(true);
+                let c = self.armor_set.active_mut().ok_or("No active piece")?;
+                if let (Some(z1), Some(z2)) = (args["z_min"].as_f64(), args["z_max"].as_f64()) {
+                    c.workspace.select_z_band(z1 as f32, z2 as f32);
+                }
+                let moved = c.workspace.transform_selected_feathered(
+                    body_opt.as_ref(), "neutral", raise_z, shrink_cm, scale_xy, feather, skin_stop, 0.55,
+                );
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                let state = self.execute_tool("studio_get_state", json!({}))?;
+                Ok(json!({ "moved_verts": moved, "state": state }))
             }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }

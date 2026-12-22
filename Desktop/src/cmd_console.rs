@@ -21,6 +21,9 @@ pub enum StudioCommand {
     GrowSelection,
     InvertSelection,
     ClearSelection,
+    SelectBand { z_min: f32, z_max: f32 },
+    RegionEdit { raise_z: f32, shrink_cm: f32, scale_xy: f32, feather_cm: f32 },
+    SlicePlane { axis: usize, pos: f32, mode: String },
     SmartFit { style: Option<FitStyle>, all: bool },
     Arap { rigidity: Option<f32>, clearance_cm: Option<f32>, all: bool },
     FormShape,
@@ -50,12 +53,14 @@ pub enum StudioCommand {
 }
 
 pub const CMD_HELP_TEXT: &str = "\
-CLEANUP:  clean [all|keep-islands] · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
-UPDATE:   replace <path.glb|.fbx> · reload · smart-fit [balanced|rigid|cloth] [all] · arap [rigidity] [cm] · snap <anchor> · measure
+SLICE:    slice-split <x|y|z> <cm> · slice-below <x|y|z> <cm> · slice-above <x|y|z> <cm>
+REGION:   select-band <z1> <z2> · raise-sel <cm> [feather] · shrink-sel <cm> [feather] · scale-sel <f> [feather]
+CLEANUP:  clean [all] · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
+UPDATE:   replace <path.glb|.fbx> · reload · smart-fit [balanced|rigid|cloth] [all] · arap · snap <anchor> · measure
 SELECT:   del | delete-sel · keep-sel · detach [name] · grow-sel · invert-sel · clear-sel · restore-cut
 EDIT:     move <x> <y> <z> · rotate <z|x y z> · scale <s|x y z> · inflate <cm> · center · upright · mirror
-VIEW:     body <jbm|female|male> · morph <neutral|curvy|athletic|heavy> · skin-stop [on|off] · highlight · stretch · outline · skeleton
-PROJECT:  save [path.jbmproj] · open <path.jbmproj> · export <path.glb> · select <name|idx> · list · undo · redo · clear-all";
+VIEW:     body <jbm|female|male> · morph <neutral|curvy|athletic|heavy> · skin-stop [on|off] · highlight · stretch
+PROJECT:  save [path.jbmproj] · open <path.jbmproj> · export <path.glb> · select <name|idx> · list · undo · redo";
 
 fn split_args(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -157,6 +162,47 @@ pub fn parse_command(raw: &str) -> Result<StudioCommand, String> {
         "grow-sel" | "grow" => Ok(StudioCommand::GrowSelection),
         "invert-sel" | "invert" => Ok(StudioCommand::InvertSelection),
         "clear-sel" | "deselect" => Ok(StudioCommand::ClearSelection),
+        "select-band" | "band" => {
+            if args.len() != 2 {
+                return Err("Usage: select-band <z_min_cm> <z_max_cm> (e.g. select-band 88 112)".into());
+            }
+            let z1: f32 = args[0].parse().map_err(|_| "Invalid z_min")?;
+            let z2: f32 = args[1].parse().map_err(|_| "Invalid z_max")?;
+            Ok(StudioCommand::SelectBand { z_min: z1, z_max: z2 })
+        }
+        "raise-sel" | "lift-sel" => {
+            let dz: f32 = args.first().ok_or("Usage: raise-sel <cm> [feather_cm]")?.parse().map_err(|_| "Invalid cm")?;
+            let f = args.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(5.0).clamp(0.5, 25.0);
+            Ok(StudioCommand::RegionEdit { raise_z: dz, shrink_cm: 0.0, scale_xy: 1.0, feather_cm: f })
+        }
+        "shrink-sel" | "cinch-sel" => {
+            let cm: f32 = args.first().ok_or("Usage: shrink-sel <cm> [feather_cm]")?.parse().map_err(|_| "Invalid cm")?;
+            let f = args.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(5.0).clamp(0.5, 25.0);
+            Ok(StudioCommand::RegionEdit { raise_z: 0.0, shrink_cm: cm, scale_xy: 1.0, feather_cm: f })
+        }
+        "scale-sel" | "taper-sel" => {
+            let sc: f32 = args.first().ok_or("Usage: scale-sel <factor> [feather_cm] (e.g. scale-sel 0.88)")?.parse().map_err(|_| "Invalid factor")?;
+            let f = args.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(5.0).clamp(0.5, 25.0);
+            Ok(StudioCommand::RegionEdit { raise_z: 0.0, shrink_cm: 0.0, scale_xy: sc.clamp(0.4, 1.8), feather_cm: f })
+        }
+        "slice-split" | "slice-below" | "slice-above" => {
+            if args.len() != 2 {
+                return Err(format!("Usage: {cmd} <x|y|z> <pos_cm> (e.g. {cmd} z 102)"));
+            }
+            let axis = match args[0].to_ascii_lowercase().as_str() {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                _ => return Err("Axis must be x, y, or z".into()),
+            };
+            let pos: f32 = args[1].parse().map_err(|_| "Invalid plane position in cm")?;
+            let mode = match cmd.as_str() {
+                "slice-split" => "split",
+                "slice-below" => "trim_below",
+                _ => "trim_above",
+            };
+            Ok(StudioCommand::SlicePlane { axis, pos, mode: mode.into() })
+        }
         "smart-fit" | "fit" | "autofit" => {
             let mut style = None;
             let mut all = false;

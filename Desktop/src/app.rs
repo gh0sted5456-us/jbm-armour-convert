@@ -185,6 +185,7 @@ pub struct StudioApp {
     skin_stop_clamp: bool,
     smart_select_normal: bool,
     smart_select_material: bool,
+    sel_feather_cm: f32,
     uniform_scale: bool,
     hover_hit: Option<RayHit>,
     grab_state: Option<GrabState>,
@@ -343,6 +344,7 @@ impl StudioApp {
             skin_stop_clamp: true,
             smart_select_normal: true,
             smart_select_material: false,
+            sel_feather_cm: 5.0,
             uniform_scale: true,
             hover_hit: None,
             grab_state: None,
@@ -1094,8 +1096,156 @@ impl StudioApp {
                 let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
                 Ok(json!({ "message": msg, "state": state }))
             }
+            "studio_slice_plane" => {
+                let axis = match args["axis"].as_str().unwrap_or("z").to_ascii_lowercase().as_str() {
+                    "x" => 0, "y" => 1, _ => 2,
+                };
+                let pos = args["pos_cm"].as_f64().ok_or("Missing 'pos_cm'")? as f32;
+                let mode = args["mode"].as_str().unwrap_or("split");
+                let msg = self.slice_active_at_plane(axis, pos, mode)?;
+                let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
+                Ok(json!({ "message": msg, "state": state }))
+            }
+            "studio_region_edit" => {
+                let z_band = match (args["z_min"].as_f64(), args["z_max"].as_f64()) {
+                    (Some(a), Some(b)) => Some((a as f32, b as f32)),
+                    _ => None,
+                };
+                let raise_z = args["raise_z_cm"].as_f64().unwrap_or(0.0) as f32;
+                let shrink_cm = args["shrink_cm"].as_f64().unwrap_or(0.0) as f32;
+                let scale_xy = args["scale_xy"].as_f64().unwrap_or(1.0) as f32;
+                let feather = args["feather_cm"].as_f64().unwrap_or(self.sel_feather_cm as f64) as f32;
+                let skin_stop = args["skin_stop"].as_bool().unwrap_or(self.skin_stop_clamp);
+                let msg = self.region_edit_active(z_band, raise_z, shrink_cm, scale_xy, feather, skin_stop)?;
+                let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
+                Ok(json!({ "message": msg, "state": state }))
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
+    }
+
+    fn slice_active_at_plane(&mut self, axis: usize, pos: f32, mode: &str) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(idx) = self.armor_set.active_idx else {
+            return Err("Select an armor piece first to slice along a line.".into());
+        };
+        let (base_name, src_file, src_group) = {
+            let c = &self.armor_set.components[idx];
+            (c.name.clone(), c.source_file.clone(), c.set_group.clone())
+        };
+        let axis_name = match axis { 0 => "X", 1 => "Y", _ => "Z" };
+        let (hi_sfx, lo_sfx) = match axis {
+            0 => ("Left", "Right"),
+            1 => ("Front", "Back"),
+            _ => ("Upper", "Lower"),
+        };
+        let (above_opt, below_opt) = self.armor_set.components[idx].workspace.mesh.slice_at_plane(
+            axis,
+            pos,
+            format!("{base_name}_{hi_sfx}"),
+            format!("{base_name}_{lo_sfx}"),
+        );
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let body_opt = self.active_body().cloned();
+
+        let msg = match mode {
+            "trim_below" => {
+                let kept = above_opt.ok_or("Slice line is above the entire mesh — move the line onto the armor first.")?;
+                let nt = kept.active_tri_count();
+                let c = &mut self.armor_set.components[idx];
+                c.workspace.replace_mesh_preserving_config(kept);
+                c.workspace.neutral = Default::default();
+                if let Some(ref b) = body_opt { c.workspace.project_jbm_morphs_from_body(b, sex); }
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                format!("Cleanly sliced off below {axis_name} = {pos:.1} cm ({nt} tris kept, razor-straight edge).")
+            }
+            "trim_above" => {
+                let kept = below_opt.ok_or("Slice line is below the entire mesh — move the line onto the armor first.")?;
+                let nt = kept.active_tri_count();
+                let c = &mut self.armor_set.components[idx];
+                c.workspace.replace_mesh_preserving_config(kept);
+                c.workspace.neutral = Default::default();
+                if let Some(ref b) = body_opt { c.workspace.project_jbm_morphs_from_body(b, sex); }
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                format!("Cleanly sliced off above {axis_name} = {pos:.1} cm ({nt} tris kept, razor-straight edge).")
+            }
+            _ => {
+                let (Some(a), Some(b)) = (above_opt, below_opt) else {
+                    return Err(format!("Slice line {axis_name} = {pos:.1} cm does not cross the active mesh."));
+                };
+                let (ta, tb) = (a.active_tri_count(), b.active_tri_count());
+                self.armor_set.remove_component(idx);
+                for half in [a, b] {
+                    let hname = half.name.clone();
+                    let an = smart_fit::classify_armor_geometry(&half, &hname);
+                    let mut ws = ArmorWorkspace::from_mesh(half, an.default_slot(), sex, None);
+                    ws.config.asset_name = hname.clone();
+                    if let Some(ref body) = body_opt { ws.project_jbm_morphs_from_body(body, sex); }
+                    ws.evaluate(jbm_f, &self.sliders, true);
+                    let ni = self.armor_set.add_component(hname, an, src_file.clone(), ws);
+                    self.armor_set.components[ni].set_group = src_group.clone();
+                }
+                format!("Cleanly split '{base_name}' along straight line {axis_name} = {pos:.1} cm -> {hi_sfx} ({ta}t) + {lo_sfx} ({tb}t)!")
+            }
+        };
+        self.skin_cache.clear();
+        self.measure_active_diagnostics();
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    fn region_edit_active(
+        &mut self,
+        z_band: Option<(f32, f32)>,
+        raise_z: f32,
+        shrink_cm: f32,
+        scale_xy: f32,
+        feather_cm: f32,
+        skin_stop: bool,
+    ) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let anchor = self.armor_set.active().map(|c| c.anchor).ok_or("No active piece selected.")?;
+        let ref_body = if anchor == BodyAnchor::Head {
+            self.active_head().or_else(|| self.active_body()).cloned()
+        } else {
+            self.active_body().cloned()
+        };
+        let target = self.edit_target.clone();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let clr = self.form_clearance_cm;
+        let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece.")?;
+        if let Some((z1, z2)) = z_band {
+            let n = ws.select_z_band(z1, z2);
+            if n == 0 {
+                return Err(format!("No triangles found in Z band {z1:.1}..{z2:.1} cm."));
+            }
+        }
+        if ws.mesh.selected_tri_count() == 0 {
+            return Err("Paint a region with PaintSel (B) first (or specify a Z band).".into());
+        }
+        let moved = ws.transform_selected_feathered(
+            ref_body.as_ref(),
+            &target,
+            raise_z,
+            shrink_cm,
+            scale_xy,
+            feather_cm,
+            skin_stop,
+            clr,
+        );
+        ws.evaluate(jbm_f, &self.sliders, true);
+        self.measure_active_diagnostics();
+        let msg = format!(
+            "Feathered region edit moved {moved} verts (feather {feather_cm:.1} cm · seam-locked{}).",
+            if skin_stop { " · Skin Stop" } else { "" }
+        );
+        self.set_status(msg.clone(), false);
+        Ok(msg)
     }
 
     fn replace_active_component_mesh(&mut self, path: &Path, auto_fit_if_new_frame: bool) -> Result<String, String> {
@@ -1599,6 +1749,15 @@ impl StudioApp {
                 ws.clear_face_selection();
                 Ok("Cleared painted face selection.".into())
             }
+            StudioCommand::SelectBand { z_min, z_max } => {
+                let ws = self.active_ws_mut().ok_or("No active piece.")?;
+                let n = ws.select_z_band(z_min, z_max);
+                Ok(format!("Selected {n} triangles in Z band {z_min:.1}..{z_max:.1} cm."))
+            }
+            StudioCommand::RegionEdit { raise_z, shrink_cm, scale_xy, feather_cm } => {
+                self.region_edit_active(None, raise_z, shrink_cm, scale_xy, feather_cm, self.skin_stop_clamp)
+            }
+            StudioCommand::SlicePlane { axis, pos, mode } => self.slice_active_at_plane(axis, pos, &mode),
             StudioCommand::SmartFit { style, all } => {
                 if let Some(st) = style {
                     self.fit_style = st;
@@ -2609,6 +2768,7 @@ impl StudioApp {
                     SculptMode::SelectFaces => [1.0, 0.80, 0.28, 0.95],
                     SculptMode::SkinClean => [0.35, 0.98, 0.72, 0.95],
                     SculptMode::SkinPush => [0.32, 0.84, 1.0, 0.95],
+                    SculptMode::Shrink => [1.0, 0.58, 0.24, 0.95],
                     SculptMode::FormShape => [0.32, 0.96, 0.56, 0.95],
                     SculptMode::RestoreDetails => [0.96, 0.62, 1.0, 0.95],
                     _ => [0.55, 0.96, 0.86, 0.95],
@@ -3249,10 +3409,11 @@ impl StudioApp {
                             }
                             ui.separator();
                             for (mode, label, tip) in [
-                                (SculptMode::SkinClean, "SkinClean", "Skin-Safe Clean Brush (C) — smooths bumps & lifts clipping, NEVER goes inside skin! (Alt: seat down to skin)"),
+                                (SculptMode::Shrink, "Shrink", "Shrink / Cinch Brush (K) — smoothly pulls loose waist/sleeves inward (seam-locked & Skin-Stop protected · Alt: Expand)"),
+                                (SculptMode::SkinClean, "SkinClean", "Skin-Safe Clean Brush (C) — smooths bumps & lifts clipping, NEVER rips seams or crosses skin!"),
                                 (SculptMode::SkinPush, "SkinPush", "Skin-Stop Push Brush (P) — pushes armor outward, or Alt-drag inward STOPPING DEAD at body skin!"),
-                                (SculptMode::SelectFaces, "PaintSel", "Smart Paint-Select Brush (B) — paint faces to Delete or Detach as a separate piece · Shift+Click: Select Whole Island · Alt: Erase"),
-                                (SculptMode::Grab, "Grab", "Local sculpt Grab brush (G) — pull soft regions (protected by Skin Stop)"),
+                                (SculptMode::SelectFaces, "PaintSel", "Smart Paint-Select Brush (B) — paint ANY region to smoothly Raise, Shrink, Taper, Delete, or Detach! · Shift+Click: Island · Alt: Erase"),
+                                (SculptMode::Grab, "Grab", "Local sculpt Grab brush (G) — pull soft regions (seam-locked & protected by Skin Stop)"),
                                 (SculptMode::FormShape, "Form", "Form Shape brush (F) — paint to seat armor snugly onto body (Alt: loosen)"),
                                 (SculptMode::RestoreDetails, "Restore", "Restore Details brush (D) — restore crisp armor relief (Alt: erase sculpt)"),
                             ] {
@@ -3338,8 +3499,27 @@ impl StudioApp {
                                     if ui.add_enabled(sel_n > 0, egui::Button::new(RichText::new("Clear").size(10.6))).clicked() {
                                         let _ = self.run_studio_command(StudioCommand::ClearSelection);
                                     }
+                                    if sel_n > 0 {
+                                        ui.separator();
+                                        ui.add(egui::Slider::new(&mut self.sel_feather_cm, 1.0..=18.0).text("Feather").fixed_decimals(0));
+                                        let f = self.sel_feather_cm;
+                                        let ss = self.skin_stop_clamp;
+                                        if ui.small_button("↑ +2cm").on_hover_text("Smoothly raise painted region +2 cm (feathered, seam-locked)").clicked() {
+                                            let _ = self.region_edit_active(None, 2.0, 0.0, 1.0, f, ss);
+                                        }
+                                        if ui.small_button("↓ -2cm").on_hover_text("Smoothly lower painted region -2 cm").clicked() {
+                                            let _ = self.region_edit_active(None, -2.0, 0.0, 1.0, f, ss);
+                                        }
+                                        if ui.small_button("Shrink").on_hover_text("Smoothly shrink/cinch painted region inward toward body (Skin Stop protected)").clicked() {
+                                            let _ = self.region_edit_active(None, 0.0, 1.0, 0.94, f, ss);
+                                        }
+                                        if ui.small_button("Expand").on_hover_text("Smoothly flare/expand painted region outward").clicked() {
+                                            let _ = self.region_edit_active(None, 0.0, -1.0, 1.06, f, ss);
+                                        }
+                                    }
                                 } else {
                                     let bname = match self.sculpt_mode {
+                                        SculptMode::Shrink => "SHRINK / CINCH:",
                                         SculptMode::SkinClean => "SKIN-SAFE CLEAN:",
                                         SculptMode::SkinPush => "SKIN-STOP PUSH:",
                                         SculptMode::Grab => "GRAB:",
@@ -3511,8 +3691,9 @@ impl StudioApp {
                         SculptMode::MoveGizmo => if self.magnet_snap { "Move (W) · Magnet ON" } else { "Move (W)" },
                         SculptMode::RotateGizmo => "Rotate (E)",
                         SculptMode::ScaleGizmo => "Scale (R)",
-                        SculptMode::SkinClean => "SkinClean (C) · Skin Stop",
+                        SculptMode::SkinClean => "SkinClean (C) · Seam-Locked",
                         SculptMode::SkinPush => "SkinPush (P) · Alt: To Skin",
+                        SculptMode::Shrink => "Shrink / Cinch (K) · Alt: Expand",
                         SculptMode::SelectFaces => "Smart PaintSel (B)",
                         SculptMode::Grab => if self.skin_stop_clamp { "Grab (G) · Skin Stop" } else { "Grab (G)" },
                         SculptMode::FormShape => "Form Shape (F)",
@@ -3584,8 +3765,9 @@ impl StudioApp {
                         SculptMode::MoveGizmo => "Drag ANY armor piece directly onto the body · Hold Ctrl (or Magnet): Snap to Body · Drag background / Right-drag: Orbit",
                         SculptMode::RotateGizmo => "Rotate (E): Drag armor or Red X / Green Y / Blue Z rings · Drag background / Right-drag: Orbit · Ctrl+Z: Undo",
                         SculptMode::ScaleGizmo => "Scale (R): Drag X/Y/Z cubes or Center diamond · Drag background / Right-drag: Orbit · Ctrl+Z: Undo",
-                        SculptMode::SkinClean => "Skin-Safe Clean (C): Paint to smooth bumps & lift clipping · Alt: Seat gently down to skin (NEVER crosses skin!) · [ / ]: Size",
+                        SculptMode::SkinClean => "Skin-Safe Clean (C): Paint to smooth bumps & lift clipping · Seam-locked, NEVER rips or crosses skin · [ / ]: Size",
                         SculptMode::SkinPush => "Skin-Stop Push (P): Paint to push outward · Alt+Paint: Push inward STOPPING DEAD at body skin! · [ / ]: Size",
+                        SculptMode::Shrink => "Shrink / Cinch Brush (K): Paint waist/sleeves to smoothly shrink inward (stops at skin, zero cracks) · Alt: Expand · [ / ]: Size",
                         SculptMode::SelectFaces => "Smart Paint-Select (B): Drag to paint faces · Shift+Click: Select Whole Island · Alt+Paint: Erase · Detach or Delete in Brush Bar!",
                         SculptMode::FormShape => "Form Shape Brush (F): Paint to conform armor onto body · Alt: Loosen · [ / ]: Brush Size",
                         SculptMode::RestoreDetails => "Restore Details Brush (D): Paint to restore crisp armor relief · Alt: Erase Sculpt · [ / ]: Brush Size",
@@ -4089,6 +4271,7 @@ impl StudioApp {
                 if i.key_pressed(egui::Key::R) { self.sculpt_mode = SculptMode::ScaleGizmo; }
                 if i.key_pressed(egui::Key::C) { self.sculpt_mode = SculptMode::SkinClean; }
                 if i.key_pressed(egui::Key::P) { self.sculpt_mode = SculptMode::SkinPush; }
+                if i.key_pressed(egui::Key::K) { self.sculpt_mode = SculptMode::Shrink; }
                 if i.key_pressed(egui::Key::B) { self.sculpt_mode = SculptMode::SelectFaces; }
                 if i.key_pressed(egui::Key::G) { self.sculpt_mode = SculptMode::Grab; }
                 if i.key_pressed(egui::Key::F) { self.sculpt_mode = SculptMode::FormShape; }
@@ -4451,10 +4634,12 @@ impl StudioApp {
                                         ws.evaluate(jbm_f, &self.sliders, false);
                                     }
                                 }
+                            } else {
+                                ws.sync_seam_sculpt(&self.edit_target);
                             }
                         }
                     }
-                } else if matches!(self.sculpt_mode, SculptMode::SkinClean | SculptMode::SkinPush) {
+                } else if matches!(self.sculpt_mode, SculptMode::SkinClean | SculptMode::SkinPush | SculptMode::Shrink) {
                     if let (Some(hit), Some(body), Some(ws)) = (self.hover_hit, ref_body_for_brush, self.armor_set.active_mut().map(|c| &mut c.workspace)) {
                         ws.apply_skin_safe_brush(
                             &body,
@@ -4931,71 +5116,67 @@ impl StudioApp {
 
         ui.add_space(4.0);
 
-        // 4. CUT & TRIM GEOMETRY (Collapsed by default so inspector stays super clean!)
-        egui::CollapsingHeader::new(RichText::new("Cut & Trim Geometry").color(GOLD).strong())
-            .default_open(false)
+        // 4. STRAIGHT-LINE SLICE, SPLIT & TRIM GEOMETRY (Razor-sharp plane slicing — zero jagged triangles!)
+        egui::CollapsingHeader::new(RichText::new("Slice at Straight Line & Trim").color(GOLD).strong())
+            .default_open(true)
             .show(ui, |ui| {
-                ui.checkbox(&mut self.plane_cut_preview, "Show 3D Plane Cut Guide");
+                ui.checkbox(&mut self.plane_cut_preview, "Show 3D Slice Line on Character");
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.plane_cut_axis, 2, "Z Height");
                     ui.selectable_value(&mut self.plane_cut_axis, 0, "X Side");
                     ui.selectable_value(&mut self.plane_cut_axis, 1, "Y Front");
                 });
-                if self.plane_cut_axis == 0 {
-                    ui.checkbox(&mut self.plane_cut_abs_x, "Mirror |X| (Cut Both Sleeves)");
-                }
                 let range = if self.plane_cut_axis == 2 { 0.0..=195.0 } else { -75.0..=75.0 };
-                ui.add(egui::Slider::new(&mut self.plane_cut_pos, range).text("Plane (cm)"));
+                if ui.add(egui::Slider::new(&mut self.plane_cut_pos, range).text("Line (cm)")).changed() {
+                    self.plane_cut_preview = true;
+                }
+                if self.plane_cut_axis == 2 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Jump:").size(10.5).color(MUTED));
+                        for (lbl, z) in [("Underbust", 122.0), ("Waist", 103.0), ("Hips", 92.0), ("Mid-Thigh", 72.0), ("Knees", 52.0)] {
+                            if ui.small_button(lbl).clicked() {
+                                self.plane_cut_pos = z;
+                                self.plane_cut_preview = true;
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 27.0],
+                        egui::Button::new(RichText::new("✂ Slice & Split into 2 Clean Pieces at Line").strong().color(Color32::WHITE)).fill(PRIMARY_FILL),
+                    )
+                    .on_hover_text("Exact triangle-plane slicing: clips every triangle crossing the line with interpolated UVs into 2 razor-straight pieces!")
+                    .clicked()
+                {
+                    let _ = self.slice_active_at_plane(self.plane_cut_axis, self.plane_cut_pos, "split");
+                }
+                ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cut Above").clicked() {
-                        let jbm_f = self.body_mode.is_jbm_f();
-                        let (axis, pos, abs_x) = (self.plane_cut_axis, self.plane_cut_pos, self.plane_cut_abs_x);
-                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
-                            let c = ws.plane_cut(axis, pos, true, abs_x);
-                            ws.evaluate(jbm_f, &self.sliders, true);
-                            self.set_status(format!("Cut {c} triangles."), false);
-                        }
+                    if ui.button("Slice Off Below Line").on_hover_text("Clean razor-straight crop removing everything below the line (great for raising hems/waists!)").clicked() {
+                        let _ = self.slice_active_at_plane(self.plane_cut_axis, self.plane_cut_pos, "trim_below");
                     }
-                    if ui.button("Cut Below").clicked() {
-                        let jbm_f = self.body_mode.is_jbm_f();
-                        let (axis, pos, abs_x) = (self.plane_cut_axis, self.plane_cut_pos, self.plane_cut_abs_x);
-                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
-                            let c = ws.plane_cut(axis, pos, false, abs_x);
-                            ws.evaluate(jbm_f, &self.sliders, true);
-                            self.set_status(format!("Cut {c} triangles."), false);
-                        }
+                    if ui.button("Slice Off Above Line").on_hover_text("Clean razor-straight crop removing everything above the line").clicked() {
+                        let _ = self.slice_active_at_plane(self.plane_cut_axis, self.plane_cut_pos, "trim_above");
                     }
                 });
                 ui.add_space(4.0);
                 let sel_count = self.active_ws().map(|w| w.mesh.selected_tri_count()).unwrap_or(0);
-                ui.label(RichText::new(format!("Face Brush Selection: {sel_count} tris")).size(11.5).color(MUTED));
+                ui.label(RichText::new(format!("Painted Region: {sel_count} tris")).size(11.2).color(MUTED));
                 ui.horizontal_wrapped(|ui| {
                     let paint_on = self.sculpt_mode == SculptMode::SelectFaces;
-                    if ui.selectable_label(paint_on, "Paint Select").clicked() {
+                    if ui.selectable_label(paint_on, "Paint Select (B)").clicked() {
                         self.sculpt_mode = if paint_on { SculptMode::Orbit } else { SculptMode::SelectFaces };
                     }
-                    if ui.add_enabled(sel_count > 0, egui::Button::new("Delete Sel")).clicked() {
-                        let jbm_f = self.body_mode.is_jbm_f();
-                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
-                            let c = ws.delete_selected_faces();
-                            ws.evaluate(jbm_f, &self.sliders, true);
-                            self.set_status(format!("Deleted {c} selected triangles."), false);
-                        }
+                    if ui.add_enabled(sel_count > 0, egui::Button::new("Detach Piece")).clicked() {
+                        let _ = self.detach_selected_piece(None);
                     }
-                    if ui.add_enabled(sel_count > 0, egui::Button::new("Keep Only Sel")).clicked() {
-                        let jbm_f = self.body_mode.is_jbm_f();
-                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
-                            let c = ws.keep_only_selected_faces();
-                            ws.evaluate(jbm_f, &self.sliders, true);
-                            self.set_status(format!("Kept selection, cut {c} outer triangles."), false);
-                        }
+                    if ui.add_enabled(sel_count > 0, egui::Button::new("Delete Sel")).clicked() {
+                        let _ = self.run_studio_command(StudioCommand::DeleteSelected);
                     }
                     if ui.button("Restore Cut").clicked() {
-                        let jbm_f = self.body_mode.is_jbm_f();
-                        if let Some(ws) = self.armor_set.active_mut().map(|c| &mut c.workspace) {
-                            ws.restore_cut_faces();
-                            ws.evaluate(jbm_f, &self.sliders, true);
-                        }
+                        let _ = self.run_studio_command(StudioCommand::RestoreCut);
                     }
                 });
             });
@@ -5043,6 +5224,7 @@ impl StudioApp {
         ui.label(RichText::new("SKIN-SAFE & SMART PAINT BRUSHES").color(GOLD).size(11.5).strong());
         ui.horizontal_wrapped(|ui| {
             for (m, label) in [
+                (SculptMode::Shrink, "Shrink / Cinch (K)"),
                 (SculptMode::SkinClean, "Skin Clean (C)"),
                 (SculptMode::SkinPush, "Skin Push (P)"),
                 (SculptMode::SelectFaces, "Smart Paint Select (B)"),

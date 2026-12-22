@@ -98,6 +98,7 @@ pub struct Mesh3D {
     pub bounds: Aabb,
     pub center: Vec3,
     pub neighbors: Option<Vec<Vec<u32>>>,
+    pub seam_groups: Option<Vec<Vec<u32>>>,
     pub bvh: Option<Bvh>,
     pub gpu_version: u64,
 }
@@ -152,6 +153,7 @@ impl Mesh3D {
             bounds,
             center,
             neighbors: None,
+            seam_groups: None,
             bvh: None,
             gpu_version: 1,
         };
@@ -171,21 +173,85 @@ impl Mesh3D {
         self.bvh = Some(Bvh::build(&self.working_pos, &self.indices, Some(&self.deleted_tris)));
     }
 
+    /// Groups coincident vertices (within 0.02 cm, e.g. UV seams & hard edges) so sculpting,
+    /// smoothing, shrinking, and ARAP conform keep seam vertices 100% locked together with ZERO cracks!
+    pub fn ensure_seam_groups(&mut self) -> &[Vec<u32>] {
+        if self.seam_groups.is_none() {
+            let mut buckets: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(self.base_pos.len());
+            for (i, &p) in self.base_pos.iter().enumerate() {
+                let k = ((p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32, (p.z * 50.0).round() as i32);
+                buckets.entry(k).or_default().push(i as u32);
+            }
+            let groups: Vec<Vec<u32>> = buckets.into_values().filter(|g| g.len() > 1).collect();
+            self.seam_groups = Some(groups);
+        }
+        self.seam_groups.as_deref().unwrap()
+    }
+
+    /// Locks all coincident UV-seam vertices to their exact shared average position so seams NEVER tear!
+    pub fn sync_seam_positions(&mut self, pts: &mut [Vec3]) {
+        self.ensure_seam_groups();
+        if let Some(ref groups) = self.seam_groups {
+            for grp in groups {
+                let mut avg = Vec3::ZERO;
+                let mut n = 0.0f32;
+                for &vi in grp {
+                    if let Some(&p) = pts.get(vi as usize) {
+                        avg += p;
+                        n += 1.0;
+                    }
+                }
+                if n > 1.0 {
+                    avg = avg / n;
+                    for &vi in grp {
+                        if let Some(slot) = pts.get_mut(vi as usize) {
+                            *slot = avg;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Seam-welded 1-ring vertex adjacency: vertices on either side of a UV seam share ALL
+    /// real 3D neighbors across the seam (excluding zero-length coincident seam duplicates).
     pub fn ensure_neighbors(&mut self) -> &[Vec<u32>] {
         if self.neighbors.is_none() {
-            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); self.base_pos.len()];
+            let nv = self.base_pos.len();
+            let mut buckets: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(nv);
+            let mut canon = vec![0u32; nv];
+            for (i, &p) in self.base_pos.iter().enumerate() {
+                let k = ((p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32, (p.z * 50.0).round() as i32);
+                let grp = buckets.entry(k).or_default();
+                grp.push(i as u32);
+                canon[i] = grp[0];
+            }
+            let mut cadj: HashMap<u32, Vec<u32>> = HashMap::with_capacity(buckets.len());
             for t in 0..(self.indices.len() / 3) {
-                let a = self.indices[t * 3];
-                let b = self.indices[t * 3 + 1];
-                let c = self.indices[t * 3 + 2];
+                if self.deleted_tris.get(t).copied().unwrap_or(false) {
+                    continue;
+                }
+                let a = canon[self.indices[t * 3] as usize];
+                let b = canon[self.indices[t * 3 + 1] as usize];
+                let c = canon[self.indices[t * 3 + 2] as usize];
                 for &(u, v) in &[(a, b), (b, c), (c, a), (b, a), (c, b), (a, c)] {
-                    let list = &mut adj[u as usize];
+                    if u == v { continue; }
+                    let list = cadj.entry(u).or_default();
                     if !list.contains(&v) {
                         list.push(v);
                     }
                 }
             }
+            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nv];
+            for i in 0..nv {
+                if let Some(list) = cadj.get(&canon[i]) {
+                    adj[i] = list.clone();
+                }
+            }
             self.neighbors = Some(adj);
+            if self.seam_groups.is_none() {
+                self.seam_groups = Some(buckets.into_values().filter(|g| g.len() > 1).collect());
+            }
         }
         self.neighbors.as_deref().unwrap()
     }
@@ -406,10 +472,136 @@ impl Mesh3D {
         self.base_norm = compute_smooth_normals(&self.base_pos, &self.indices, None);
         self.working_norm = compute_smooth_normals(&self.working_pos, &self.indices, None);
         self.neighbors = None;
+        self.seam_groups = None;
         self.recompute_bounds();
         self.rebuild_bvh();
         self.gpu_version += 1;
         (removed_tris, removed_islands, removed_verts)
+    }
+
+    /// Exact Straight-Line Triangle-Plane Slicer!
+    /// Mathematically clips every triangle crossing `coord[axis] == threshold` (interpolating BOTH
+    /// 3D positions and UVs seamlessly along every crossed edge) and returns `(above_mesh, below_mesh)`.
+    /// Unlike centroid deletion, this produces razor-sharp, straight cut lines with zero jagged triangles!
+    pub fn slice_at_plane(&self, axis: usize, threshold: f32, above_name: String, below_name: String) -> (Option<Mesh3D>, Option<Mesh3D>) {
+        let clip_one_side = |keep_above: bool, out_name: String| -> Option<Mesh3D> {
+            let nt = self.indices.len() / 3;
+            let mut out_pos: Vec<Vec3> = Vec::new();
+            let mut out_uv: Vec<Vec2> = Vec::new();
+            let mut out_idx: Vec<u32> = Vec::new();
+            let mut out_tmat: Vec<u32> = Vec::new();
+            let mut vert_cache: HashMap<(i32, i32, i32, i32, i32), u32> = HashMap::new();
+
+            let mut add_vert = |p: Vec3, uv: Vec2| -> u32 {
+                let key = (
+                    (p.x * 200.0).round() as i32,
+                    (p.y * 200.0).round() as i32,
+                    (p.z * 200.0).round() as i32,
+                    (uv.x * 10000.0).round() as i32,
+                    (uv.y * 10000.0).round() as i32,
+                );
+                *vert_cache.entry(key).or_insert_with(|| {
+                    let id = out_pos.len() as u32;
+                    out_pos.push(p);
+                    out_uv.push(uv);
+                    id
+                })
+            };
+
+            let eps = 1e-4f32;
+            let sign = if keep_above { 1.0 } else { -1.0 };
+
+            for t in 0..nt {
+                if self.deleted_tris.get(t).copied().unwrap_or(false) {
+                    continue;
+                }
+                let i0 = self.indices[t * 3] as usize;
+                let i1 = self.indices[t * 3 + 1] as usize;
+                let i2 = self.indices[t * 3 + 2] as usize;
+                let p = [self.working_pos[i0], self.working_pos[i1], self.working_pos[i2]];
+                let uv = [
+                    self.uvs.get(i0).copied().unwrap_or(Vec2::ZERO),
+                    self.uvs.get(i1).copied().unwrap_or(Vec2::ZERO),
+                    self.uvs.get(i2).copied().unwrap_or(Vec2::ZERO),
+                ];
+                let d = [
+                    (p[0].axis(axis) - threshold) * sign,
+                    (p[1].axis(axis) - threshold) * sign,
+                    (p[2].axis(axis) - threshold) * sign,
+                ];
+                let inside = [d[0] >= -eps, d[1] >= -eps, d[2] >= -eps];
+                let in_cnt = inside.iter().filter(|&&b| b).count();
+                let mat_id = self.tri_materials.get(t).copied().unwrap_or(0);
+
+                if in_cnt == 0 {
+                    continue;
+                } else if in_cnt == 3 {
+                    let a = add_vert(p[0], uv[0]);
+                    let b = add_vert(p[1], uv[1]);
+                    let c = add_vert(p[2], uv[2]);
+                    if a != b && b != c && c != a {
+                        out_idx.extend_from_slice(&[a, b, c]);
+                        out_tmat.push(mat_id);
+                    }
+                } else if in_cnt == 1 {
+                    let k = if inside[0] { 0 } else if inside[1] { 1 } else { 2 };
+                    let k1 = (k + 1) % 3;
+                    let k2 = (k + 2) % 3;
+                    let t1 = (d[k] / (d[k] - d[k1])).clamp(0.0, 1.0);
+                    let t2 = (d[k] / (d[k] - d[k2])).clamp(0.0, 1.0);
+                    let mut p01 = p[k] + (p[k1] - p[k]) * t1;
+                    let mut p02 = p[k] + (p[k2] - p[k]) * t2;
+                    match axis {
+                        0 => { p01.x = threshold; p02.x = threshold; }
+                        1 => { p01.y = threshold; p02.y = threshold; }
+                        _ => { p01.z = threshold; p02.z = threshold; }
+                    }
+                    let uv01 = Vec2::new(uv[k].x + (uv[k1].x - uv[k].x) * t1, uv[k].y + (uv[k1].y - uv[k].y) * t1);
+                    let uv02 = Vec2::new(uv[k].x + (uv[k2].x - uv[k].x) * t2, uv[k].y + (uv[k2].y - uv[k].y) * t2);
+                    let a = add_vert(p[k], uv[k]);
+                    let b = add_vert(p01, uv01);
+                    let c = add_vert(p02, uv02);
+                    if a != b && b != c && c != a {
+                        out_idx.extend_from_slice(&[a, b, c]);
+                        out_tmat.push(mat_id);
+                    }
+                } else {
+                    let k2 = if !inside[0] { 0 } else if !inside[1] { 1 } else { 2 };
+                    let k0 = (k2 + 1) % 3;
+                    let k1 = (k2 + 2) % 3;
+                    let t0 = (d[k0] / (d[k0] - d[k2])).clamp(0.0, 1.0);
+                    let t1 = (d[k1] / (d[k1] - d[k2])).clamp(0.0, 1.0);
+                    let mut p02 = p[k0] + (p[k2] - p[k0]) * t0;
+                    let mut p12 = p[k1] + (p[k2] - p[k1]) * t1;
+                    match axis {
+                        0 => { p02.x = threshold; p12.x = threshold; }
+                        1 => { p02.y = threshold; p12.y = threshold; }
+                        _ => { p02.z = threshold; p12.z = threshold; }
+                    }
+                    let uv02 = Vec2::new(uv[k0].x + (uv[k2].x - uv[k0].x) * t0, uv[k0].y + (uv[k2].y - uv[k0].y) * t0);
+                    let uv12 = Vec2::new(uv[k1].x + (uv[k2].x - uv[k1].x) * t1, uv[k1].y + (uv[k2].y - uv[k1].y) * t1);
+                    let a = add_vert(p[k0], uv[k0]);
+                    let b = add_vert(p[k1], uv[k1]);
+                    let c = add_vert(p12, uv12);
+                    let e = add_vert(p02, uv02);
+                    if a != b && b != c && c != a {
+                        out_idx.extend_from_slice(&[a, b, c]);
+                        out_tmat.push(mat_id);
+                    }
+                    if a != c && c != e && e != a {
+                        out_idx.extend_from_slice(&[a, c, e]);
+                        out_tmat.push(mat_id);
+                    }
+                }
+            }
+            if out_idx.len() < 3 {
+                return None;
+            }
+            let norms = compute_smooth_normals(&out_pos, &out_idx, None);
+            Some(Mesh3D::new(out_name, out_pos, norms, out_uv, out_idx, out_tmat, self.materials.clone(), Vec::new()))
+        };
+
+        (clip_one_side(true, above_name), clip_one_side(false, below_name))
     }
 
     /// Creates an X-mirrored copy (L <-> R) with flipped triangle winding so normals stay outward.
@@ -543,6 +735,7 @@ impl Mesh3D {
         self.morphs.clear();
         self.morph_index.clear();
         self.neighbors = None;
+        self.seam_groups = None;
         self.recompute_bounds();
         self.rebuild_bvh();
         self.gpu_version += 1;
@@ -565,8 +758,24 @@ pub fn compute_smooth_normals(pos: &[Vec3], indices: &[u32], deleted: Option<&[b
         n[ib] += fnrm;
         n[ic] += fnrm;
     }
-    for v in &mut n {
-        *v = v.normalize_or_zero();
+    if pos.len() > 3 {
+        let mut seam_n: HashMap<(i32, i32, i32), Vec3> = HashMap::with_capacity(pos.len());
+        for (i, &p) in pos.iter().enumerate() {
+            let k = ((p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32, (p.z * 50.0).round() as i32);
+            *seam_n.entry(k).or_insert(Vec3::ZERO) += n[i];
+        }
+        for (i, &p) in pos.iter().enumerate() {
+            let k = ((p.x * 50.0).round() as i32, (p.y * 50.0).round() as i32, (p.z * 50.0).round() as i32);
+            if let Some(&sn) = seam_n.get(&k) {
+                n[i] = sn.normalize_or_zero();
+            } else {
+                n[i] = n[i].normalize_or_zero();
+            }
+        }
+    } else {
+        for v in &mut n {
+            *v = v.normalize_or_zero();
+        }
     }
     n
 }
@@ -1036,6 +1245,7 @@ impl ArmorWorkspace {
             e[1] += d[1];
             e[2] += d[2];
         }
+        self.sync_seam_sculpt(target);
         moved
     }
 
@@ -1110,6 +1320,7 @@ impl ArmorWorkspace {
             e[1] += d[1];
             e[2] += d[2];
         }
+        self.sync_seam_sculpt(target);
     }
 
     /// Whole-mesh `Restore Details`: re-projects the armor's original high-frequency surface relief
@@ -1161,7 +1372,199 @@ impl ArmorWorkspace {
             e[1] += d[1];
             e[2] += d[2];
         }
+        self.sync_seam_sculpt(target);
         count
+    }
+
+    /// Synchronizes sculpt deltas across every coincident UV-seam group so UV seams stay 100% airtight!
+    pub fn sync_seam_sculpt(&mut self, target: &str) {
+        self.mesh.ensure_seam_groups();
+        let groups = match self.mesh.seam_groups.as_ref() {
+            Some(g) if !g.is_empty() => g.clone(),
+            _ => return,
+        };
+        let layer = self.layer_mut(target);
+        if layer.sculpt.is_empty() {
+            return;
+        }
+        for grp in &groups {
+            let mut any = false;
+            let mut sum = [0.0f32; 3];
+            for &vi in grp {
+                if let Some(&v) = layer.sculpt.get(&vi) {
+                    any = true;
+                    sum[0] += v[0];
+                    sum[1] += v[1];
+                    sum[2] += v[2];
+                }
+            }
+            if any {
+                let inv = 1.0 / grp.len() as f32;
+                let avg = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+                for &vi in grp {
+                    layer.sculpt.insert(vi, avg);
+                }
+            }
+        }
+    }
+
+    /// Selects all active triangles whose centroid Z lies inside `[z_min, z_max]`.
+    pub fn select_z_band(&mut self, z_min: f32, z_max: f32) -> usize {
+        let nt = self.mesh.indices.len() / 3;
+        let lo = z_min.min(z_max);
+        let hi = z_min.max(z_max);
+        let mut count = 0usize;
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] {
+                self.mesh.selected_tris[t] = false;
+                continue;
+            }
+            let ia = self.mesh.indices[t * 3] as usize;
+            let ib = self.mesh.indices[t * 3 + 1] as usize;
+            let ic = self.mesh.indices[t * 3 + 2] as usize;
+            let cz = (self.mesh.working_pos[ia].z + self.mesh.working_pos[ib].z + self.mesh.working_pos[ic].z) * (1.0 / 3.0);
+            let hit = cz >= lo && cz <= hi;
+            self.mesh.selected_tris[t] = hit;
+            if hit { count += 1; }
+        }
+        self.mesh.gpu_version += 1;
+        count
+    }
+
+    /// Soft-Feathered Regional Transform on the Painted Selection!
+    /// Smoothly raises/lowers (`raise_z_cm`), shrinks/expands inward/outward (`shrink_cm`),
+    /// and/or scales X/Y width (`scale_xy`) ONLY on the selected faces with a smooth cosine
+    /// falloff across `feather_cm` into the surrounding armor — seam-locked (zero cracks!) and
+    /// optionally Skin-Stop clamped so it NEVER penetrates inside the character skin!
+    pub fn transform_selected_feathered(
+        &mut self,
+        body: Option<&Mesh3D>,
+        target: &str,
+        raise_z_cm: f32,
+        shrink_cm: f32,
+        scale_xy: f32,
+        feather_cm: f32,
+        skin_stop: bool,
+        clearance_cm: f32,
+    ) -> usize {
+        let nt = self.mesh.indices.len() / 3;
+        let nv = self.mesh.working_pos.len();
+        if nt == 0 || nv == 0 {
+            return 0;
+        }
+        let mut sel_vert = vec![false; nv];
+        let mut sel_pts = Vec::new();
+        let mut centroid = Vec3::ZERO;
+        for t in 0..nt {
+            if self.mesh.deleted_tris[t] || !self.mesh.selected_tris[t] {
+                continue;
+            }
+            for k in 0..3 {
+                let vi = self.mesh.indices[t * 3 + k] as usize;
+                if !sel_vert[vi] {
+                    sel_vert[vi] = true;
+                    let p = self.mesh.working_pos[vi];
+                    sel_pts.push(p);
+                    centroid += p;
+                }
+            }
+        }
+        if sel_pts.is_empty() {
+            return 0;
+        }
+        centroid = centroid / (sel_pts.len() as f32);
+
+        let f_rad = feather_cm.max(0.1);
+        let f_rad2 = f_rad * f_rad;
+        let step = (sel_pts.len() / 800).max(1);
+        let sample_pts: Vec<Vec3> = sel_pts.iter().step_by(step).copied().collect();
+        let mut bb = Aabb::EMPTY;
+        for &p in &sample_pts { bb.expand_point(p); }
+        let pad_min = bb.min - Vec3::splat(f_rad);
+        let pad_max = bb.max + Vec3::splat(f_rad);
+
+        let pos = &self.mesh.working_pos;
+        let norm = &self.mesh.working_norm;
+        let clr = clearance_cm.max(0.15);
+
+        let deltas: Vec<(u32, [f32; 3])> = (0..nv)
+            .into_par_iter()
+            .filter_map(|i| {
+                let p = pos[i];
+                let w = if sel_vert[i] {
+                    1.0f32
+                } else {
+                    if p.x < pad_min.x || p.x > pad_max.x || p.y < pad_min.y || p.y > pad_max.y || p.z < pad_min.z || p.z > pad_max.z {
+                        return None;
+                    }
+                    let mut min_d2 = f_rad2;
+                    for &sp in &sample_pts {
+                        let d2 = (p - sp).len_sq();
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                        }
+                    }
+                    if min_d2 >= f_rad2 {
+                        return None;
+                    }
+                    let t = (min_d2.sqrt() / f_rad).clamp(0.0, 1.0);
+                    0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+                };
+                if w <= 1e-4 {
+                    return None;
+                }
+                let mut desired = p;
+                if (scale_xy - 1.0).abs() > 1e-4 {
+                    let s = 1.0 + (scale_xy - 1.0) * w;
+                    desired.x = centroid.x + (desired.x - centroid.x) * s;
+                    desired.y = centroid.y + (desired.y - centroid.y) * s;
+                }
+                if shrink_cm.abs() > 1e-4 {
+                    let inward_dir = if let Some(b) = body {
+                        if let Some(hit) = b.bvh.as_ref().and_then(|bvh| bvh.nearest_surface(&b.working_pos, &b.indices, p)) {
+                            let bn = interp_body_normal(b, hit.tri_idx, hit.bary);
+                            if bn.len_sq() > 0.25 { -bn } else { -norm[i] }
+                        } else {
+                            -norm[i]
+                        }
+                    } else {
+                        -norm[i]
+                    };
+                    desired += inward_dir * (shrink_cm * w);
+                }
+                if raise_z_cm.abs() > 1e-4 {
+                    desired.z += raise_z_cm * w;
+                }
+                if skin_stop {
+                    if let Some(b) = body {
+                        if let Some(clamped) = clamp_point_outside_body(desired, b, clr) {
+                            desired = clamped;
+                        }
+                    }
+                }
+                let d = desired - p;
+                if d.len_sq() > 1e-7 {
+                    Some((i as u32, d.to_array()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if deltas.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let moved = deltas.len();
+        let layer = self.layer_mut(target);
+        for (vi, d) in deltas {
+            let e = layer.sculpt.entry(vi).or_insert([0.0; 3]);
+            e[0] += d[0];
+            e[1] += d[1];
+            e[2] += d[2];
+        }
+        self.sync_seam_sculpt(target);
+        moved
     }
 
     /// Automatic anti-clipping clearance: pushes any armor vertex inside or closer than `margin_cm`
@@ -1258,6 +1661,7 @@ impl ArmorWorkspace {
     }
 
     /// Cut / delete triangles on one side of a plane (optionally mirrored on |X| for symmetric sleeve trimming).
+    #[allow(dead_code)]
     pub fn plane_cut(&mut self, axis: usize, threshold: f32, delete_above: bool, abs_x: bool) -> usize {
         self.push_undo();
         let mut cut = 0usize;
@@ -1672,6 +2076,7 @@ impl ArmorWorkspace {
             e[1] += d[1];
             e[2] += d[2];
         }
+        self.sync_seam_sculpt(target);
         count
     }
 
@@ -1756,7 +2161,6 @@ impl ArmorWorkspace {
                     }
                     SculptMode::SkinPush => {
                         let sign = if invert { -1.0 } else { 1.0 };
-                        // When pushing inward (Alt), push directly along body normal when near skin so it lands cleanly!
                         let dir = if invert {
                             if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) {
                                 if hit.dist_sq < 25.0 * 25.0 {
@@ -1771,6 +2175,16 @@ impl ArmorWorkspace {
                             norm[i]
                         };
                         p + dir * (w * strength * 0.72 * sign * target_scale)
+                    }
+                    SculptMode::Shrink => {
+                        let sign = if invert { 1.0 } else { -1.0 };
+                        let dir = if let Some(hit) = body_bvh.nearest_surface(&body.working_pos, &body.indices, p) {
+                            let bn = interp_body_normal(body, hit.tri_idx, hit.bary);
+                            if bn.len_sq() > 0.25 { bn } else { norm[i] }
+                        } else {
+                            norm[i]
+                        };
+                        p + dir * (w * strength * 0.78 * sign * target_scale)
                     }
                     _ => p,
                 };
@@ -1798,6 +2212,7 @@ impl ArmorWorkspace {
             e[1] += d[1];
             e[2] += d[2];
         }
+        self.sync_seam_sculpt(target);
     }
 
     pub fn apply_sculpt_brush(
@@ -1934,6 +2349,7 @@ impl ArmorWorkspace {
             }
             _ => {}
         }
+        self.sync_seam_sculpt(target);
     }
 
     pub fn export_override_entry(&self) -> Option<(String, Value)> {
@@ -1967,6 +2383,7 @@ pub enum SculptMode {
     Smooth,
     SkinClean,
     SkinPush,
+    Shrink,
     FormShape,
     RestoreDetails,
     SelectFaces,
@@ -2365,5 +2782,41 @@ mod tests {
         assert!(!ws.replace_mesh_preserving_config(m3));
         assert_eq!(ws.neutral.translate, [0.0; 3]);
         assert_eq!(ws.config.material_slots[0].color_param_name, "JBM_TrimGold");
+    }
+
+    #[test]
+    fn uv_seam_vertices_stay_locked_during_sculpt_and_exact_plane_slice_is_straight() {
+        let pos = vec![
+            Vec3::new(-10.0, 12.0, 100.0), Vec3::new(0.0, 12.0, 100.0), Vec3::new(0.0, 12.0, 120.0), Vec3::new(-10.0, 12.0, 120.0),
+            Vec3::new(0.0, 12.0, 100.0),   Vec3::new(10.0, 12.0, 100.0), Vec3::new(10.0, 12.0, 120.0), Vec3::new(0.0, 12.0, 120.0),
+        ];
+        let uvs = vec![
+            Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.0), Vec2::new(0.5, 1.0), Vec2::new(0.0, 1.0),
+            Vec2::new(0.5, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.5, 1.0),
+        ];
+        let idx = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mesh = Mesh3D::new("SeamArmor".into(), pos, vec![], uvs, idx, vec![0; 4], vec![], vec![]);
+        let mut ws = ArmorWorkspace::from_mesh(mesh, ArmorSlot::Torso, 'F', None);
+
+        ws.apply_sculpt_brush("neutral", 1.0, SculptMode::Push, Vec3::new(-2.0, 12.0, 110.0), 12.0, 0.8, false, false);
+        ws.evaluate(false, &HashMap::new(), true);
+        assert!((ws.mesh.working_pos[1] - ws.mesh.working_pos[4]).len() < 1e-4, "UV seam ripped at bottom!");
+        assert!((ws.mesh.working_pos[2] - ws.mesh.working_pos[7]).len() < 1e-4, "UV seam ripped at top!");
+
+        let (above, below) = ws.mesh.slice_at_plane(2, 110.0, "Upper".into(), "Lower".into());
+        let above = above.expect("upper half should exist");
+        let below = below.expect("lower half should exist");
+        assert!(above.base_pos.iter().all(|p| p.z >= 109.999), "Upper half has vertex below cut plane!");
+        assert!(below.base_pos.iter().all(|p| p.z <= 110.001), "Lower half has vertex above cut plane!");
+        assert!(above.base_pos.iter().any(|p| (p.z - 110.0).abs() < 1e-3), "Upper half missing cut-line verts!");
+        assert!(below.base_pos.iter().any(|p| (p.z - 110.0).abs() < 1e-3), "Lower half missing cut-line verts!");
+
+        let sel = ws.select_z_band(110.0, 125.0);
+        assert!(sel > 0);
+        let moved = ws.transform_selected_feathered(None, "neutral", 3.0, 0.0, 0.90, 5.0, false, 0.55);
+        assert!(moved > 0);
+        ws.evaluate(false, &HashMap::new(), true);
+        assert!((ws.mesh.working_pos[2] - ws.mesh.working_pos[7]).len() < 1e-4, "UV seam ripped during feathered raise/shrink!");
+        assert!(ws.mesh.working_pos[2].z > 122.5, "Expected upper edge raised ~+3cm, got {}", ws.mesh.working_pos[2].z);
     }
 }
