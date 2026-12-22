@@ -901,28 +901,71 @@ impl StudioApp {
                     .map(|(i, c)| {
                         let ref_m = if c.anchor == BodyAnchor::Head { head.or(body) } else { body };
                         let diag = ref_m.map(|b| smart_fit::evaluate_fit_diagnostics(&c.workspace.mesh, b));
-                        json!({
-                            "index": i,
-                            "name": c.name,
-                            "set_group": c.set_group,
-                            "anchor": c.anchor.label(),
-                            "visible": c.visible,
-                            "tris": c.workspace.mesh.active_tri_count(),
-                            "morphs": c.workspace.mesh.morphs.len(),
-                            "diagnostics": diag,
-                        })
+                        mcp_bridge::component_state_json(i, c, diag)
                     })
                     .collect();
+                let mod_sets = mcp_bridge::group_mod_rows_into_sets(&self.mod_rows, &self.chosen_ids);
                 Ok(json!({
                     "mode": "live_gui",
-                    "body_mode": match self.body_mode {
-                        BodyMode::VanillaFemale => "vanilla_female",
-                        BodyMode::JbmFemale => "jbm_female",
-                        BodyMode::VanillaMale => "vanilla_male",
+                    "tab": match self.tab {
+                        WorkspaceTab::ModConverter => "pak_trio",
+                        WorkspaceTab::Studio3D => "studio",
+                        WorkspaceTab::SetupUpdates => "setup",
                     },
+                    "inspector": match self.inspector {
+                        InspectorTab::TransformCut => "transform",
+                        InspectorTab::Sculpt => "sculpt",
+                        InspectorTab::Morphs => "morphs",
+                        InspectorTab::ShadersJbm => "jbm_dye",
+                        InspectorTab::Export => "export",
+                        InspectorTab::ScriptMcp => "script_mcp",
+                    },
+                    "body_mode": self.body_mode_str(),
+                    "edit_target": self.edit_target,
+                    "sculpt_mode": format!("{:?}", self.sculpt_mode),
                     "bodies_loaded": self.active_body().is_some(),
+                    "female_morphs_count": self.female_morph_names.len(),
+                    "male_morphs_count": self.male_morph_names.len(),
+                    "sliders": self.sliders,
                     "active_index": self.armor_set.active_idx,
+                    "armor_set_name": self.armor_set.name,
                     "components": comps,
+                    "slider_sweep": mcp_bridge::sweep_summary_json(&self.slider_sweep_results, true),
+                    "view": {
+                        "camera_preset": self.camera_preset_label,
+                        "yaw": self.camera.yaw,
+                        "pitch": self.camera.pitch,
+                        "dist": self.camera.dist,
+                        "target": self.camera.target.to_array(),
+                        "show_body": self.show_body,
+                        "show_head": self.show_head,
+                        "show_armor": self.show_armor,
+                        "textured": self.textured,
+                        "wireframe": self.wireframe,
+                        "clip_tint": self.clip_tint,
+                        "highlight": self.show_highlight,
+                        "highlight_strength": self.highlight_strength,
+                        "stretch_map": self.show_stretch_map,
+                        "outline": self.show_outline,
+                        "skeleton": self.show_skeleton,
+                        "lighting": mcp_bridge::lighting_to_json(&self.lighting),
+                    },
+                    "animation": {
+                        "active_index": self.active_anim_idx,
+                        "active_name": self.animations.get(self.active_anim_idx).map(|a| a.name.as_str()).unwrap_or("Rest Pose"),
+                        "playing": self.anim_playing,
+                        "time": self.anim_time,
+                        "speed": self.anim_speed,
+                        "clip_count": self.animations.len(),
+                    },
+                    "mod_converter": {
+                        "loaded": self.mod_input.is_some(),
+                        "busy": self.busy,
+                        "rows_count": self.mod_rows.len(),
+                        "selected_count": self.chosen_ids.len(),
+                        "sets": mod_sets,
+                        "output_zip": self.output_zip.as_ref().map(|p| p.display().to_string()),
+                    },
                 }))
             }
             "studio_import_mesh" => {
@@ -973,23 +1016,12 @@ impl StudioApp {
             }
             "studio_transform_piece" => {
                 let jbm_f = self.body_mode.is_jbm_f();
+                let target = args["target"].as_str().unwrap_or(&self.edit_target).to_string();
                 let ws = self.armor_set.active_mut().map(|c| &mut c.workspace).ok_or("No active piece")?;
-                ws.push_undo();
-                if let Some(arr) = args["translate"].as_array().filter(|a| a.len() == 3) {
-                    ws.neutral.translate = [arr[0].as_f64().unwrap_or(0.0) as f32, arr[1].as_f64().unwrap_or(0.0) as f32, arr[2].as_f64().unwrap_or(0.0) as f32];
-                }
-                if let Some(arr) = args["rotate_deg"].as_array().filter(|a| a.len() == 3) {
-                    ws.neutral.rotate_deg = [arr[0].as_f64().unwrap_or(0.0) as f32, arr[1].as_f64().unwrap_or(0.0) as f32, arr[2].as_f64().unwrap_or(0.0) as f32];
-                }
-                if let Some(arr) = args["scale"].as_array().filter(|a| a.len() == 3) {
-                    ws.neutral.scale = [arr[0].as_f64().unwrap_or(1.0) as f32, arr[1].as_f64().unwrap_or(1.0) as f32, arr[2].as_f64().unwrap_or(1.0) as f32];
-                }
-                if let Some(inf) = args["inflate"].as_f64() {
-                    ws.neutral.inflate = inf as f32;
-                }
+                mcp_bridge::apply_transform_args(ws, &target, &args);
                 ws.evaluate(jbm_f, &self.sliders, true);
                 self.measure_active_diagnostics();
-                Ok(json!({ "ok": true, "diagnostics": self.last_diagnostics }))
+                Ok(json!({ "ok": true, "target": target, "diagnostics": self.last_diagnostics }))
             }
             "studio_smart_fit" => {
                 if let Some(st) = args["style"].as_str() {
@@ -1049,8 +1081,16 @@ impl StudioApp {
                         _ => BodyMode::JbmFemale,
                     };
                 }
+                if args["clear_sliders"].as_bool().unwrap_or(false) {
+                    self.sliders.clear();
+                }
                 if let Some(preset) = args["preset"].as_str() {
-                    mcp_bridge::apply_morph_preset_map(&mut self.sliders, preset);
+                    if preset.trim().eq_ignore_ascii_case("jbm std") {
+                        self.body_mode = BodyMode::JbmFemale;
+                        self.sliders.clear();
+                    } else {
+                        mcp_bridge::apply_morph_preset_map(&mut self.sliders, preset);
+                    }
                 }
                 if let Some(obj) = args["sliders"].as_object() {
                     for (k, v) in obj {
@@ -1059,12 +1099,32 @@ impl StudioApp {
                         }
                     }
                 }
+                if let Some(et) = args["edit_target"].as_str() {
+                    self.edit_target = et.to_string();
+                }
                 self.refresh_body_deform();
                 self.refresh_armor_deform(true);
                 self.measure_active_diagnostics();
                 self.execute_live_mcp_tool("studio_get_state", json!({}))
             }
             "studio_set_view" => {
+                if let Some(tab) = args["tab"].as_str() {
+                    self.tab = match tab.to_ascii_lowercase().as_str() {
+                        "pak_trio" | "mods" | "converter" => WorkspaceTab::ModConverter,
+                        "setup" | "updates" => WorkspaceTab::SetupUpdates,
+                        _ => WorkspaceTab::Studio3D,
+                    };
+                }
+                if let Some(insp) = args["inspector"].as_str() {
+                    self.inspector = match insp.to_ascii_lowercase().as_str() {
+                        "sculpt" => InspectorTab::Sculpt,
+                        "morphs" => InspectorTab::Morphs,
+                        "jbm_dye" | "shaders" | "dye" => InspectorTab::ShadersJbm,
+                        "export" => InspectorTab::Export,
+                        "script_mcp" | "mcp" | "script" => InspectorTab::ScriptMcp,
+                        _ => InspectorTab::TransformCut,
+                    };
+                }
                 if let Some(bm) = args["body_mode"].as_str() {
                     self.body_mode = match bm.to_ascii_lowercase().as_str() {
                         "vanilla_male" | "male" => BodyMode::VanillaMale,
@@ -1082,15 +1142,39 @@ impl StudioApp {
                         "legs" => "Legs",
                         "front" => "Front",
                         "back" => "Back",
-                        "side" => "Side",
+                        "3q_front" => "3/4 Front",
+                        "3q_back" => "3/4 Back",
+                        "bust" => "Bust",
+                        "waist" => "Waist",
+                        "hips" => "Hips",
+                        "back_waist" => "Back Waist",
+                        "side" | "left" | "right" => "Side",
                         _ => "Full",
                     };
                 }
+                if let Some(v) = args["yaw"].as_f64() { self.camera.yaw = v as f32; }
+                if let Some(v) = args["pitch"].as_f64() { self.camera.pitch = (v as f32).clamp(-1.4, 1.4); }
+                if let Some(v) = args["dist"].as_f64() { self.camera.dist = (v as f32).clamp(25.0, 700.0); }
+                if let Some(arr) = args["target"].as_array().filter(|a| a.len() == 3) {
+                    self.camera.target = Vec3::new(
+                        arr[0].as_f64().unwrap_or(0.0) as f32,
+                        arr[1].as_f64().unwrap_or(0.0) as f32,
+                        arr[2].as_f64().unwrap_or(102.0) as f32,
+                    );
+                }
+                if let Some(b) = args["show_body"].as_bool() { self.show_body = b; }
+                if let Some(b) = args["show_head"].as_bool() { self.show_head = b; }
+                if let Some(b) = args["show_armor"].as_bool() { self.show_armor = b; }
+                if let Some(b) = args["textured"].as_bool() { self.textured = b; }
+                if let Some(b) = args["wireframe"].as_bool() { self.wireframe = b; }
+                if let Some(b) = args["clip_tint"].as_bool() { self.clip_tint = b; }
                 if let Some(b) = args["highlight"].as_bool() { self.show_highlight = b; }
+                if let Some(v) = args["highlight_strength"].as_f64() { self.highlight_strength = (v as f32).clamp(0.0, 1.0); }
                 if let Some(b) = args["stretch_map"].as_bool() { self.show_stretch_map = b; }
                 if let Some(b) = args["outline"].as_bool() { self.show_outline = b; }
                 if let Some(b) = args["skeleton"].as_bool() { self.show_skeleton = b; }
-                Ok(json!({ "ok": true }))
+                mcp_bridge::apply_lighting_args(&mut self.lighting, &args);
+                self.execute_live_mcp_tool("studio_get_state", json!({}))
             }
             "studio_run_script" => {
                 let script: FitScript = if let Some(p) = args["path"].as_str() {
@@ -1105,16 +1189,14 @@ impl StudioApp {
             "studio_export" => {
                 let out_path = PathBuf::from(args["out_path"].as_str().ok_or("Missing 'out_path'")?);
                 let sidecar = args["sidecar_textures"].as_bool().unwrap_or(true);
-                let ws = self.armor_set.active().map(|c| &c.workspace).ok_or("No active piece to export")?;
-                let (nv, nt, nm) = io_glb::export_glb_and_config(ws, &out_path)?;
-                let mut tex_n = 0usize;
-                if sidecar {
-                    if let Some(dir) = out_path.parent() {
-                        let stem = out_path.file_stem().unwrap_or_default().to_string_lossy();
-                        tex_n = export_workspace_textures(ws, dir, &stem);
-                    }
-                }
-                Ok(json!({ "exported": out_path.display().to_string(), "verts": nv, "tris": nt, "morphs": nm, "textures": tex_n }))
+                mcp_bridge::execute_export_tool(
+                    &self.armor_set,
+                    self.body_mode.sex(),
+                    &out_path,
+                    sidecar,
+                    args["merge_slot"].as_str(),
+                    args["export_set"].as_bool().unwrap_or(false),
+                )
             }
             "studio_command" => {
                 let cmd_str = args["command"].as_str().ok_or("Missing 'command'")?;
@@ -1208,6 +1290,385 @@ impl StudioApp {
                 let msg = self.optimize_to_game_budget(max_tex, do_dec, all)?;
                 let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
                 Ok(json!({ "message": msg, "state": state }))
+            }
+            "studio_pak_scan" => {
+                let p_str = args["path"].as_str().ok_or("Missing 'path'")?;
+                let path = PathBuf::from(p_str);
+                let inp = conversion::inspect(&self.root, path)?;
+                let (rows, chosen) = mcp_bridge::parse_inspected_rows(&inp);
+                let sets = mcp_bridge::group_mod_rows_into_sets(&rows, &chosen);
+                let eligible = chosen.len();
+                let sel = inp.selection();
+                self.mod_input = Some(inp);
+                self.mod_rows = rows.clone();
+                self.chosen_ids = chosen;
+                self.rigid_keys.clear();
+                self.hide_hair_keys.clear();
+                self.saved_mod_workspaces.clear();
+                self.output_zip = None;
+                self.comparisons.clear();
+                self.tab = WorkspaceTab::ModConverter;
+                self.set_status(format!("MCP scanned Pak Trio / Mod: {eligible} compatible piece(s) in {} set(s).", sets.len()), false);
+                Ok(json!({
+                    "name": sel["name"],
+                    "file": sel["file"],
+                    "compatible_count": eligible,
+                    "total_items": rows.len(),
+                    "sets": sets,
+                    "items": rows,
+                }))
+            }
+            "studio_pak_select" => {
+                if args["clear_loaded"].as_bool().unwrap_or(false) {
+                    self.mod_input = None;
+                    self.mod_rows.clear();
+                    self.chosen_ids.clear();
+                    self.rigid_keys.clear();
+                    self.hide_hair_keys.clear();
+                    self.saved_mod_workspaces.clear();
+                    self.output_zip = None;
+                    self.comparisons.clear();
+                    return Ok(json!({ "cleared": true }));
+                }
+                mcp_bridge::apply_pak_select_args(
+                    &self.mod_rows,
+                    &mut self.chosen_ids,
+                    &mut self.rigid_keys,
+                    &mut self.hide_hair_keys,
+                    &mut self.source_url,
+                    &args,
+                );
+                Ok(json!({
+                    "selected_count": self.chosen_ids.len(),
+                    "selected_ids": self.chosen_ids.iter().cloned().collect::<Vec<_>>(),
+                    "rigid_keys": self.rigid_keys.iter().cloned().collect::<Vec<_>>(),
+                    "hide_hair_keys": self.hide_hair_keys.iter().cloned().collect::<Vec<_>>(),
+                    "source_url": self.source_url,
+                    "sets": mcp_bridge::group_mod_rows_into_sets(&self.mod_rows, &self.chosen_ids),
+                }))
+            }
+            "studio_pak_open_studio" => {
+                let inp = self.mod_input.clone().ok_or("No Pak Trio / Mod scanned yet. Call studio_pak_scan first.")?;
+                let rows_to_load = mcp_bridge::select_rows_to_open(&self.mod_rows, &args)?;
+                let replace_set = args["replace_set"].as_bool().unwrap_or(args["set_name"].is_string());
+                self.stash_current_mod_workspace();
+                if replace_set {
+                    self.armor_set = ArmorSet::default();
+                    if let Some(sn) = args["set_name"].as_str() {
+                        self.armor_set.name = sn.to_string();
+                    }
+                    self.slider_sweep_results.clear();
+                }
+                let pref_sex = args["sex"].as_str().map(|s| s.to_ascii_uppercase());
+                let mut loaded = Vec::new();
+                for row in &rows_to_load {
+                    let want_m = match pref_sex.as_deref() {
+                        Some("M") => true,
+                        Some("F") => false,
+                        _ => self.body_mode == BodyMode::VanillaMale,
+                    };
+                    let (mut ws, label, anchor, sex, mp) = mcp_bridge::load_mod_row_workspace_sync(
+                        &self.root,
+                        &inp,
+                        row,
+                        want_m,
+                        &self.saved_mod_workspaces,
+                    )?;
+                    if sex == 'M' {
+                        self.body_mode = BodyMode::VanillaMale;
+                    } else if self.body_mode == BodyMode::VanillaMale {
+                        self.body_mode = BodyMode::JbmFemale;
+                    }
+                    ws.evaluate(self.body_mode.is_jbm_f(), &self.sliders, true);
+                    let nm = ws.mesh.morphs.len();
+                    let nslots = ws.config.material_slots.len();
+                    let idx = if let Some(pos) = self.armor_set.components.iter().position(|c| c.workspace.source_mod_mesh_path.as_deref() == Some(mp.as_str())) {
+                        self.armor_set.components[pos].workspace = ws;
+                        self.armor_set.active_idx = Some(pos);
+                        pos
+                    } else {
+                        self.armor_set.add_component(label.clone(), anchor, None, ws)
+                    };
+                    loaded.push(json!({ "index": idx, "name": label, "sex": sex.to_string(), "morphs": nm, "material_slots": nslots }));
+                }
+                self.tab = WorkspaceTab::Studio3D;
+                self.edit_target = "neutral".into();
+                if rows_to_load.len() > 1 {
+                    self.camera.frame("full");
+                    self.camera_preset_label = "Full";
+                } else if let Some(c) = self.armor_set.active() {
+                    self.frame_anchor(c.anchor);
+                }
+                self.refresh_body_deform();
+                self.refresh_armor_deform(true);
+                self.measure_active_diagnostics();
+                self.set_status(format!("MCP loaded {} piece(s) into 3D Studio.", loaded.len()), false);
+                Ok(json!({ "loaded": loaded, "state": self.execute_live_mcp_tool("studio_get_state", json!({}))? }))
+            }
+            "studio_pak_convert" => {
+                let inp = self.mod_input.clone().ok_or("No Pak Trio / Mod scanned yet. Call studio_pak_scan first.")?;
+                let ids = mcp_bridge::resolve_convert_ids(&self.mod_rows, &self.chosen_ids, &args)?;
+                let (rigid, hidden) = mcp_bridge::resolve_rigid_and_hair_ids(&self.mod_rows, &ids, &self.rigid_keys, &self.hide_hair_keys);
+                let overrides = self.collect_mod_overrides();
+                let (zip, pairs) = conversion::convert(
+                    &self.root,
+                    &inp,
+                    "Vanilla",
+                    "MeshOnly",
+                    &ids,
+                    self.source_url.trim(),
+                    &rigid,
+                    &hidden,
+                    Some(&overrides),
+                    |_, _| {},
+                )?;
+                let pak_trio_dir = zip.parent().map(|d| d.join("PakTrio"));
+                self.comparisons = pairs.as_array().cloned().unwrap_or_default();
+                self.output_zip = Some(zip.clone());
+                self.progress_pct = 100;
+                self.set_status(format!("MCP baked JBM Pak Trio: {}", zip.file_name().unwrap_or_default().to_string_lossy()), false);
+                Ok(json!({
+                    "converted_count": ids.len(),
+                    "output_zip": zip.display().to_string(),
+                    "pak_trio_dir": pak_trio_dir.filter(|d| d.is_dir()).map(|d| d.display().to_string()),
+                    "comparisons": pairs,
+                }))
+            }
+            "studio_auto_jbm" => {
+                if let Some(clr) = args["clearance_cm"].as_f64() {
+                    self.form_clearance_cm = (clr as f32).clamp(0.35, 1.5);
+                }
+                self.auto_apply_jbm_and_dyes_in_studio();
+                if let Some(pal) = args["palette"].as_str().and_then(mcp_bridge::parse_dye_palette) {
+                    for comp in &mut self.armor_set.components {
+                        if comp.visible {
+                            comp.workspace.apply_dye_palette(pal);
+                        }
+                    }
+                }
+                self.measure_active_diagnostics();
+                Ok(json!({
+                    "status": self.status_msg,
+                    "body_mode": self.body_mode_str(),
+                    "slider_sweep": mcp_bridge::sweep_summary_json(&self.slider_sweep_results, true),
+                    "state": self.execute_live_mcp_tool("studio_get_state", json!({}))?,
+                }))
+            }
+            "studio_sweep_sliders" => {
+                let all_pieces = args["all_pieces"].as_bool().unwrap_or(false);
+                let only_flagged = args["only_flagged"].as_bool().unwrap_or(false);
+                if all_pieces {
+                    let Some(body_template) = (if self.body_mode == BodyMode::VanillaMale {
+                        self.male_body.clone()
+                    } else {
+                        self.female_body.clone()
+                    }) else {
+                        return Err("Dragonwilds body not loaded yet.".into());
+                    };
+                    let jbm_f = self.body_mode.is_jbm_f();
+                    let names = if self.body_mode == BodyMode::VanillaMale {
+                        self.male_morph_names.clone()
+                    } else {
+                        self.female_morph_names.clone()
+                    };
+                    let mut out = Vec::new();
+                    for (i, c) in self.armor_set.components.iter().enumerate() {
+                        if !c.visible { continue; }
+                        let res = c.workspace.sweep_all_sliders(&body_template, jbm_f, &names);
+                        if self.armor_set.active_idx == Some(i) {
+                            self.slider_sweep_results = res.clone();
+                        }
+                        out.push(json!({ "index": i, "name": c.name, "sweep": mcp_bridge::sweep_summary_json(&res, only_flagged) }));
+                    }
+                    Ok(json!({ "body_mode": self.body_mode_str(), "pieces": out }))
+                } else {
+                    self.run_slider_sweep();
+                    Ok(json!({
+                        "body_mode": self.body_mode_str(),
+                        "sweep": mcp_bridge::sweep_summary_json(&self.slider_sweep_results, only_flagged),
+                    }))
+                }
+            }
+            "studio_autofix_sliders" => {
+                if let Some(clr) = args["clearance_cm"].as_f64() {
+                    self.form_clearance_cm = (clr as f32).clamp(0.40, 1.5);
+                }
+                let all_pieces = args["all_pieces"].as_bool().unwrap_or(false);
+                let explicit: Option<Vec<String>> = args["sliders"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+                if !all_pieces && explicit.is_none() {
+                    self.auto_fix_all_sliders();
+                } else {
+                    let Some(body_template) = (if self.body_mode == BodyMode::VanillaMale {
+                        self.male_body.clone()
+                    } else {
+                        self.female_body.clone()
+                    }) else {
+                        return Err("Dragonwilds body not loaded yet.".into());
+                    };
+                    let jbm_f = self.body_mode.is_jbm_f();
+                    let clr = self.form_clearance_cm.clamp(0.40, 1.5);
+                    let names = if self.body_mode == BodyMode::VanillaMale {
+                        self.male_morph_names.clone()
+                    } else {
+                        self.female_morph_names.clone()
+                    };
+                    let idxs: Vec<usize> = if all_pieces {
+                        (0..self.armor_set.components.len()).filter(|&i| self.armor_set.components[i].visible).collect()
+                    } else {
+                        self.armor_set.active_idx.into_iter().collect()
+                    };
+                    let sliders_snap = self.sliders.clone();
+                    for i in idxs {
+                        let ws = &mut self.armor_set.components[i].workspace;
+                        let targets: Vec<(String, f32)> = if let Some(ref list) = explicit {
+                            list.iter().map(|s| (s.clone(), 1.0)).collect()
+                        } else {
+                            ws.sweep_all_sliders(&body_template, jbm_f, &names)
+                                .into_iter()
+                                .filter(|r| r.clipping_verts > 0)
+                                .map(|r| (r.slider, r.weight))
+                                .collect()
+                        };
+                        if targets.is_empty() { continue; }
+                        ws.push_undo();
+                        for (s, w) in targets {
+                            let _ = ws.auto_fix_slider_clipping(&body_template, jbm_f, &s, w, clr);
+                        }
+                        ws.evaluate(jbm_f, &sliders_snap, true);
+                    }
+                    self.run_slider_sweep();
+                }
+                self.measure_active_diagnostics();
+                Ok(json!({
+                    "status": self.status_msg,
+                    "vanilla_neutral_untouched": true,
+                    "remaining_sweep": mcp_bridge::sweep_summary_json(&self.slider_sweep_results, true),
+                }))
+            }
+            "studio_configure_jbm_dye" => {
+                let msg = mcp_bridge::apply_jbm_dye_args(&mut self.armor_set, &args)?;
+                self.set_status(format!("MCP JBM/Dye: {msg}"), false);
+                let active_cfg = self.armor_set.active().map(|c| json!(&c.workspace.config));
+                Ok(json!({ "message": msg, "config": active_cfg }))
+            }
+            "studio_manage_piece" => {
+                let body_opt = self.active_body().cloned();
+                let sex = self.body_mode.sex();
+                let jbm_f = self.body_mode.is_jbm_f();
+                let msg = mcp_bridge::apply_manage_piece_args(&mut self.armor_set, body_opt.as_ref(), sex, jbm_f, &self.sliders, &args)?;
+                self.active_cage = None;
+                self.measure_active_diagnostics();
+                self.set_status(msg.clone(), false);
+                Ok(json!({ "message": msg, "state": self.execute_live_mcp_tool("studio_get_state", json!({}))? }))
+            }
+            "studio_sculpt_and_mask" => {
+                if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }
+                if let Some(sm) = args["sculpt_mode"].as_str().and_then(mcp_bridge::parse_sculpt_mode) {
+                    self.sculpt_mode = sm;
+                    if sm == SculptMode::Cage {
+                        self.ensure_active_cage();
+                    }
+                }
+                if let Some(v) = args["brush_radius"].as_f64() { self.brush_radius = (v as f32).clamp(0.5, 40.0); }
+                if let Some(v) = args["brush_strength"].as_f64() { self.brush_strength = (v as f32).clamp(0.05, 1.0); }
+                if let Some(b) = args["symmetry_x"].as_bool() { self.symmetry_x = b; }
+                if let Some(b) = args["skin_stop"].as_bool() { self.skin_stop_clamp = b; }
+                if let Some(b) = args["move_whole_set"].as_bool() { self.move_whole_set = b; }
+                if let Some(b) = args["magnet_snap"].as_bool() { self.magnet_snap = b; }
+                let body_opt = self.active_body().cloned();
+                let head_opt = self.active_head().cloned();
+                let sex = self.body_mode.sex();
+                let jbm_f = self.body_mode.is_jbm_f();
+                let msg = mcp_bridge::apply_sculpt_and_mask_args(
+                    &mut self.armor_set,
+                    body_opt.as_ref(),
+                    head_opt.as_ref(),
+                    sex,
+                    jbm_f,
+                    &self.sliders,
+                    &mut self.edit_target,
+                    &args,
+                )?;
+                self.active_cage = None;
+                self.measure_active_diagnostics();
+                self.set_status(msg.clone(), false);
+                Ok(json!({ "message": msg, "state": self.execute_live_mcp_tool("studio_get_state", json!({}))? }))
+            }
+            "studio_animation" => {
+                let action = args["action"].as_str().ok_or("Missing 'action'")?;
+                match action {
+                    "play" => {
+                        if self.active_anim_idx == 0 && self.animations.len() > 1 {
+                            self.active_anim_idx = 1;
+                        }
+                        self.anim_playing = true;
+                        self.apply_current_animation();
+                        Ok(json!({ "playing": true, "active_index": self.active_anim_idx, "time": self.anim_time }))
+                    }
+                    "pause" => {
+                        self.anim_playing = false;
+                        Ok(json!({ "playing": false, "active_index": self.active_anim_idx, "time": self.anim_time }))
+                    }
+                    "set_time" => {
+                        if let Some(t) = args["time"].as_f64() { self.anim_time = (t as f32).max(0.0); }
+                        if let Some(s) = args["speed"].as_f64() { self.anim_speed = (s as f32).clamp(0.1, 4.0); }
+                        self.apply_current_animation();
+                        Ok(json!({ "active_index": self.active_anim_idx, "time": self.anim_time, "speed": self.anim_speed }))
+                    }
+                    "reset_pose" => {
+                        self.reset_to_rest_pose();
+                        Ok(json!({ "active_index": 0, "playing": false }))
+                    }
+                    "select" => {
+                        let res = mcp_bridge::apply_animation_args_basic(&mut self.animations, &mut self.active_anim_idx, &args)?;
+                        self.anim_time = 0.0;
+                        if self.active_anim_idx == 0 {
+                            self.reset_to_rest_pose();
+                        } else {
+                            self.apply_current_animation();
+                        }
+                        Ok(res)
+                    }
+                    _ => mcp_bridge::apply_animation_args_basic(&mut self.animations, &mut self.active_anim_idx, &args),
+                }
+            }
+            "studio_project" => {
+                let action = args["action"].as_str().ok_or("Missing 'action'")?;
+                let p = PathBuf::from(args["path"].as_str().ok_or("Missing 'path'")?);
+                match action {
+                    "save" => {
+                        let msg = self.save_studio_project_to(&p)?;
+                        Ok(json!({ "saved": p.display().to_string(), "message": msg }))
+                    }
+                    "load" => {
+                        let msg = self.load_studio_project_file(&p)?;
+                        let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
+                        Ok(json!({ "loaded": p.display().to_string(), "message": msg, "state": state }))
+                    }
+                    other => Err(format!("Unknown project action '{other}'")),
+                }
+            }
+            "studio_setup_sync" => {
+                let res = mcp_bridge::execute_setup_sync_tool(
+                    &self.root,
+                    &args,
+                    Some((
+                        &mut self.female_body,
+                        &mut self.female_head,
+                        &mut self.male_body,
+                        &mut self.male_head,
+                        &mut self.female_morph_names,
+                        &mut self.male_morph_names,
+                    )),
+                )?;
+                self.config = updater::load_config();
+                self.vanilla_catalog = jbm_morphs::load_vanilla_armor_catalog(&updater::jbm_data_dir(), &self.root);
+                self.refresh_body_deform();
+                self.refresh_armor_deform(true);
+                Ok(res)
+            }
+            "studio_list_controls" => {
+                Ok(mcp_bridge::build_controls_catalog(&self.female_morph_names, &self.male_morph_names))
             }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
@@ -6849,9 +7310,10 @@ impl StudioApp {
                     });
                 });
                 ui.add_space(3.0);
+                let tool_count = mcp_bridge::mcp_tools_list().as_array().map(|a| a.len()).unwrap_or(32);
                 ui.label(
                     RichText::new(format!(
-                        "Exposes 11 Studio fitting & warp-analysis tools over localhost (127.0.0.1:{}/mcp) and stdio (--mcp) so AI agents or scripts can auto-fit, measure warp/clipping, and conform armor live.",
+                        "Exposes all {tool_count} Studio & Pak Trio controls (Pak scan/group/open/convert, Auto JBM + Dye, All-Slider Sweep & Auto-Fix, Sculpt/Mask/Cage/Slice, View/Lighting, Animation, Project Save/Load, Setup Sync) over localhost (127.0.0.1:{}/mcp) and stdio (--mcp).",
                         self.mcp_port
                     ))
                     .size(10.8)
