@@ -101,8 +101,13 @@ pub fn mcp_tools_list() -> Value {
         },
         {
             "name": "studio_split_parts",
-            "description": "Split the active combined armor mesh into separate grabbable parts (connected islands or Head/Torso/Legs zones).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Split a combined armor mesh (optional `index`, or active piece) into separate grabbable L/R or body-zone parts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": { "type": "integer", "description": "Optional component index to select and split (defaults to active piece)" }
+                }
+            }
         },
         {
             "name": "studio_transform_piece",
@@ -631,6 +636,12 @@ impl HeadlessSession {
                 Ok(json!({ "active_index": self.armor_set.active_idx }))
             }
             "studio_split_parts" => {
+                if let Some(i) = args["index"].as_u64() {
+                    let i = i as usize;
+                    if i < self.armor_set.components.len() {
+                        self.armor_set.active_idx = Some(i);
+                    }
+                }
                 let idx = self.armor_set.active_idx.ok_or("No active piece to split")?;
                 let comp = &self.armor_set.components[idx];
                 let base_name = comp.name.clone();

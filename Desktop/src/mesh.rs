@@ -4,7 +4,8 @@ use crate::math::{Aabb, Mat4, Vec2, Vec3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub const JBM3_MORPH_SCALE: f32 = 0.005;
@@ -679,94 +680,121 @@ impl Mesh3D {
         out
     }
 
-    /// Fast spatial vertex-clustering decimator to turn heavy 60k–800k tri Meshy meshes into
-    /// game-ready 6k–20k tri armor meshes cleanly while preserving UVs (seam-safe!) and material slots.
+    /// Pro-grade Garland-Heckbert QEM (Quadric Error Metrics) edge-collapse decimator!
+    /// Turns heavy 60k–800k tri Meshy scans into clean, watertight, hole-free 6k–20k game-ready meshes
+    /// while preserving thin shells (gauntlet cuffs, filigree, fingers), UV seams, and material dye slots.
     pub fn decimate(&mut self, target_tris: usize) -> usize {
         let cur_tris = self.active_tri_count();
         if cur_tris <= target_tris || target_tris < 100 {
             return cur_tris;
         }
-        let ext = self.bounds.extent();
-        let diag = ext.len().max(1.0);
-        let ratio = (target_tris as f32 / cur_tris as f32).clamp(0.004, 0.95);
-        // Grid cell size tuned to target vertex reduction (works from 10k up to 1M+ Meshy meshes!)
-        let mut cell = (diag / ((self.base_pos.len() as f32 * ratio).sqrt().max(8.0) * 1.35)).max(0.03);
 
-        let mut best_pos = Vec::new();
-        let mut best_uv = Vec::new();
-        let mut best_idx = Vec::new();
-        let mut best_tmat = Vec::new();
+        // Step 0: Collect active compact triangles & vertex positions/UVs/materials.
+        let mut work_pos: Vec<Vec3> = self.base_pos.clone();
+        let mut work_uv: Vec<Vec2> = if self.uvs.len() == self.base_pos.len() {
+            self.uvs.clone()
+        } else {
+            vec![Vec2::ZERO; self.base_pos.len()]
+        };
+        let mut work_idx: Vec<u32> = Vec::with_capacity(cur_tris * 3);
+        let mut work_tmat: Vec<u32> = Vec::with_capacity(cur_tris);
+        for t in 0..(self.indices.len() / 3) {
+            if self.deleted_tris[t] { continue; }
+            work_idx.push(self.indices[t * 3]);
+            work_idx.push(self.indices[t * 3 + 1]);
+            work_idx.push(self.indices[t * 3 + 2]);
+            work_tmat.push(self.tri_materials[t]);
+        }
 
-        for _attempt in 0..6 {
-            let inv = 1.0 / cell;
-            let mut buckets: HashMap<(i32, i32, i32, u32), Vec<usize>> = HashMap::new();
-            // Track dominant material per vertex so seams between dye slots don't collapse together
-            let mut vert_mat = vec![0u32; self.base_pos.len()];
-            for t in 0..(self.indices.len() / 3) {
-                if self.deleted_tris[t] { continue; }
-                let m = self.tri_materials[t];
-                vert_mat[self.indices[t * 3] as usize] = m;
-                vert_mat[self.indices[t * 3 + 1] as usize] = m;
-                vert_mat[self.indices[t * 3 + 2] as usize] = m;
+        // Step 1: For mega-poly Meshy scans (>95k tris), run ONE fine Normal-Bucketed pre-weld
+        // down to ~70k tris. Quantizing the vertex normal octant in the bucket key guarantees
+        // opposite sides of thin leather walls/filigree/fingers NEVER collapse into each other!
+        let pre_target = (target_tris * 5).clamp(55_000, 85_000);
+        if work_idx.len() / 3 > 95_000 && pre_target < work_idx.len() / 3 {
+            let vnorm = compute_smooth_normals(&work_pos, &work_idx, None);
+            let mut vmat = vec![0u32; work_pos.len()];
+            for (t, &m) in work_tmat.iter().enumerate() {
+                vmat[work_idx[t * 3] as usize] = m;
+                vmat[work_idx[t * 3 + 1] as usize] = m;
+                vmat[work_idx[t * 3 + 2] as usize] = m;
             }
-            for (i, &p) in self.base_pos.iter().enumerate() {
-                let key = (
-                    (p.x * inv).floor() as i32,
-                    (p.y * inv).floor() as i32,
-                    (p.z * inv).floor() as i32,
-                    vert_mat[i],
-                );
-                buckets.entry(key).or_default().push(i);
-            }
-            let mut remap = vec![0u32; self.base_pos.len()];
-            let mut new_pos = Vec::with_capacity(buckets.len());
-            let mut new_uv = Vec::with_capacity(buckets.len());
-            for verts in buckets.values() {
-                let id = new_pos.len() as u32;
-                let mut sp = Vec3::ZERO;
-                for &vi in verts {
-                    remap[vi] = id;
-                    sp += self.base_pos[vi];
+            let ext = self.bounds.extent();
+            let diag = ext.len().max(1.0);
+            let ratio = (pre_target as f32 / (work_idx.len() / 3) as f32).clamp(0.04, 0.90);
+            let mut cell = (diag / ((work_pos.len() as f32 * ratio).sqrt().max(24.0) * 1.45)).max(0.02);
+
+            for _attempt in 0..4 {
+                let inv = 1.0 / cell;
+                let mut buckets: HashMap<(i32, i32, i32, i8, i8, i8, u32), Vec<usize>> = HashMap::new();
+                for (i, &p) in work_pos.iter().enumerate() {
+                    let n = vnorm[i];
+                    // Quantize normal into 3x3x3 orientation bins so opposing walls never merge!
+                    let nx = (n.x * 1.5).round().clamp(-2.0, 2.0) as i8;
+                    let ny = (n.y * 1.5).round().clamp(-2.0, 2.0) as i8;
+                    let nz = (n.z * 1.5).round().clamp(-2.0, 2.0) as i8;
+                    let key = (
+                        (p.x * inv).floor() as i32,
+                        (p.y * inv).floor() as i32,
+                        (p.z * inv).floor() as i32,
+                        nx,
+                        ny,
+                        nz,
+                        vmat[i],
+                    );
+                    buckets.entry(key).or_default().push(i);
                 }
-                let mean_p = sp / (verts.len() as f32);
-                // Pick the UV of the vertex closest to the cluster centroid so UV seams NEVER smear across the texture!
-                let mut best_vi = verts[0];
-                let mut best_d2 = f32::INFINITY;
-                for &vi in verts {
-                    let d2 = (self.base_pos[vi] - mean_p).len_sq();
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_vi = vi;
+                let mut remap = vec![0u32; work_pos.len()];
+                let mut np = Vec::with_capacity(buckets.len());
+                let mut nuv = Vec::with_capacity(buckets.len());
+                for verts in buckets.values() {
+                    let id = np.len() as u32;
+                    let mut sp = Vec3::ZERO;
+                    for &vi in verts {
+                        remap[vi] = id;
+                        sp += work_pos[vi];
+                    }
+                    let mean_p = sp / (verts.len() as f32);
+                    let mut best_vi = verts[0];
+                    let mut best_d2 = f32::INFINITY;
+                    for &vi in verts {
+                        let d2 = (work_pos[vi] - mean_p).len_sq();
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_vi = vi;
+                        }
+                    }
+                    np.push(mean_p);
+                    nuv.push(work_uv[best_vi]);
+                }
+                let mut nidx = Vec::with_capacity(work_idx.len() / 2);
+                let mut nmat = Vec::with_capacity(work_tmat.len() / 2);
+                for t in 0..work_tmat.len() {
+                    let a = remap[work_idx[t * 3] as usize];
+                    let b = remap[work_idx[t * 3 + 1] as usize];
+                    let c = remap[work_idx[t * 3 + 2] as usize];
+                    if a != b && b != c && c != a {
+                        nidx.push(a);
+                        nidx.push(b);
+                        nidx.push(c);
+                        nmat.push(work_tmat[t]);
                     }
                 }
-                new_pos.push(mean_p);
-                new_uv.push(self.uvs.get(best_vi).copied().unwrap_or(Vec2::ZERO));
-            }
-            let mut new_idx = Vec::new();
-            let mut new_tmat = Vec::new();
-            for t in 0..(self.indices.len() / 3) {
-                if self.deleted_tris[t] { continue; }
-                let a = remap[self.indices[t * 3] as usize];
-                let b = remap[self.indices[t * 3 + 1] as usize];
-                let c = remap[self.indices[t * 3 + 2] as usize];
-                if a != b && b != c && c != a {
-                    new_idx.push(a);
-                    new_idx.push(b);
-                    new_idx.push(c);
-                    new_tmat.push(self.tri_materials[t]);
+                let nt = nidx.len() / 3;
+                if nt >= target_tris.max(500) && (nt <= (pre_target as f32 * 1.45) as usize || _attempt == 3) {
+                    work_pos = np;
+                    work_uv = nuv;
+                    work_idx = nidx;
+                    work_tmat = nmat;
+                    break;
                 }
+                let factor = ((nt.max(1) as f32) / (pre_target as f32)).sqrt().clamp(0.55, 1.85);
+                cell *= factor;
             }
-            let nt = new_idx.len() / 3;
-            best_pos = new_pos;
-            best_uv = new_uv;
-            best_idx = new_idx;
-            best_tmat = new_tmat;
-            if nt <= (target_tris as f32 * 1.25) as usize && nt >= (target_tris as f32 * 0.65) as usize {
-                break;
-            }
-            let factor = ((nt.max(1) as f32) / (target_tris as f32)).sqrt().clamp(0.55, 2.2);
-            cell *= factor;
         }
+
+        // Step 2: Exact Garland-Heckbert QEM Edge-Collapse down to `target_tris`!
+        let (best_pos, best_uv, best_idx, best_tmat) =
+            qem_decimate_mesh(&work_pos, &work_uv, &work_idx, &work_tmat, target_tris);
 
         if best_idx.is_empty() {
             return cur_tris;
@@ -2952,6 +2980,459 @@ pub fn parse_jbm3(bytes: &[u8]) -> Result<Vec<Mesh3D>, String> {
     Ok(out)
 }
 
+/// Symmetric 4×4 Garland-Heckbert Quadric Error Matrix stored as 10 upper-triangular `f64`s.
+#[derive(Clone, Copy, Default)]
+struct SymQuadric([f64; 10]);
+
+impl SymQuadric {
+    fn add_plane(&mut self, n: Vec3, p0: Vec3, weight: f64) {
+        let a = n.x as f64;
+        let b = n.y as f64;
+        let c = n.z as f64;
+        let d = -(a * p0.x as f64 + b * p0.y as f64 + c * p0.z as f64);
+        self.0[0] += weight * a * a;
+        self.0[1] += weight * a * b;
+        self.0[2] += weight * a * c;
+        self.0[3] += weight * a * d;
+        self.0[4] += weight * b * b;
+        self.0[5] += weight * b * c;
+        self.0[6] += weight * b * d;
+        self.0[7] += weight * c * c;
+        self.0[8] += weight * c * d;
+        self.0[9] += weight * d * d;
+    }
+
+    fn add(&self, o: &Self) -> Self {
+        let mut r = [0.0f64; 10];
+        for i in 0..10 {
+            r[i] = self.0[i] + o.0[i];
+        }
+        Self(r)
+    }
+
+    fn eval(&self, p: Vec3) -> f64 {
+        let x = p.x as f64;
+        let y = p.y as f64;
+        let z = p.z as f64;
+        let q = &self.0;
+        let v = q[0] * x * x
+            + 2.0 * q[1] * x * y
+            + 2.0 * q[2] * x * z
+            + 2.0 * q[3] * x
+            + q[4] * y * y
+            + 2.0 * q[5] * y * z
+            + 2.0 * q[6] * y
+            + q[7] * z * z
+            + 2.0 * q[8] * z
+            + q[9];
+        v.max(0.0)
+    }
+
+    fn optimal_point(&self, pu: Vec3, pv: Vec3, pin_u: bool, pin_v: bool) -> (Vec3, f64) {
+        if pin_u && !pin_v {
+            return (pu, self.eval(pu));
+        }
+        if pin_v && !pin_u {
+            return (pv, self.eval(pv));
+        }
+        let q = &self.0;
+        let (a00, a01, a02) = (q[0], q[1], q[2]);
+        let (a11, a12, a22) = (q[4], q[5], q[7]);
+        let det = a00 * (a11 * a22 - a12 * a12)
+            - a01 * (a01 * a22 - a12 * a02)
+            + a02 * (a01 * a12 - a11 * a02);
+        let mid = (pu + pv) * 0.5;
+        let edge_len = (pv - pu).len().max(1e-4);
+
+        if det.abs() > 1e-10 {
+            let inv = 1.0 / det;
+            let c00 = (a11 * a22 - a12 * a12) * inv;
+            let c01 = (a02 * a12 - a01 * a22) * inv;
+            let c02 = (a01 * a12 - a02 * a11) * inv;
+            let c11 = (a00 * a22 - a02 * a02) * inv;
+            let c12 = (a01 * a02 - a00 * a12) * inv;
+            let c22 = (a00 * a11 - a01 * a01) * inv;
+            let (b0, b1, b2) = (-q[3], -q[6], -q[8]);
+            let px = (c00 * b0 + c01 * b1 + c02 * b2) as f32;
+            let py = (c01 * b0 + c11 * b1 + c12 * b2) as f32;
+            let pz = (c02 * b0 + c12 * b1 + c22 * b2) as f32;
+            if px.is_finite() && py.is_finite() && pz.is_finite() {
+                let p = Vec3::new(px, py, pz);
+                if (p - mid).len() <= edge_len * 1.25 {
+                    return (p, self.eval(p));
+                }
+            }
+        }
+        let cu = self.eval(pu);
+        let cv = self.eval(pv);
+        let cm = self.eval(mid);
+        if cm <= cu && cm <= cv {
+            (mid, cm)
+        } else if cu <= cv {
+            (pu, cu)
+        } else {
+            (pv, cv)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QemEdgeCand {
+    cost: f64,
+    u: u32,
+    v: u32,
+    ver_u: u32,
+    ver_v: u32,
+    target: Vec3,
+}
+
+impl PartialEq for QemEdgeCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost.to_bits() == other.cost.to_bits() && self.u == other.u && self.v == other.v
+    }
+}
+impl Eq for QemEdgeCand {}
+impl PartialOrd for QemEdgeCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for QemEdgeCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap: smaller cost has HIGHER priority
+        other
+            .cost
+            .partial_cmp(&self.cost)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| self.u.cmp(&other.u))
+            .then_with(|| self.v.cmp(&other.v))
+    }
+}
+
+/// Garland-Heckbert Quadric Error Metrics edge-collapse decimation.
+/// Preserves thin double-walled shells (never collapses front/back walls together), UV seams,
+/// open cuffs/hems, and dye material slots while avoiding Swiss-cheese holes or flipped normals.
+fn qem_decimate_mesh(
+    in_pos: &[Vec3],
+    in_uv: &[Vec2],
+    in_idx: &[u32],
+    in_tmat: &[u32],
+    target_tris: usize,
+) -> (Vec<Vec3>, Vec<Vec2>, Vec<u32>, Vec<u32>) {
+    let nv = in_pos.len();
+    let nt = in_idx.len() / 3;
+    if nt <= target_tris || nv < 4 {
+        return (in_pos.to_vec(), in_uv.to_vec(), in_idx.to_vec(), in_tmat.to_vec());
+    }
+
+    let mut pos = in_pos.to_vec();
+    let mut uv = in_uv.to_vec();
+    let mut tris: Vec<[u32; 3]> = (0..nt)
+        .map(|t| [in_idx[t * 3], in_idx[t * 3 + 1], in_idx[t * 3 + 2]])
+        .collect();
+    let mut tri_alive = vec![true; nt];
+    let mut live_tris = nt;
+
+    let mut v_tris: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    let mut v_mat: Vec<u32> = vec![0; nv];
+    let mut v_mat_mixed: Vec<bool> = vec![false; nv];
+    let mut v_mat_set: Vec<bool> = vec![false; nv];
+    let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(nt * 3 / 2);
+
+    for t in 0..nt {
+        let [a, b, c] = tris[t];
+        if a == b || b == c || c == a {
+            tri_alive[t] = false;
+            live_tris -= 1;
+            continue;
+        }
+        let m = in_tmat.get(t).copied().unwrap_or(0);
+        for &v in &[a, b, c] {
+            let vi = v as usize;
+            v_tris[vi].push(t as u32);
+            if !v_mat_set[vi] {
+                v_mat[vi] = m;
+                v_mat_set[vi] = true;
+            } else if v_mat[vi] != m {
+                v_mat_mixed[vi] = true;
+            }
+        }
+        for &(p, q) in &[(a, b), (b, c), (c, a)] {
+            let key = if p < q { (p, q) } else { (q, p) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    // Build per-vertex plane quadrics + strong perpendicular wall planes on boundary/UV-seam edges!
+    let mut quadrics = vec![SymQuadric::default(); nv];
+    let mut is_boundary = vec![false; nv];
+    for t in 0..nt {
+        if !tri_alive[t] { continue; }
+        let [a, b, c] = tris[t];
+        let (pa, pb, pc) = (pos[a as usize], pos[b as usize], pos[c as usize]);
+        let cross = (pc - pa).cross(pb - pa);
+        let area2 = cross.len();
+        if area2 < 1e-8 { continue; }
+        let n = cross / area2;
+        let w = (area2 as f64 * 0.5).max(1e-6);
+        quadrics[a as usize].add_plane(n, pa, w);
+        quadrics[b as usize].add_plane(n, pb, w);
+        quadrics[c as usize].add_plane(n, pc, w);
+
+        for &(e0, e1) in &[(a, b), (b, c), (c, a)] {
+            let key = if e0 < e1 { (e0, e1) } else { (e1, e0) };
+            if edge_counts.get(&key).copied().unwrap_or(0) == 1 {
+                is_boundary[e0 as usize] = true;
+                is_boundary[e1 as usize] = true;
+                let ed = pos[e1 as usize] - pos[e0 as usize];
+                let bn = n.cross(ed).normalize_or_zero();
+                if bn.len_sq() > 0.5 {
+                    let bw = (ed.len() as f64).max(0.05) * 18.0;
+                    quadrics[e0 as usize].add_plane(bn, pos[e0 as usize], bw);
+                    quadrics[e1 as usize].add_plane(bn, pos[e1 as usize], bw);
+                }
+            }
+        }
+    }
+
+    let mut vert_alive = vec![true; nv];
+    let mut vert_ver = vec![0u32; nv];
+
+    let eval_edge = |u: u32,
+                     v: u32,
+                     pos: &[Vec3],
+                     uv: &[Vec2],
+                     quadrics: &[SymQuadric],
+                     is_boundary: &[bool],
+                     v_mat: &[u32],
+                     v_mat_mixed: &[bool],
+                     vert_ver: &[u32],
+                     boundary_penalty: f64|
+     -> Option<QemEdgeCand> {
+        let (ui, vi) = (u as usize, v as usize);
+        if ui == vi || v_mat[ui] != v_mat[vi] || v_mat_mixed[ui] || v_mat_mixed[vi] {
+            return None;
+        }
+        // Keep UV seam jumps sharp (never smear across disjoint UV islands)
+        let du = uv[ui].x - uv[vi].x;
+        let dv = uv[ui].y - uv[vi].y;
+        if du * du + dv * dv > 0.04 {
+            return None;
+        }
+        let q = quadrics[ui].add(&quadrics[vi]);
+        let (bu, bv) = (is_boundary[ui], is_boundary[vi]);
+        let (target, mut cost) = q.optimal_point(pos[ui], pos[vi], bu, bv);
+        if bu && bv {
+            cost *= boundary_penalty;
+        } else if bu || bv {
+            cost *= 1.5;
+        }
+        // Tiny edge-length tie-breaker keeps triangles well-shaped on flat regions!
+        let elen = (pos[vi] - pos[ui]).len() as f64;
+        cost += elen * elen * 1e-6;
+        Some(QemEdgeCand {
+            cost,
+            u,
+            v,
+            ver_u: vert_ver[ui],
+            ver_v: vert_ver[vi],
+            target,
+        })
+    };
+
+    let mut heap: BinaryHeap<QemEdgeCand> = BinaryHeap::with_capacity(edge_counts.len());
+    for &(u, v) in edge_counts.keys() {
+        if let Some(cand) = eval_edge(u, v, &pos, &uv, &quadrics, &is_boundary, &v_mat, &v_mat_mixed, &vert_ver, 6.0) {
+            heap.push(cand);
+        }
+    }
+
+    let mut collapsed_edges = 0usize;
+    let max_iters = nt * 4;
+    let mut iters = 0usize;
+
+    while live_tris > target_tris && iters < max_iters {
+        let Some(cand) = heap.pop() else { break; };
+        iters += 1;
+        let (ui, vi) = (cand.u as usize, cand.v as usize);
+        if !vert_alive[ui] || !vert_alive[vi] || vert_ver[ui] != cand.ver_u || vert_ver[vi] != cand.ver_v {
+            continue;
+        }
+
+        // Verify topological safety (manifold link condition + normal-flip guard) across incident triangles!
+        let mut safe = true;
+        let mut shared_tris = 0usize;
+        let mut seen_tris: Vec<u32> = Vec::with_capacity(v_tris[ui].len() + v_tris[vi].len());
+        let mut u_nbrs: Vec<u32> = Vec::with_capacity(12);
+        let mut v_nbrs: Vec<u32> = Vec::with_capacity(12);
+        for &ti in &v_tris[ui] {
+            let t = ti as usize;
+            if !tri_alive[t] { continue; }
+            let [a, b, c] = tris[t];
+            if a == cand.v || b == cand.v || c == cand.v {
+                shared_tris += 1;
+            }
+            for &w in &[a, b, c] {
+                if w != cand.u && w != cand.v && !u_nbrs.contains(&w) {
+                    u_nbrs.push(w);
+                }
+            }
+        }
+        for &ti in &v_tris[vi] {
+            let t = ti as usize;
+            if !tri_alive[t] { continue; }
+            for &w in &tris[t] {
+                if w != cand.u && w != cand.v && !v_nbrs.contains(&w) {
+                    v_nbrs.push(w);
+                }
+            }
+        }
+        // Manifold link condition: number of shared neighbors must equal `shared_tris` (1 on boundary, 2 interior).
+        // Prevents pinching thin tubes/fingers or creating non-manifold flaps!
+        let common_nbrs = u_nbrs.iter().filter(|w| v_nbrs.contains(w)).count();
+        if shared_tris == 0 || shared_tris > 2 || common_nbrs != shared_tris {
+            continue;
+        }
+        // Don't collapse an edge connecting two SEPARATE boundary loops (e.g. top rim to bottom rim across a single strip)
+        if shared_tris == 2 && is_boundary[ui] && is_boundary[vi] {
+            continue;
+        }
+
+        for &ti in v_tris[ui].iter().chain(v_tris[vi].iter()) {
+            let t = ti as usize;
+            if !tri_alive[t] || seen_tris.contains(&ti) { continue; }
+            seen_tris.push(ti);
+            let [a, b, c] = tris[t];
+            let has_u = a == cand.u || b == cand.u || c == cand.u;
+            let has_v = a == cand.v || b == cand.v || c == cand.v;
+            if has_u && has_v {
+                continue;
+            }
+            let pa = pos[a as usize];
+            let pb = pos[b as usize];
+            let pc = pos[c as usize];
+            let old_n = (pc - pa).cross(pb - pa);
+
+            let na = if a == cand.u || a == cand.v { cand.target } else { pa };
+            let nb = if b == cand.u || b == cand.v { cand.target } else { pb };
+            let nc = if c == cand.u || c == cand.v { cand.target } else { pc };
+            let new_n = (nc - na).cross(nb - na);
+            if old_n.len_sq() > 1e-10 {
+                if new_n.len_sq() <= 1e-12 {
+                    safe = false;
+                    break;
+                }
+                if old_n.normalize_or_zero().dot(new_n.normalize_or_zero()) < 0.25 {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe {
+            continue;
+        }
+
+        // Commit collapse: merge `v` into `u`!
+        let pu = pos[ui];
+        let pv = pos[vi];
+        let edge_vec = pv - pu;
+        let elen2 = edge_vec.len_sq();
+        let t_uv = if elen2 > 1e-10 {
+            ((cand.target - pu).dot(edge_vec) / elen2).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        pos[ui] = cand.target;
+        uv[ui] = Vec2::new(
+            uv[ui].x + (uv[vi].x - uv[ui].x) * t_uv,
+            uv[ui].y + (uv[vi].y - uv[ui].y) * t_uv,
+        );
+        quadrics[ui] = quadrics[ui].add(&quadrics[vi]);
+        is_boundary[ui] = is_boundary[ui] || is_boundary[vi];
+        vert_alive[vi] = false;
+        vert_ver[ui] = vert_ver[ui].wrapping_add(1);
+        vert_ver[vi] = vert_ver[vi].wrapping_add(1);
+        collapsed_edges += 1;
+
+        // Reassign v's triangles to u, kill degenerate triangles
+        let moved_tris: Vec<u32> = std::mem::take(&mut v_tris[vi]);
+        for ti in moved_tris {
+            let t = ti as usize;
+            if !tri_alive[t] { continue; }
+            for slot in &mut tris[t] {
+                if *slot == cand.v {
+                    *slot = cand.u;
+                }
+            }
+            let [a, b, c] = tris[t];
+            if a == b || b == c || c == a {
+                tri_alive[t] = false;
+                live_tris = live_tris.saturating_sub(1);
+            } else {
+                v_tris[ui].push(ti);
+            }
+        }
+        // Prune dead triangles from u's list and collect unique living neighbor vertices
+        v_tris[ui].retain(|&ti| {
+            let t = ti as usize;
+            if !tri_alive[t] {
+                return false;
+            }
+            let [a, b, c] = tris[t];
+            if a == b || b == c || c == a {
+                tri_alive[t] = false;
+                live_tris = live_tris.saturating_sub(1);
+                return false;
+            }
+            true
+        });
+        let mut neighbors: Vec<u32> = Vec::new();
+        for &ti in &v_tris[ui] {
+            for &w in &tris[ti as usize] {
+                if w != cand.u && vert_alive[w as usize] && !neighbors.contains(&w) {
+                    neighbors.push(w);
+                }
+            }
+        }
+        for w in neighbors {
+            if let Some(next) = eval_edge(cand.u, w, &pos, &uv, &quadrics, &is_boundary, &v_mat, &v_mat_mixed, &vert_ver, 6.0) {
+                heap.push(next);
+            }
+        }
+    }
+
+    if collapsed_edges == 0 {
+        return (in_pos.to_vec(), in_uv.to_vec(), in_idx.to_vec(), in_tmat.to_vec());
+    }
+
+    // Compact surviving vertices & triangles
+    let mut remap = vec![u32::MAX; nv];
+    let mut out_pos = Vec::with_capacity(nv / 2);
+    let mut out_uv = Vec::with_capacity(nv / 2);
+    let mut out_idx = Vec::with_capacity(live_tris * 3);
+    let mut out_tmat = Vec::with_capacity(live_tris);
+
+    for t in 0..nt {
+        if !tri_alive[t] { continue; }
+        let [a, b, c] = tris[t];
+        if a == b || b == c || c == a { continue; }
+        let mut mapped = [0u32; 3];
+        for (k, &orig) in [a, b, c].iter().enumerate() {
+            let oi = orig as usize;
+            if remap[oi] == u32::MAX {
+                remap[oi] = out_pos.len() as u32;
+                out_pos.push(pos[oi]);
+                out_uv.push(uv[oi]);
+            }
+            mapped[k] = remap[oi];
+        }
+        out_idx.extend_from_slice(&mapped);
+        out_tmat.push(in_tmat.get(t).copied().unwrap_or(0));
+    }
+
+    (out_pos, out_uv, out_idx, out_tmat)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3239,5 +3720,77 @@ mod tests {
         assert!(ws.mesh.deleted_tris[2] && ws.mesh.deleted_tris[3], "Thin hollow inner wall must be stripped!");
         assert!(!ws.mesh.deleted_tris[4] && !ws.mesh.deleted_tris[5], "Protruding 3D hip pouch back face must stay intact!");
         assert!(!ws.mesh.deleted_tris[6] && !ws.mesh.deleted_tris[7], "Protruding 3D hip pouch front face must stay intact!");
+    }
+
+    #[test]
+    fn qem_decimate_preserves_thin_hollow_shell_without_holes() {
+        // Build a dense thin double-walled hollow gauntlet cuff (outer r=5.0 cm, inner r=4.8 cm, 0.2 cm wall thickness!)
+        let segs = 64usize;
+        let rings = 32usize;
+        let mut pos = Vec::new();
+        let mut uv = Vec::new();
+        let mut idx = Vec::new();
+        for (shell, &(rad, flip)) in [(5.0f32, false), (4.8f32, true)].iter().enumerate() {
+            let base = pos.len() as u32;
+            for r in 0..=rings {
+                let z = r as f32 * 0.6;
+                let v = r as f32 / rings as f32;
+                for s in 0..segs {
+                    let ang = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                    pos.push(Vec3::new(rad * ang.cos(), rad * ang.sin(), z));
+                    uv.push(Vec2::new(s as f32 / segs as f32 * 0.45 + shell as f32 * 0.5, v));
+                }
+            }
+            for r in 0..rings {
+                for s in 0..segs {
+                    let s2 = (s + 1) % segs;
+                    let a = base + (r * segs + s) as u32;
+                    let b = base + (r * segs + s2) as u32;
+                    let c = base + ((r + 1) * segs + s2) as u32;
+                    let d = base + ((r + 1) * segs + s) as u32;
+                    if !flip {
+                        idx.extend_from_slice(&[a, b, c, a, c, d]);
+                    } else {
+                        idx.extend_from_slice(&[a, c, b, a, d, c]);
+                    }
+                }
+            }
+        }
+        let orig_tris = idx.len() / 3;
+        assert_eq!(orig_tris, 8192);
+        let mut mesh = Mesh3D::new(
+            "ThinCuff".into(),
+            pos,
+            vec![],
+            uv,
+            idx,
+            vec![0; orig_tris],
+            vec![],
+            vec![],
+        );
+        let after = mesh.decimate(1200);
+        assert!(after <= 1350 && after >= 900, "Expected ~1200 tris after QEM decimation, got {after}");
+
+        // Verify ZERO Swiss-cheese interior holes: every boundary edge (used by 1 tri) must lie on the open cuff rims (z ≈ 0 or z ≈ 19.2)!
+        let mut ec: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in 0..(mesh.indices.len() / 3) {
+            let [a, b, c] = [mesh.indices[t * 3], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]];
+            for &(p, q) in &[(a, b), (b, c), (c, a)] {
+                let k = if p < q { (p, q) } else { (q, p) };
+                *ec.entry(k).or_insert(0) += 1;
+            }
+        }
+        let z_max = rings as f32 * 0.6;
+        let interior_holes = ec
+            .iter()
+            .filter(|&(&(u, v), &cnt)| {
+                if cnt != 1 { return false; }
+                let zu = mesh.base_pos[u as usize].z;
+                let zv = mesh.base_pos[v as usize].z;
+                let on_rim = (zu < 0.5 && zv < 0.5) || (zu > z_max - 0.5 && zv > z_max - 0.5);
+                !on_rim
+            })
+            .count();
+        assert_eq!(interior_holes, 0, "QEM decimation must produce ZERO interior holes on thin double-walled cuffs!");
     }
 }

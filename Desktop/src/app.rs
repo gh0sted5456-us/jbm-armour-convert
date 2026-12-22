@@ -956,6 +956,12 @@ impl StudioApp {
                 Ok(json!({ "active_index": self.armor_set.active_idx, "diagnostics": self.last_diagnostics }))
             }
             "studio_split_parts" => {
+                if let Some(i) = args["index"].as_u64() {
+                    let i = i as usize;
+                    if i < self.armor_set.components.len() {
+                        self.armor_set.active_idx = Some(i);
+                    }
+                }
                 self.split_active_into_parts();
                 self.execute_live_mcp_tool("studio_get_state", json!({}))
             }

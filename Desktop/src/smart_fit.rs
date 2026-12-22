@@ -1008,8 +1008,8 @@ fn measure_live_arm_limb(body: &Mesh3D, is_left: bool) -> (Vec3, Vec3, f32, f32)
             let proj = p_elbow + dir * t;
             max_r = max_r.max((p - proj).len());
         }
-        // Center slightly toward wrist/hand (58% along forearm->fingertips) so gloves cover fingers + wrist!
-        let center = p_elbow + dir * (min_t + (max_t - min_t) * 0.56);
+        // Center toward wrist & hand (64% along forearm->fingertips) so full gauntlets cover fingers + cuff cleanly!
+        let center = p_elbow + dir * (min_t + (max_t - min_t) * 0.64);
         let len = (max_t - min_t).clamp(18.0, 42.0);
         let girth = (max_r * 2.0).clamp(7.0, 16.0);
         (center, dir, len, girth)
@@ -1317,25 +1317,27 @@ fn smart_fit_inner(
         let mut best_tr = limb_center - ws.mesh.center;
         let mut best_score = f32::MAX;
 
-        // Test both longitudinal directions (±src_axis) × 4 roll angles (0°, 90°, 180°, 270°) around the arm!
+        // Test both longitudinal directions (±src_axis) × 8 roll angles (every 45°) × 2 distal offsets around the arm!
         for dir_sign in [1.0f32, -1.0] {
-            for &roll in &[0.0f32, 90.0, 180.0, 270.0] {
+            for &roll in &[0.0f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
                 let cand_rot = limb_alignment_euler_deg(src_axis * dir_sign, limb_dir, roll);
-                let cand_tr = limb_center - ws.mesh.center;
-                let sc = score_alignment_3d(
-                    &sample,
-                    ws.mesh.center,
-                    cand_tr,
-                    best_scale,
-                    cand_rot,
-                    ref_mesh,
-                    clearance_cm.max(0.65),
-                    want_reg,
-                );
-                if sc < best_score {
-                    best_score = sc;
-                    best_rot = cand_rot;
-                    best_tr = cand_tr;
+                for &axial_shift in &[0.0f32, 3.0] {
+                    let cand_tr = limb_center + limb_dir * axial_shift - ws.mesh.center;
+                    let sc = score_alignment_3d(
+                        &sample,
+                        ws.mesh.center,
+                        cand_tr,
+                        best_scale,
+                        cand_rot,
+                        ref_mesh,
+                        clearance_cm.max(0.65),
+                        want_reg,
+                    );
+                    if sc < best_score {
+                        best_score = sc;
+                        best_rot = cand_rot;
+                        best_tr = cand_tr;
+                    }
                 }
             }
         }
