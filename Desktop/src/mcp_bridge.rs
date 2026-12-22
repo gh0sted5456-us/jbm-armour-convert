@@ -288,6 +288,18 @@ pub fn mcp_tools_list() -> Value {
                     "red_skin": { "type": "boolean", "description": "Tint body skin bright red to highlight any clipping (default false)" }
                 }
             }
+        },
+        {
+            "name": "studio_optimize_budget",
+            "description": "Streamline oversized Meshy textures (to UE5 power-of-two 512/1024/2048 px via Lanczos3) and decimate mega-poly meshes (500k+ tris) down to Dragonwilds game-ready per-slot poly budgets while preserving UVs and re-projecting JBM morphs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_tex_dim": { "type": "integer", "description": "Max power-of-two texture size: 512 (lean), 1024 (standard, default), or 2048 (HD)" },
+                    "decimate": { "type": "boolean", "description": "Also decimate oversized meshes to their per-slot game poly budget (default true)" },
+                    "all": { "type": "boolean", "description": "Optimize all visible armor pieces in the set (default false = active piece only)" }
+                }
+            }
         }
     ])
 }
@@ -942,6 +954,49 @@ impl HeadlessSession {
                 }
                 Ok(json!({ "screenshots": saved }))
             }
+            "studio_optimize_budget" => {
+                let max_tex = args["max_tex_dim"].as_u64().unwrap_or(1024) as u32;
+                let do_dec = args["decimate"].as_bool().unwrap_or(true);
+                let all = args["all"].as_bool().unwrap_or(false);
+                let body_opt = self.active_body().cloned();
+                let sex = self.sex();
+                let jbm_f = self.jbm_f();
+                let idxs: Vec<usize> = if all {
+                    (0..self.armor_set.components.len()).filter(|&i| self.armor_set.components[i].visible).collect()
+                } else {
+                    self.armor_set.active_idx.into_iter().collect()
+                };
+                if idxs.is_empty() { return Err("No armor component loaded".into()); }
+                let (mut tex_resized, mut kb_before, mut kb_after, mut tris_before, mut tris_after) = (0usize, 0usize, 0usize, 0usize, 0usize);
+                for i in idxs {
+                    let c = &mut self.armor_set.components[i];
+                    let (rn, kb0, kb1) = c.workspace.mesh.streamline_textures(max_tex);
+                    tex_resized += rn; kb_before += kb0; kb_after += kb1;
+                    let tb = c.workspace.mesh.active_tri_count();
+                    tris_before += tb;
+                    let budget = c.anchor.game_tri_budget(max_tex);
+                    if do_dec && tb > budget {
+                        c.workspace.bake_neutral_into_base();
+                        let ta = c.workspace.mesh.decimate(budget);
+                        c.workspace.neutral = Default::default();
+                        if let Some(ref b) = body_opt {
+                            c.workspace.project_jbm_morphs_from_body(b, sex);
+                        }
+                        c.workspace.evaluate(jbm_f, &self.sliders, true);
+                        tris_after += ta;
+                    } else {
+                        tris_after += tb;
+                    }
+                }
+                Ok(json!({
+                    "max_tex_dim": max_tex,
+                    "textures_resized": tex_resized,
+                    "vram_kb_before": kb_before,
+                    "vram_kb_after": kb_after,
+                    "tris_before": tris_before,
+                    "tris_after": tris_after,
+                }))
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
     }
@@ -1046,6 +1101,12 @@ impl HeadlessSession {
                 }
                 c.workspace.evaluate(jbm_f, &self.sliders, true);
                 Ok(json!({ "tris": after }))
+            }
+            StudioCommand::OptimizeBudget { max_tex_dim, decimate, all } => {
+                self.execute_tool("studio_optimize_budget", json!({ "max_tex_dim": max_tex_dim, "decimate": decimate, "all": all }))
+            }
+            StudioCommand::StickToBody { all } => {
+                self.execute_tool("studio_smart_fit", json!({ "style": "balanced", "fit_all": all }))
             }
             StudioCommand::SplitParts => self.execute_tool("studio_split_parts", json!({})),
             StudioCommand::Measure => self.execute_tool("studio_get_state", json!({})),

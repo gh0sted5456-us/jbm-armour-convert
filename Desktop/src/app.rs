@@ -986,7 +986,10 @@ impl StudioApp {
                 if let Some(clr) = args["clearance_cm"].as_f64() {
                     self.form_clearance_cm = (clr as f32).clamp(0.15, 3.0);
                 }
-                if args["fit_all"].as_bool().unwrap_or(false) {
+                let force_stick = args["stick"].as_bool().unwrap_or(false);
+                if force_stick {
+                    let _ = self.stick_to_body_pieces(args["fit_all"].as_bool().unwrap_or(false))?;
+                } else if args["fit_all"].as_bool().unwrap_or(false) {
                     self.smart_fit_entire_set();
                 } else {
                     self.auto_fit_active_component();
@@ -1185,6 +1188,14 @@ impl StudioApp {
                     .unwrap_or_else(|| updater::app_data_dir().join("screenshots"));
                 let saved = self.render_studio_screenshots(&views, &out_dir, w, h, red_skin)?;
                 Ok(json!({ "screenshots": saved }))
+            }
+            "studio_optimize_budget" => {
+                let max_tex = args["max_tex_dim"].as_u64().unwrap_or(1024) as u32;
+                let do_dec = args["decimate"].as_bool().unwrap_or(true);
+                let all = args["all"].as_bool().unwrap_or(false);
+                let msg = self.optimize_to_game_budget(max_tex, do_dec, all)?;
+                let state = self.execute_live_mcp_tool("studio_get_state", json!({}))?;
+                Ok(json!({ "message": msg, "state": state }))
             }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
@@ -1536,6 +1547,113 @@ impl StudioApp {
             .and_then(|c| c.source_file.clone())
             .ok_or("Active piece has no linked source file yet. Use 'Replace Mesh…' to link one.")?;
         self.replace_active_component_mesh(&src, true)
+    }
+
+    /// Streamlines oversized Meshy textures (to UE5 power-of-two 512/1024/2048 px via Lanczos3)
+    /// and optionally decimates mega-poly meshes down to Dragonwilds game-ready per-slot poly budgets!
+    fn optimize_to_game_budget(&mut self, max_tex_dim: u32, do_decimate: bool, all: bool) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let idxs: Vec<usize> = if all {
+            (0..self.armor_set.components.len())
+                .filter(|&i| self.armor_set.components[i].visible)
+                .collect()
+        } else {
+            self.armor_set.active_idx.into_iter().collect()
+        };
+        if idxs.is_empty() {
+            return Err("No armor piece loaded to optimize.".into());
+        }
+        let body_opt = self.active_body().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let (mut tex_resized, mut kb_before, mut kb_after, mut tris_before, mut tris_after) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for &i in &idxs {
+            let c = &mut self.armor_set.components[i];
+            let (rn, kb0, kb1) = c.workspace.mesh.streamline_textures(max_tex_dim);
+            tex_resized += rn;
+            kb_before += kb0;
+            kb_after += kb1;
+            let tb = c.workspace.mesh.active_tri_count();
+            tris_before += tb;
+            let budget = c.anchor.game_tri_budget(max_tex_dim);
+            if do_decimate && tb > budget {
+                c.workspace.bake_neutral_into_base();
+                let ta = c.workspace.mesh.decimate(budget);
+                c.workspace.neutral = Default::default();
+                c.workspace.morph_edits.clear();
+                c.workspace.undo.clear();
+                c.workspace.redo.clear();
+                if let Some(ref b) = body_opt {
+                    c.workspace.project_jbm_morphs_from_body(b, sex);
+                }
+                c.workspace.evaluate(jbm_f, &self.sliders, true);
+                tris_after += ta;
+            } else {
+                tris_after += tb;
+            }
+        }
+        self.active_cage = None;
+        self.skin_cache.clear();
+        self.measure_active_diagnostics();
+        let saved_mb = kb_before.saturating_sub(kb_after) as f32 / 1024.0;
+        let msg = format!(
+            "Streamlined {} piece(s) to {max_tex_dim}px Game Budget: {tris_before} -> {tris_after} tris · {tex_resized} tex resized (saved {saved_mb:.1} MB VRAM).",
+            idxs.len()
+        );
+        self.set_status(msg.clone(), false);
+        Ok(msg)
+    }
+
+    /// Forces full 3D anchor/limb stick-to-body alignment (including angled A-pose arms/hands for
+    /// gloves/gauntlets and floor-grounded left/right feet for boots), conforms cleanly, and projects JBM morphs.
+    fn stick_to_body_pieces(&mut self, all: bool) -> Result<String, String> {
+        if self.active_anim_idx > 0 {
+            self.reset_to_rest_pose();
+        }
+        let Some(body) = self.active_body().cloned() else {
+            return Err("Character body model is still loading.".into());
+        };
+        let head = self.active_head().cloned();
+        let sex = self.body_mode.sex();
+        let jbm_f = self.body_mode.is_jbm_f();
+        let style = self.fit_style;
+        let clr = self.form_clearance_cm;
+        let idxs: Vec<usize> = if all {
+            (0..self.armor_set.components.len())
+                .filter(|&i| self.armor_set.components[i].visible)
+                .collect()
+        } else {
+            self.armor_set.active_idx.into_iter().collect()
+        };
+        if idxs.is_empty() {
+            return Err("No armor piece loaded to stick to body.".into());
+        }
+        for &i in &idxs {
+            let c = &mut self.armor_set.components[i];
+            let rep = smart_fit::smart_fit_to_body_styled(
+                &mut c.workspace,
+                &body,
+                head.as_ref(),
+                c.anchor,
+                sex,
+                jbm_f,
+                &self.sliders,
+                clr,
+                style,
+                true,
+            );
+            if rep.flipped_upright {
+                c.flipped_yz = !c.flipped_yz;
+            }
+        }
+        self.active_cage = None;
+        self.skin_cache.clear();
+        self.measure_active_diagnostics();
+        let msg = format!("Stuck {} piece(s) directly to body & limbs (A-pose aligned + JBM morphs projected).", idxs.len());
+        self.set_status(msg.clone(), false);
+        Ok(msg)
     }
 
     /// 1-Click Zero-Clip Polish: strips cut/degenerate/stray debris, runs ARAP edge-preserving
@@ -2088,6 +2206,12 @@ impl StudioApp {
                 let msg = format!("Decimated {before} -> {after} tris & re-projected JBM morphs.");
                 self.set_status(msg.clone(), false);
                 Ok(msg)
+            }
+            StudioCommand::OptimizeBudget { max_tex_dim, decimate, all } => {
+                self.optimize_to_game_budget(max_tex_dim, decimate, all)
+            }
+            StudioCommand::StickToBody { all } => {
+                self.stick_to_body_pieces(all)
             }
             StudioCommand::SplitParts => {
                 self.split_active_into_parts();
@@ -5459,6 +5583,9 @@ impl StudioApp {
                     if ui.small_button("Strip Inner Wall").on_hover_text("For Meshy _hollow_ meshes: removes hidden inward-facing interior lining tris so inner walls never poke through belts/plates (undoable!)").clicked() {
                         let _ = self.run_studio_command(StudioCommand::StripInnerWall);
                     }
+                    if ui.small_button("Stick to Body").on_hover_text("Snap & 3D-align active piece directly onto its real limb/body anchor (rotates gloves onto A-pose arms, grounds boots on feet)").clicked() {
+                        let _ = self.stick_to_body_pieces(false);
+                    }
                     if ui.small_button("Export →").on_hover_text("Jump to Step 3: Export standalone GLB or replacement Mod ZIP").clicked() {
                         self.inspector = InspectorTab::Export;
                     }
@@ -5545,14 +5672,38 @@ impl StudioApp {
 
         ui.add_space(4.0);
 
-        // 3. OPTIMIZE / DECIMATE MESHY POLYCOUNT (Collapsed by default)
+        // 3. GAME BUDGET STREAMLINER (TEXTURES + POLYCOUNT)
         let cur_tris = self.active_ws().map(|w| w.mesh.active_tri_count()).unwrap_or(0);
-        egui::CollapsingHeader::new(RichText::new(format!("Optimize / Decimate ({cur_tris} tris)")).color(GOLD).strong())
-            .default_open(false)
+        let cur_tex_dim = self.active_ws().map(|w| w.mesh.max_texture_dim()).unwrap_or(0);
+        let cur_vram_mb = self.active_ws().map(|w| w.mesh.texture_memory_kb()).unwrap_or(0) as f32 / 1024.0;
+        let tex_lbl = if cur_tex_dim > 0 { format!(" · {cur_tex_dim}px · {cur_vram_mb:.1} MB") } else { String::new() };
+        egui::CollapsingHeader::new(RichText::new(format!("Game Budget & Decimate ({cur_tris}t{tex_lbl})")).color(GOLD).strong())
+            .default_open(cur_tris > 30_000 || cur_tex_dim > 1024)
             .show(ui, |ui| {
-                ui.label(RichText::new("Reduce heavy 50k–100k tri Meshy exports to game-ready budgets while keeping UVs and dye slots.").size(11.5).color(MUTED));
+                ui.label(RichText::new("Streamline heavy Meshy textures (2K–4K) & polycounts (500k+) to UE5 / Dragonwilds budgets while preserving UVs & dye slots.").size(11.5).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("⚡ Streamline 1K (Game Std)").strong().color(Color32::WHITE)).fill(PRIMARY_FILL))
+                        .on_hover_text("Downscale textures to 1024px POT (Lanczos3) & decimate active piece to Dragonwilds slot budget")
+                        .clicked()
+                    {
+                        let _ = self.optimize_to_game_budget(1024, true, false);
+                    }
+                    if ui.small_button("512px Lean").on_hover_text("Lean 512px textures + low poly budget").clicked() {
+                        let _ = self.optimize_to_game_budget(512, true, false);
+                    }
+                    if ui.small_button("2K HD").on_hover_text("High-detail 2048px textures + HD poly budget").clicked() {
+                        let _ = self.optimize_to_game_budget(2048, true, false);
+                    }
+                    if ui.small_button("Tex Only 1K").on_hover_text("Downscale textures to 1024px without changing mesh geometry").clicked() {
+                        let _ = self.optimize_to_game_budget(1024, false, false);
+                    }
+                    if self.armor_set.components.len() > 1 && ui.small_button("All Pieces (1K)").on_hover_text("Streamline textures & poly budgets across the ENTIRE armor set!").clicked() {
+                        let _ = self.optimize_to_game_budget(1024, true, true);
+                    }
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("Target:");
+                    ui.label("Manual Poly Target:");
                     ui.add(egui::DragValue::new(&mut self.decimate_target_tris).speed(250).range(500..=80_000).suffix(" tris"));
                     if ui.add_enabled(cur_tris > self.decimate_target_tris, egui::Button::new("Decimate Mesh")).clicked() {
                         if self.active_anim_idx > 0 { self.reset_to_rest_pose(); }

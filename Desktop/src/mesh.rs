@@ -679,8 +679,8 @@ impl Mesh3D {
         out
     }
 
-    /// Fast spatial vertex-clustering decimator to turn heavy 60k–100k tri Meshy meshes into
-    /// game-ready 8k–20k tri armor meshes cleanly while preserving UVs and material slots.
+    /// Fast spatial vertex-clustering decimator to turn heavy 60k–800k tri Meshy meshes into
+    /// game-ready 6k–20k tri armor meshes cleanly while preserving UVs (seam-safe!) and material slots.
     pub fn decimate(&mut self, target_tris: usize) -> usize {
         let cur_tris = self.active_tri_count();
         if cur_tris <= target_tris || target_tris < 100 {
@@ -688,16 +688,16 @@ impl Mesh3D {
         }
         let ext = self.bounds.extent();
         let diag = ext.len().max(1.0);
-        let ratio = (target_tris as f32 / cur_tris as f32).clamp(0.05, 0.95);
-        // Grid cell size tuned to target vertex reduction
-        let mut cell = (diag / ((self.base_pos.len() as f32 * ratio).sqrt().max(8.0) * 1.35)).max(0.05);
+        let ratio = (target_tris as f32 / cur_tris as f32).clamp(0.004, 0.95);
+        // Grid cell size tuned to target vertex reduction (works from 10k up to 1M+ Meshy meshes!)
+        let mut cell = (diag / ((self.base_pos.len() as f32 * ratio).sqrt().max(8.0) * 1.35)).max(0.03);
 
         let mut best_pos = Vec::new();
         let mut best_uv = Vec::new();
         let mut best_idx = Vec::new();
         let mut best_tmat = Vec::new();
 
-        for _attempt in 0..4 {
+        for _attempt in 0..6 {
             let inv = 1.0 / cell;
             let mut buckets: HashMap<(i32, i32, i32, u32), Vec<usize>> = HashMap::new();
             // Track dominant material per vertex so seams between dye slots don't collapse together
@@ -724,17 +724,23 @@ impl Mesh3D {
             for verts in buckets.values() {
                 let id = new_pos.len() as u32;
                 let mut sp = Vec3::ZERO;
-                let mut su = 0.0f32;
-                let mut sv = 0.0f32;
                 for &vi in verts {
                     remap[vi] = id;
                     sp += self.base_pos[vi];
-                    su += self.uvs[vi].x;
-                    sv += self.uvs[vi].y;
                 }
-                let n = verts.len() as f32;
-                new_pos.push(sp / n);
-                new_uv.push(Vec2::new(su / n, sv / n));
+                let mean_p = sp / (verts.len() as f32);
+                // Pick the UV of the vertex closest to the cluster centroid so UV seams NEVER smear across the texture!
+                let mut best_vi = verts[0];
+                let mut best_d2 = f32::INFINITY;
+                for &vi in verts {
+                    let d2 = (self.base_pos[vi] - mean_p).len_sq();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_vi = vi;
+                    }
+                }
+                new_pos.push(mean_p);
+                new_uv.push(self.uvs.get(best_vi).copied().unwrap_or(Vec2::ZERO));
             }
             let mut new_idx = Vec::new();
             let mut new_tmat = Vec::new();
@@ -755,10 +761,11 @@ impl Mesh3D {
             best_uv = new_uv;
             best_idx = new_idx;
             best_tmat = new_tmat;
-            if nt <= (target_tris as f32 * 1.25) as usize && nt >= (target_tris as f32 * 0.6) as usize {
+            if nt <= (target_tris as f32 * 1.25) as usize && nt >= (target_tris as f32 * 0.65) as usize {
                 break;
             }
-            if nt > target_tris { cell *= 1.32; } else { cell *= 0.72; }
+            let factor = ((nt.max(1) as f32) / (target_tris as f32)).sqrt().clamp(0.55, 2.2);
+            cell *= factor;
         }
 
         if best_idx.is_empty() {
@@ -785,6 +792,91 @@ impl Mesh3D {
         self.rebuild_bvh();
         self.gpu_version += 1;
         nt
+    }
+
+    /// Total uncompressed RGBA texture footprint in KB across unique material textures on this mesh.
+    pub fn texture_memory_kb(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut bytes = 0usize;
+        for m in &self.materials {
+            if let Some(ref tex) = m.texture {
+                let ptr = Arc::as_ptr(tex) as usize;
+                if seen.insert(ptr) {
+                    bytes += tex.rgba.len();
+                }
+            }
+        }
+        bytes / 1024
+    }
+
+    /// Max texture width or height across all materials on this mesh (0 if untextured).
+    pub fn max_texture_dim(&self) -> u32 {
+        self.materials
+            .iter()
+            .filter_map(|m| m.texture.as_ref())
+            .map(|t| t.width.max(t.height))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Streamlines all textures on this mesh to UE5 / Dragonwilds power-of-two game budgets
+    /// (e.g. `512`, `1024`, or `2048` px max dimension) using high-quality Lanczos3 downsampling.
+    /// Returns `(resized_count, before_kb, after_kb)`.
+    pub fn streamline_textures(&mut self, max_dim: u32) -> (usize, usize, usize) {
+        let cap = max_dim.clamp(128, 4096);
+        let before_kb = self.texture_memory_kb();
+        let mut resized = 0usize;
+        let mut cache: HashMap<usize, Arc<TextureData>> = HashMap::new();
+
+        for mat in &mut self.materials {
+            let Some(tex) = mat.texture.as_ref() else { continue; };
+            let key = Arc::as_ptr(tex) as usize;
+            if let Some(already) = cache.get(&key) {
+                mat.texture = Some(already.clone());
+                continue;
+            }
+            let (tw, th) = (tex.width, tex.height);
+            let is_pot = tw.is_power_of_two() && th.is_power_of_two();
+            if tw <= cap && th <= cap && is_pot {
+                continue;
+            }
+            let target_pot = |d: u32, max_d: u32| -> u32 {
+                let clamped = d.min(max_d).max(64);
+                let mut p = 64u32;
+                while p * 2 <= clamped {
+                    p *= 2;
+                }
+                p
+            };
+            let (nw, nh) = if tw >= th {
+                let nw = target_pot(tw, cap);
+                let scaled_h = ((th as f32) * (nw as f32 / tw.max(1) as f32)).round() as u32;
+                (nw, target_pot(scaled_h.max(64), cap))
+            } else {
+                let nh = target_pot(th, cap);
+                let scaled_w = ((tw as f32) * (nh as f32 / th.max(1) as f32)).round() as u32;
+                (target_pot(scaled_w.max(64), cap), nh)
+            };
+            if nw == tw && nh == th {
+                continue;
+            }
+            if let Some(img) = image::RgbaImage::from_raw(tw, th, tex.rgba.clone()) {
+                let down = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Lanczos3);
+                let new_arc = Arc::new(TextureData {
+                    width: nw,
+                    height: nh,
+                    rgba: down.into_raw(),
+                });
+                cache.insert(key, new_arc.clone());
+                mat.texture = Some(new_arc);
+                resized += 1;
+            }
+        }
+        let after_kb = self.texture_memory_kb();
+        if resized > 0 {
+            self.gpu_version += 1;
+        }
+        (resized, before_kb, after_kb)
     }
 }
 

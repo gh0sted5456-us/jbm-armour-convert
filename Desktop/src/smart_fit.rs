@@ -1,5 +1,5 @@
 use crate::armor_set::BodyAnchor;
-use crate::math::{Vec2, Vec3};
+use crate::math::{Mat4, Vec2, Vec3};
 use crate::mesh::{ArmorWorkspace, Mesh3D, compute_smooth_normals};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -60,21 +60,22 @@ pub struct SmartFitReport {
     pub diagnostics: FitDiagnostics,
 }
 
-/// Classifies a 3D point in Dragonwilds cm coordinates into an anatomical region so arm vertices
-/// never pull onto the ribcage and left/right limbs never cross-snap.
+/// Classifies a 3D point in Dragonwilds cm coordinates into an anatomical region so arm/hand
+/// vertices never pull onto the ribcage/legs and left/right limbs never cross-snap.
 #[inline]
 fn point_body_region(p: Vec3) -> u8 {
     if p.z > 155.0 {
         return 5; // Head / Neck
     }
+    // Check A-pose outstretched arms & hands FIRST (hands dip down to Z ~82 cm at |X| ~50..72 cm!)
+    if p.z >= 74.0 && p.x > 23.0 {
+        return 1; // Left Arm / Hand
+    }
+    if p.z >= 74.0 && p.x < -23.0 {
+        return 2; // Right Arm / Hand
+    }
     if p.z < 86.0 {
-        return if p.x >= 0.0 { 3 } else { 4 }; // Left / Right Leg
-    }
-    if p.z >= 106.0 && p.x > 21.5 {
-        return 1; // Left Arm
-    }
-    if p.z >= 106.0 && p.x < -21.5 {
-        return 2; // Right Arm
+        return if p.x >= 0.0 { 3 } else { 4 }; // Left / Right Leg / Foot
     }
     0 // Center Torso / Pelvis
 }
@@ -881,8 +882,208 @@ pub fn real_body_target_box(body: &Mesh3D, head: Option<&Mesh3D>, anchor: BodyAn
             }
             (fallback_min, fallback_max)
         }
+        BodyAnchor::LeftBoot => {
+            if let Some((lo, hi)) = slice_box(0.0, 40.0, 1.5, 28.0) {
+                return (Vec3::new(lo.x - 1.2, lo.y - 1.5, 0.0), Vec3::new(hi.x + 1.2, hi.y + 1.8, hi.z + 1.0));
+            }
+            (fallback_min, fallback_max)
+        }
+        BodyAnchor::RightBoot => {
+            if let Some((lo, hi)) = slice_box(0.0, 40.0, -28.0, -1.5) {
+                return (Vec3::new(lo.x - 1.2, lo.y - 1.5, 0.0), Vec3::new(hi.x + 1.2, hi.y + 1.8, hi.z + 1.0));
+            }
+            (fallback_min, fallback_max)
+        }
+        BodyAnchor::LeftBracer => {
+            if let Some((lo, hi)) = slice_box(76.0, 128.0, 36.0, 80.0) {
+                return (lo - Vec3::splat(1.2), hi + Vec3::splat(1.2));
+            }
+            (fallback_min, fallback_max)
+        }
+        BodyAnchor::RightBracer => {
+            if let Some((lo, hi)) = slice_box(76.0, 128.0, -80.0, -36.0) {
+                return (lo - Vec3::splat(1.2), hi + Vec3::splat(1.2));
+            }
+            (fallback_min, fallback_max)
+        }
+        BodyAnchor::LeftShoulder => {
+            if let Some((lo, hi)) = slice_box(130.0, 154.0, 14.0, 34.0) {
+                return (lo - Vec3::splat(1.4), hi + Vec3::splat(1.4));
+            }
+            (fallback_min, fallback_max)
+        }
+        BodyAnchor::RightShoulder => {
+            if let Some((lo, hi)) = slice_box(130.0, 154.0, -34.0, -14.0) {
+                return (lo - Vec3::splat(1.4), hi + Vec3::splat(1.4));
+            }
+            (fallback_min, fallback_max)
+        }
         _ => (fallback_min, fallback_max),
     }
+}
+
+/// Evaluates how well a full 3D `(translate, scale, rot_deg_xyz)` transform sticks `sample_local`
+/// snugly onto `body` (optionally requiring hits to stay inside `want_region`, e.g. Left Arm or Left Foot!).
+fn score_alignment_3d(
+    sample_local: &[Vec3],
+    mesh_center: Vec3,
+    translate: Vec3,
+    scale: Vec3,
+    rot_deg: Vec3,
+    body: &Mesh3D,
+    target_clearance: f32,
+    want_region: Option<u8>,
+) -> f32 {
+    let Some(bvh) = body.bvh.as_ref() else { return f32::MAX; };
+    let mat = Mat4::from_trs(Vec3::ZERO, rot_deg, scale);
+    let total: f32 = sample_local
+        .par_iter()
+        .map(|&p| {
+            let wp = mesh_center + mat.transform_point(p - mesh_center) + translate;
+            if let Some(hit) = bvh.nearest_surface(&body.working_pos, &body.indices, wp) {
+                let mut reg_pen = 0.0f32;
+                if let Some(wr) = want_region {
+                    if point_body_region(hit.point) != wr {
+                        reg_pen = 36.0;
+                    }
+                }
+                let ia = body.indices[hit.tri_idx * 3] as usize;
+                let ib = body.indices[hit.tri_idx * 3 + 1] as usize;
+                let ic = body.indices[hit.tri_idx * 3 + 2] as usize;
+                let bn = (body.working_norm[ia] * hit.bary[0]
+                    + body.working_norm[ib] * hit.bary[1]
+                    + body.working_norm[ic] * hit.bary[2])
+                    .normalize_or_zero();
+                let signed = (wp - hit.point).dot(bn);
+                let dist = hit.dist_sq.sqrt();
+                if signed < 0.0 {
+                    let pen = -signed + target_clearance;
+                    pen * pen * 3.4 + reg_pen
+                } else {
+                    let err = (dist - target_clearance).abs().min(12.0);
+                    err * err + reg_pen
+                }
+            } else {
+                120.0
+            }
+        })
+        .sum();
+    total / (sample_local.len().max(1) as f32)
+}
+
+/// Measures the actual live Dragonwilds Forearm -> Fingertip 3D centerline (`center`, `dir_outward`, `length_cm`, `girth_cm`)
+/// directly from `body.working_pos` so Gloves, Gauntlets & Bracers rotate directly onto the real A-pose arm angle!
+fn measure_live_arm_limb(body: &Mesh3D, is_left: bool) -> (Vec3, Vec3, f32, f32) {
+    let sign = if is_left { 1.0f32 } else { -1.0f32 };
+    let mut elbow_sum = Vec3::ZERO;
+    let mut elbow_n = 0.0f32;
+    let mut hand_sum = Vec3::ZERO;
+    let mut hand_n = 0.0f32;
+    let mut limb_pts = Vec::new();
+
+    for &p in &body.working_pos {
+        let ax = p.x * sign;
+        if p.z >= 74.0 && p.z <= 134.0 && ax >= 34.0 && ax <= 84.0 {
+            limb_pts.push(p);
+            if ax <= 44.0 {
+                elbow_sum += p;
+                elbow_n += 1.0;
+            } else if ax >= 52.0 {
+                hand_sum += p;
+                hand_n += 1.0;
+            }
+        }
+    }
+    if elbow_n >= 4.0 && hand_n >= 4.0 && limb_pts.len() >= 12 {
+        let p_elbow = elbow_sum / elbow_n;
+        let p_hand = hand_sum / hand_n;
+        let dir = (p_hand - p_elbow).normalize_or_zero();
+        let mut min_t = f32::INFINITY;
+        let mut max_t = f32::NEG_INFINITY;
+        let mut max_r = 0.0f32;
+        for &p in &limb_pts {
+            let t = (p - p_elbow).dot(dir);
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+            let proj = p_elbow + dir * t;
+            max_r = max_r.max((p - proj).len());
+        }
+        // Center slightly toward wrist/hand (58% along forearm->fingertips) so gloves cover fingers + wrist!
+        let center = p_elbow + dir * (min_t + (max_t - min_t) * 0.56);
+        let len = (max_t - min_t).clamp(18.0, 42.0);
+        let girth = (max_r * 2.0).clamp(7.0, 16.0);
+        (center, dir, len, girth)
+    } else {
+        // Accurate Dragonwilds A-pose fallback matching BONE_REST_POS Forearm -> Hand
+        let p0 = Vec3::new(36.0 * sign, -3.0, 121.0);
+        let p1 = Vec3::new(66.0 * sign, 0.0, 90.0);
+        let dir = (p1 - p0).normalize_or_zero();
+        ((p0 + p1) * 0.5, dir, 30.0, 10.5)
+    }
+}
+
+/// Computes `(rx, ry, rz)` Euler degrees for `Mat4::from_trs` (`Rz * Ry * Rx`) that swing a local mesh
+/// longitudinal axis (`src_axis`, e.g. `+Y` or `+Z` or `+X`) directly onto the target 3D limb vector `dst_dir`
+/// with an optional roll angle `roll_deg` around the longitudinal axis!
+fn limb_alignment_euler_deg(src_axis: Vec3, dst_dir: Vec3, roll_deg: f32) -> Vec3 {
+    let d = dst_dir.normalize_or_zero();
+    // Base orientation swinging +X -> d via yaw around Z and pitch around Y:
+    // For Mat4::from_trs = Rz(yaw) * Ry(pitch) * Rx(roll):
+    //   Ry(pitch) * (1, 0, 0) = (cos p, 0, -sin p)
+    //   Rz(yaw) * (cos p, 0, -sin p) = (cos y cos p, sin y cos p, -sin p)
+    // So yaw = atan2(d.y, d.x), pitch = asin(-d.z)!
+    let yaw = d.y.atan2(d.x).to_degrees();
+    let pitch = (-d.z).clamp(-1.0, 1.0).asin().to_degrees();
+
+    // If source mesh's long axis is +X/-X, we can use (roll, pitch, yaw) directly!
+    // If source mesh's long axis is +Y/-Y, pre-rotate around Z by ±90°; if +Z/-Z, pre-rotate around Y by ±90°.
+    // Let's build the exact target 3x3 rotation matrix R = align(src_axis -> d) * rot_around_src(roll),
+    // then extract exact (rx, ry, rz) for R = Rz(rz) * Ry(ry) * Rx(rx)!
+    let s = src_axis.normalize_or_zero();
+    if (s - Vec3::new(1.0, 0.0, 0.0)).len_sq() < 1e-3 {
+        return Vec3::new(roll_deg, pitch, yaw);
+    }
+    if (s - Vec3::new(-1.0, 0.0, 0.0)).len_sq() < 1e-3 {
+        let nd = -d;
+        let y2 = nd.y.atan2(nd.x).to_degrees();
+        let p2 = (-nd.z).clamp(-1.0, 1.0).asin().to_degrees();
+        return Vec3::new(roll_deg, p2, y2);
+    }
+    // Build orthonormal basis (u, v, w) around dst_dir `d`, with `d` mapped from `s`:
+    let up_ref = if d.z.abs() < 0.92 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let b1 = up_ref.cross(d).normalize_or_zero();
+    let b2 = d.cross(b1).normalize_or_zero();
+    let (sr, cr) = roll_deg.to_radians().sin_cos();
+    let u_dst = b1 * cr + b2 * sr;
+    let v_dst = -b1 * sr + b2 * cr;
+
+    // Columns (c0, c1, c2) of rotation matrix R mapping local (X, Y, Z) -> world:
+    let (c0, c1, c2) = if s.y > 0.5 {
+        // +Y -> d, +X -> u_dst, +Z -> X × Y = u_dst × d
+        (u_dst, d, u_dst.cross(d).normalize_or_zero())
+    } else if s.y < -0.5 {
+        // -Y -> d => +Y -> -d
+        (u_dst, -d, (-u_dst.cross(d)).normalize_or_zero())
+    } else if s.z > 0.5 {
+        // +Z -> d, +X -> u_dst, +Y -> Z × X = d × u_dst
+        (u_dst, d.cross(u_dst).normalize_or_zero(), d)
+    } else {
+        // -Z -> d => +Z -> -d
+        (u_dst, (-d).cross(u_dst).normalize_or_zero(), -d)
+    };
+    let _ = v_dst;
+    // Extract ZYX Euler (Rz(rz) * Ry(ry) * Rx(rx)):
+    // r20 = -sin(ry) = c0.z
+    // r10 = sin(rz)*cos(ry) = c0.y, r00 = cos(rz)*cos(ry) = c0.x
+    // r21 = cos(ry)*sin(rx) = c1.z, r22 = cos(ry)*cos(rx) = c2.z
+    let ry = (-c0.z).clamp(-1.0, 1.0).asin();
+    let cy = ry.cos();
+    let (rx, rz) = if cy.abs() > 1e-4 {
+        (c1.z.atan2(c2.z), c0.y.atan2(c0.x))
+    } else {
+        (0.0, (-c1.x).atan2(c1.y))
+    };
+    Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees())
 }
 
 /// Evaluates how well a candidate `(translate, scale, yaw_deg)` aligns a sampled subset of armor
@@ -1020,19 +1221,35 @@ fn smart_fit_inner(
         body
     };
 
-    // Check if the user already manually positioned/scaled the piece onto the body!
+    // Check if the user already manually positioned/scaled the piece onto its real target region!
+    let male = sex == 'M';
+    let (real_tmin, real_tmax) = real_body_target_box(body, head, anchor, male);
+    let real_tcenter = (real_tmin + real_tmax) * 0.5;
+    let is_limb = matches!(
+        anchor,
+        BodyAnchor::LeftBracer
+            | BodyAnchor::RightBracer
+            | BodyAnchor::LeftBoot
+            | BodyAnchor::RightBoot
+            | BodyAnchor::LeftShoulder
+            | BodyAnchor::RightShoulder
+    );
     let live_c = ws.live_center();
     let live_zmin = ws.mesh.working_pos.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
     let live_zmax = ws.mesh.working_pos.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
     let live_h = (live_zmax - live_zmin).max(0.0);
     let on_body_already = respect_user_placement
         && ws.neutral.has_effect()
-        && live_c.x.abs() < 42.0
-        && live_c.y.abs() < 42.0
-        && live_c.z > 8.0
-        && live_c.z < 195.0
-        && live_h > 14.0
-        && live_h < 220.0;
+        && if is_limb {
+            (live_c - real_tcenter).len() < 11.0 && live_h > 6.0 && live_h < 68.0
+        } else {
+            live_c.x.abs() < 42.0
+                && live_c.y.abs() < 42.0
+                && live_c.z > 8.0
+                && live_c.z < 195.0
+                && live_h > 14.0
+                && live_h < 220.0
+        };
 
     let mut flipped_upright = false;
     let mut best_yaw = ws.neutral.rotate_deg[2];
@@ -1065,6 +1282,94 @@ fn smart_fit_inner(
         ws.neutral.translate[0] += best_xy.x;
         ws.neutral.translate[1] += best_xy.y;
         ws.evaluate(jbm_f, sliders, false);
+    } else if matches!(anchor, BodyAnchor::LeftBracer | BodyAnchor::RightBracer) {
+        // Dedicated Full-3D A-Pose Arm / Hand Alignment for Gloves, Gauntlets & Bracers!
+        // Swings the gauntlet's longitudinal cuff->finger axis directly onto the live Forearm->Hand 3D vector!
+        ws.neutral.translate = [0.0; 3];
+        ws.neutral.rotate_deg = [0.0; 3];
+        ws.neutral.scale = [1.0, 1.0, 1.0];
+        ws.neutral.inflate = 0.0;
+        ws.neutral.sculpt.clear();
+
+        let is_left = anchor == BodyAnchor::LeftBracer;
+        let want_reg = Some(if is_left { 1u8 } else { 2u8 });
+        let (limb_center, limb_dir, limb_len, limb_girth) = measure_live_arm_limb(body, is_left);
+
+        let nv = ws.mesh.base_pos.len();
+        let step = (nv / 320).max(1);
+        let sample: Vec<Vec3> = ws.mesh.base_pos.iter().step_by(step).copied().collect();
+        let (p_lo, p_hi) = robust_percentile_bounds(&sample, 0.04, 0.96);
+        let ext = (p_hi - p_lo).max(Vec3::splat(1e-3));
+        // Detect dominant longitudinal axis of the gauntlet/glove mesh
+        let (src_axis, long_dim, cross_dim) = if ext.x >= ext.y && ext.x >= ext.z {
+            (Vec3::new(1.0, 0.0, 0.0), ext.x, ext.y.max(ext.z))
+        } else if ext.y >= ext.x && ext.y >= ext.z {
+            (Vec3::new(0.0, 1.0, 0.0), ext.y, ext.x.max(ext.z))
+        } else {
+            (Vec3::new(0.0, 0.0, 1.0), ext.z, ext.x.max(ext.y))
+        };
+
+        let s_len = (limb_len * 0.92 / long_dim).clamp(0.02, 250.0);
+        let s_girth = ((limb_girth + 2.2) / cross_dim).clamp(0.02, 250.0);
+        let base_s = (s_len * 0.60 + s_girth * 0.40).clamp(0.02, 250.0);
+        let mut best_scale = Vec3::splat(base_s);
+        let mut best_rot = Vec3::ZERO;
+        let mut best_tr = limb_center - ws.mesh.center;
+        let mut best_score = f32::MAX;
+
+        // Test both longitudinal directions (±src_axis) × 4 roll angles (0°, 90°, 180°, 270°) around the arm!
+        for dir_sign in [1.0f32, -1.0] {
+            for &roll in &[0.0f32, 90.0, 180.0, 270.0] {
+                let cand_rot = limb_alignment_euler_deg(src_axis * dir_sign, limb_dir, roll);
+                let cand_tr = limb_center - ws.mesh.center;
+                let sc = score_alignment_3d(
+                    &sample,
+                    ws.mesh.center,
+                    cand_tr,
+                    best_scale,
+                    cand_rot,
+                    ref_mesh,
+                    clearance_cm.max(0.65),
+                    want_reg,
+                );
+                if sc < best_score {
+                    best_score = sc;
+                    best_rot = cand_rot;
+                    best_tr = cand_tr;
+                }
+            }
+        }
+
+        // Coordinate-descent polish of (tx, ty, tz, rx, ry, rz, scale) sticking flush onto live forearm & hand!
+        for &(pos_step, ang_step, sc_step) in &[(3.5f32, 12.0f32, 0.06f32), (1.4, 5.0, 0.03), (0.5, 2.0, 0.015)] {
+            for axis in 0..3 {
+                for dir in [-1.0f32, 1.0] {
+                    let mut tr = best_tr;
+                    match axis { 0 => tr.x += dir * pos_step, 1 => tr.y += dir * pos_step, _ => tr.z += dir * pos_step }
+                    let sc = score_alignment_3d(&sample, ws.mesh.center, tr, best_scale, best_rot, ref_mesh, clearance_cm.max(0.65), want_reg);
+                    if sc < best_score { best_score = sc; best_tr = tr; }
+                }
+            }
+            for axis in 0..3 {
+                for dir in [-1.0f32, 1.0] {
+                    let mut rot = best_rot;
+                    match axis { 0 => rot.x += dir * ang_step, 1 => rot.y += dir * ang_step, _ => rot.z += dir * ang_step }
+                    let sc = score_alignment_3d(&sample, ws.mesh.center, best_tr, best_scale, rot, ref_mesh, clearance_cm.max(0.65), want_reg);
+                    if sc < best_score { best_score = sc; best_rot = rot; }
+                }
+            }
+            for mult in [1.0 + sc_step, 1.0 / (1.0 + sc_step)] {
+                let sv = best_scale * mult;
+                let sc = score_alignment_3d(&sample, ws.mesh.center, best_tr, sv, best_rot, ref_mesh, clearance_cm.max(0.65), want_reg);
+                if sc < best_score { best_score = sc; best_scale = sv; }
+            }
+        }
+
+        best_yaw = best_rot.z;
+        ws.neutral.rotate_deg = best_rot.to_array();
+        ws.neutral.scale = best_scale.to_array();
+        ws.neutral.translate = best_tr.to_array();
+        ws.evaluate(jbm_f, sliders, false);
     } else {
         // Reset prior neutral transform & sculpt for full anchor-based auto-placement
         ws.neutral.translate = [0.0; 3];
@@ -1084,10 +1389,17 @@ fn smart_fit_inner(
             flipped_upright = true;
         }
 
-        let male = sex == 'M';
-        let (tmin, tmax) = real_body_target_box(body, head, anchor, male);
+        let (tmin, tmax) = (real_tmin, real_tmax);
         let t_ext = (tmax - tmin).max(Vec3::splat(2.0));
         let t_center = (tmin + tmax) * 0.5;
+        let is_boot = matches!(anchor, BodyAnchor::LeftBoot | BodyAnchor::RightBoot);
+        let want_reg = match anchor {
+            BodyAnchor::LeftBoot => Some(3u8),
+            BodyAnchor::RightBoot => Some(4u8),
+            BodyAnchor::LeftShoulder => Some(1u8),
+            BodyAnchor::RightShoulder => Some(2u8),
+            _ => None,
+        };
 
         // Sample up to 384 evenly distributed vertices for ultra-fast (<15ms) alignment scoring
         let nv = ws.mesh.base_pos.len();
@@ -1096,7 +1408,7 @@ fn smart_fit_inner(
 
         // 2. Test candidate yaw orientations (0°, 90°, 180°, -90°) using spike-resistant percentile bounds
         let candidate_yaws: &[f32] = match anchor {
-            BodyAnchor::LeftShoulder | BodyAnchor::RightShoulder | BodyAnchor::LeftBracer | BodyAnchor::RightBracer => &[0.0, 180.0],
+            BodyAnchor::LeftShoulder | BodyAnchor::RightShoulder => &[0.0, 180.0],
             _ => &[0.0, 90.0, 180.0, -90.0],
         };
 
@@ -1144,15 +1456,21 @@ fn smart_fit_inner(
             let base_s = match anchor {
                 BodyAnchor::Head | BodyAnchor::WaistBelt => sx_raw.min(sz),
                 BodyAnchor::FullBody | BodyAnchor::DressTunic => sz,
+                BodyAnchor::LeftBoot | BodyAnchor::RightBoot => sy_raw.max(sx_raw).min(sz * 1.25),
                 _ => sz * 0.55 + sx_raw * 0.45,
             };
-            let sx = sx_raw.clamp(base_s * 0.88, base_s * 1.12);
-            let sy_s = sy_raw.clamp(base_s * 0.86, base_s * 1.14);
-            let sz_s = sz.clamp(base_s * 0.88, base_s * 1.12);
+            let sx = sx_raw.clamp(base_s * 0.88, base_s * 1.15);
+            let sy_s = sy_raw.clamp(base_s * 0.88, base_s * 1.18);
+            let sz_s = sz.clamp(base_s * 0.85, base_s * 1.15);
             let cand_scale = Vec3::new(sx, sy_s, sz_s);
 
             let scaled_core_offset = (core_center - ws.mesh.center) * cand_scale;
-            let cand_tr = t_center - (ws.mesh.center + scaled_core_offset);
+            let mut cand_tr = t_center - (ws.mesh.center + scaled_core_offset);
+            if is_boot {
+                // Ground boot sole flat onto floor z = 0.0!
+                let sole_z = ws.mesh.center.z + (p_lo.z - ws.mesh.center.z) * cand_scale.z;
+                cand_tr.z = -sole_z;
+            }
 
             let mut penalty = 0.0f32;
             if matches!(anchor, BodyAnchor::Torso | BodyAnchor::DressTunic | BodyAnchor::Legs | BodyAnchor::FullBody | BodyAnchor::WaistBelt) {
@@ -1160,8 +1478,16 @@ fn smart_fit_inner(
                     penalty += 25.0;
                 }
             }
-            let mut sc = score_alignment(&sample, ws.mesh.center, cand_tr, cand_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8)) + penalty;
-            if yaw_deg.abs() > 1.0 {
+            if is_boot && core_ext.x > core_ext.y * 1.15 {
+                // Boots are longer front-to-back (+Y) than wide (X)!
+                penalty += 25.0;
+            }
+            let mut sc = if want_reg.is_some() {
+                score_alignment_3d(&sample, ws.mesh.center, cand_tr, cand_scale, Vec3::new(0.0, 0.0, yaw_deg), ref_mesh, clearance_cm.max(0.75), want_reg) + penalty
+            } else {
+                score_alignment(&sample, ws.mesh.center, cand_tr, cand_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8)) + penalty
+            };
+            if yaw_deg.abs() > 1.0 && !is_boot {
                 sc *= 1.18;
             }
             if sc < best_score {
@@ -1172,7 +1498,7 @@ fn smart_fit_inner(
             }
         }
 
-        if !flipped_upright {
+        if !flipped_upright && !is_boot {
             let native_sc = score_alignment(&sample, ws.mesh.center, Vec3::ZERO, Vec3::ONE, 0.0, ref_mesh, clearance_cm.max(0.8)) * 0.90;
             if native_sc < best_score {
                 best_score = native_sc;
@@ -1201,7 +1527,11 @@ fn smart_fit_inner(
                         1 => tr.y += dir * step_cm,
                         _ => tr.z += dir * step_cm,
                     }
-                    let sc = score_alignment(&sample, ws.mesh.center, tr, best_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8));
+                    let sc = if want_reg.is_some() {
+                        score_alignment_3d(&sample, ws.mesh.center, tr, best_scale, Vec3::new(0.0, 0.0, best_yaw), ref_mesh, clearance_cm.max(0.75), want_reg)
+                    } else {
+                        score_alignment(&sample, ws.mesh.center, tr, best_scale, yaw_rad, ref_mesh, clearance_cm.max(0.8))
+                    };
                     if sc < best_score {
                         best_score = sc;
                         best_tr = tr;
@@ -1211,7 +1541,11 @@ fn smart_fit_inner(
             let sf = 1.0 + step_cm * 0.015;
             for mult in [sf, 1.0 / sf] {
                 let sc_vec = best_scale * mult;
-                let sc = score_alignment(&sample, ws.mesh.center, best_tr, sc_vec, yaw_rad, ref_mesh, clearance_cm.max(0.8));
+                let sc = if want_reg.is_some() {
+                    score_alignment_3d(&sample, ws.mesh.center, best_tr, sc_vec, Vec3::new(0.0, 0.0, best_yaw), ref_mesh, clearance_cm.max(0.75), want_reg)
+                } else {
+                    score_alignment(&sample, ws.mesh.center, best_tr, sc_vec, yaw_rad, ref_mesh, clearance_cm.max(0.8))
+                };
                 if sc < best_score {
                     best_score = sc;
                     best_scale = sc_vec;
@@ -1339,54 +1673,58 @@ fn infer_subpart_anchor(part: &Mesh3D, parent_min: Vec3, parent_max: Vec3) -> (B
     }
 }
 
+/// Detects whether `base_name` represents a bilateral L/R pair (Gloves/Gauntlets/Bracers, Boots/Shoes, Pauldrons/Shoulders).
+fn detect_bilateral_pair_kind(base_name: &str) -> Option<(BodyAnchor, BodyAnchor, &'static str, &'static str)> {
+    let s = base_name.to_ascii_lowercase();
+    if s.contains("glove") || s.contains("gauntlet") || s.contains("bracer") || s.contains("vambrace") || s.contains("hand") {
+        return Some((BodyAnchor::LeftBracer, BodyAnchor::RightBracer, "Gauntlet_L", "Gauntlet_R"));
+    }
+    if s.contains("boot") || s.contains("shoe") || s.contains("sabaton") || s.contains("foot") {
+        return Some((BodyAnchor::LeftBoot, BodyAnchor::RightBoot, "Boot_L", "Boot_R"));
+    }
+    if s.contains("pauldron") || s.contains("shoulder") {
+        return Some((BodyAnchor::LeftShoulder, BodyAnchor::RightShoulder, "Pauldron_L", "Pauldron_R"));
+    }
+    None
+}
+
 /// Splits a combined armor mesh into separate selectable pieces:
-/// 1. First attempts topological connected-island splitting (welding close vertices within `0.15 cm`).
-/// 2. If the mesh is a single watertight shell (common on Meshy AI full-body sets), falls back to
-///    clean anatomical zone splitting (`Head` / `Torso` / `Legs`)!
+/// 1. Recognizes bilateral L/R pairs (Gloves/Gauntlets, Boots, Pauldrons) and splits them cleanly into
+///    `Left` (`+X`) and `Right` (`-X`) pieces — using fast connected islands or exact X-midline plane slicing if fused!
+/// 2. For full armor sets, runs topological connected-island splitting (welding UV seams).
+/// 3. If the mesh is a single watertight full-body shell, falls back to clean anatomical zone splitting (`Head` / `Torso` / `Legs`).
 pub fn split_armor_into_parts(mesh: &Mesh3D, base_name: &str) -> Vec<(String, BodyAnchor, Mesh3D)> {
     let nt = mesh.indices.len() / 3;
     if nt < 20 {
         return Vec::new();
     }
 
-    // Group vertices by quantized spatial position so UV seams don't split a single solid plate
-    let scale = (mesh.bounds.extent().max_comp() * 0.002).max(0.05);
-    let mut cell_to_tris: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
-    let mut tri_cells: Vec<[(i32, i32, i32); 3]> = Vec::with_capacity(nt);
-    for t in 0..nt {
-        if mesh.deleted_tris[t] {
-            tri_cells.push([(0, 0, 0); 3]);
-            continue;
-        }
-        let mut cs = [(0, 0, 0); 3];
-        for k in 0..3 {
-            let p = mesh.working_pos[mesh.indices[t * 3 + k] as usize];
-            let c = (
-                (p.x / scale).round() as i32,
-                (p.y / scale).round() as i32,
-                (p.z / scale).round() as i32,
-            );
-            cs[k] = c;
-            cell_to_tris.entry(c).or_default().push(t);
-        }
-        tri_cells.push(cs);
-    }
+    let pair_kind = detect_bilateral_pair_kind(base_name);
 
-    let mut visited = vec![false; nt];
-    let mut islands: Vec<Vec<usize>> = Vec::new();
-    let mut queue = VecDeque::new();
-    for start in 0..nt {
-        if visited[start] || mesh.deleted_tris[start] {
-            continue;
+    // Fast path for huge Meshy meshes (> 80k tris): vertex-index BFS avoids 2M-entry spatial hash maps while still separating L/R islands cleanly!
+    let mut islands: Vec<Vec<usize>> = if nt > 80_000 {
+        let nv = mesh.working_pos.len();
+        let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        for t in 0..nt {
+            if mesh.deleted_tris[t] { continue; }
+            for k in 0..3 {
+                let vi = mesh.indices[t * 3 + k] as usize;
+                if vi < nv { vert_tris[vi].push(t); }
+            }
         }
-        visited[start] = true;
-        queue.push_back(start);
-        let mut comp = Vec::new();
-        while let Some(t) = queue.pop_front() {
-            comp.push(t);
-            for c in &tri_cells[t] {
-                if let Some(nbrs) = cell_to_tris.get(c) {
-                    for &nb in nbrs {
+        let mut visited = vec![false; nt];
+        let mut out_isl = Vec::new();
+        let mut queue = VecDeque::new();
+        for start in 0..nt {
+            if visited[start] || mesh.deleted_tris[start] { continue; }
+            visited[start] = true;
+            queue.push_back(start);
+            let mut comp = Vec::new();
+            while let Some(t) = queue.pop_front() {
+                comp.push(t);
+                for k in 0..3 {
+                    let vi = mesh.indices[t * 3 + k] as usize;
+                    for &nb in &vert_tris[vi] {
                         if !visited[nb] && !mesh.deleted_tris[nb] {
                             visited[nb] = true;
                             queue.push_back(nb);
@@ -1394,14 +1732,141 @@ pub fn split_armor_into_parts(mesh: &Mesh3D, base_name: &str) -> Vec<(String, Bo
                     }
                 }
             }
+            if comp.len() >= 12 {
+                out_isl.push(comp);
+            }
         }
-        if comp.len() >= 12 {
-            islands.push(comp);
+        out_isl
+    } else {
+        // Group vertices by quantized spatial position so UV seams don't split a single solid plate
+        let scale = (mesh.bounds.extent().max_comp() * 0.002).max(0.05);
+        let mut cell_to_tris: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        let mut tri_cells: Vec<[(i32, i32, i32); 3]> = Vec::with_capacity(nt);
+        for t in 0..nt {
+            if mesh.deleted_tris[t] {
+                tri_cells.push([(0, 0, 0); 3]);
+                continue;
+            }
+            let mut cs = [(0, 0, 0); 3];
+            for k in 0..3 {
+                let p = mesh.working_pos[mesh.indices[t * 3 + k] as usize];
+                let c = (
+                    (p.x / scale).round() as i32,
+                    (p.y / scale).round() as i32,
+                    (p.z / scale).round() as i32,
+                );
+                cs[k] = c;
+                cell_to_tris.entry(c).or_default().push(t);
+            }
+            tri_cells.push(cs);
+        }
+
+        let mut visited = vec![false; nt];
+        let mut out_isl: Vec<Vec<usize>> = Vec::new();
+        let mut queue = VecDeque::new();
+        for start in 0..nt {
+            if visited[start] || mesh.deleted_tris[start] {
+                continue;
+            }
+            visited[start] = true;
+            queue.push_back(start);
+            let mut comp = Vec::new();
+            while let Some(t) = queue.pop_front() {
+                comp.push(t);
+                for c in &tri_cells[t] {
+                    if let Some(nbrs) = cell_to_tris.get(c) {
+                        for &nb in nbrs {
+                            if !visited[nb] && !mesh.deleted_tris[nb] {
+                                visited[nb] = true;
+                                queue.push_back(nb);
+                            }
+                        }
+                    }
+                }
+            }
+            if comp.len() >= 12 {
+                out_isl.push(comp);
+            }
+        }
+        out_isl
+    };
+
+    // Sort islands largest first
+    islands.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    // Special clean handling for Bilateral Pairs (Gloves/Gauntlets, Boots, Pauldrons):
+    // Always produce EXACTLY 2 clean pieces: Left (+X) and Right (-X)!
+    if let Some((left_anchor, right_anchor, left_sfx, right_sfx)) = pair_kind {
+        let min_major = (nt / 120).max(18);
+        let major_count = islands.iter().filter(|g| g.len() >= min_major).count();
+        if major_count >= 2 {
+            // Compute centroid X of each island; cluster all islands cleanly into 2 sides (Left vs Right)
+            let isl_centers: Vec<Vec3> = islands
+                .iter()
+                .map(|tris| {
+                    let step = (tris.len() / 256).max(1);
+                    let mut sum = Vec3::ZERO;
+                    let mut cnt = 0.0f32;
+                    for &t in tris.iter().step_by(step) {
+                        sum += mesh.working_pos[mesh.indices[t * 3] as usize];
+                        cnt += 1.0;
+                    }
+                    sum / cnt.max(1.0)
+                })
+                .collect();
+            // Seed 2 clusters from the two largest islands (or the two most X-separated among top 6)
+            let top_k = major_count.min(6);
+            let mut best_pair = (0usize, 1usize);
+            let mut best_dx = -1.0f32;
+            for i in 0..top_k {
+                for j in (i + 1)..top_k {
+                    let dx = (isl_centers[i].x - isl_centers[j].x).abs();
+                    if dx > best_dx {
+                        best_dx = dx;
+                        best_pair = (i, j);
+                    }
+                }
+            }
+            let (seed_l, seed_r) = if isl_centers[best_pair.0].x >= isl_centers[best_pair.1].x {
+                (isl_centers[best_pair.0], isl_centers[best_pair.1])
+            } else {
+                (isl_centers[best_pair.1], isl_centers[best_pair.0])
+            };
+            let mut left_tris = Vec::new();
+            let mut right_tris = Vec::new();
+            for (idx, tris) in islands.iter().enumerate() {
+                let c = isl_centers[idx];
+                if (c - seed_l).len_sq() <= (c - seed_r).len_sq() {
+                    left_tris.extend_from_slice(tris);
+                } else {
+                    right_tris.extend_from_slice(tris);
+                }
+            }
+            if !left_tris.is_empty() && !right_tris.is_empty() {
+                let lname = format!("{base_name}_{left_sfx}");
+                let rname = format!("{base_name}_{right_sfx}");
+                return vec![
+                    (lname.clone(), left_anchor, extract_submesh(mesh, lname, &left_tris)),
+                    (rname.clone(), right_anchor, extract_submesh(mesh, rname, &right_tris)),
+                ];
+            }
+        }
+        // Fused single-shell Meshy pair -> exact straight-line X-midline slice into Left (+X) and Right (-X)!
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for &p in &mesh.working_pos {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+        }
+        let mid_x = (min_x + max_x) * 0.5;
+        let lname = format!("{base_name}_{left_sfx}");
+        let rname = format!("{base_name}_{right_sfx}");
+        let (left_opt, right_opt) = mesh.slice_at_plane(0, mid_x, lname.clone(), rname.clone());
+        if let (Some(lm), Some(rm)) = (left_opt, right_opt) {
+            return vec![(lname, left_anchor, lm), (rname, right_anchor, rm)];
         }
     }
 
-    // Sort islands largest first and keep up to 10 meaningful parts (merge tiny stray bolts/rivets into nearest major part)
-    islands.sort_by(|a, b| b.len().cmp(&a.len()));
     let min_major = (nt / 80).max(24);
     let major_count = islands.iter().take(10).filter(|g| g.len() >= min_major).count();
 
@@ -1674,5 +2139,95 @@ mod tests {
             belt_y < leaves_y - 1.2,
             "Inner leaves poked through outer belt! leaves_y={leaves_y}, belt_y={belt_y}"
         );
+    }
+
+    #[test]
+    fn split_bilateral_gloves_and_boots_pairs_into_left_and_right() {
+        // 1. Two disconnected gauntlets side-by-side floating to the right of the body (X = -45 and -25)
+        let g1 = make_box_mesh("G1", Vec3::new(-48.0, -5.0, 100.0), Vec3::new(-38.0, 15.0, 110.0));
+        let g2 = make_box_mesh("G2", Vec3::new(-30.0, -5.0, 100.0), Vec3::new(-20.0, 15.0, 110.0));
+        let mut pos = g1.base_pos.clone();
+        let mut idx = g1.indices.clone();
+        idx.extend(g1.indices.clone());
+        let b2 = pos.len() as u32;
+        pos.extend(g2.base_pos.clone());
+        idx.extend(g2.indices.iter().map(|&i| i + b2));
+        idx.extend(g2.indices.iter().map(|&i| i + b2));
+        let norm = compute_smooth_normals(&pos, &idx, None);
+        let pair = Mesh3D::new("Emberleaf_Gauntlets".into(), pos, norm, vec![Vec2::ZERO; 16], idx.clone(), vec![0; idx.len() / 3], vec![], vec![]);
+        let parts = split_armor_into_parts(&pair, "Emberleaf_Gauntlets");
+        assert_eq!(parts.len(), 2, "Expected L/R split for Gauntlets");
+        assert!(parts.iter().any(|(_, a, _)| *a == BodyAnchor::LeftBracer));
+        assert!(parts.iter().any(|(_, a, _)| *a == BodyAnchor::RightBracer));
+
+        // 2. Single fused pair of boots (X = -16..16) -> must cleanly X-midline slice into LeftBoot + RightBoot!
+        let fused = make_box_mesh("Worn_Boots", Vec3::new(-16.0, -8.0, 0.0), Vec3::new(16.0, 14.0, 36.0));
+        let mut fidx = fused.indices.clone();
+        fidx.extend(fused.indices.clone());
+        let fused2 = Mesh3D::new("Worn_Boots".into(), fused.base_pos, fused.base_norm, fused.uvs, fidx.clone(), vec![0; fidx.len() / 3], vec![], vec![]);
+        let bparts = split_armor_into_parts(&fused2, "Worn_Leather_Boots");
+        assert_eq!(bparts.len(), 2, "Expected midline L/R split for fused Boots");
+        assert!(bparts.iter().any(|(_, a, _)| *a == BodyAnchor::LeftBoot));
+        assert!(bparts.iter().any(|(_, a, _)| *a == BodyAnchor::RightBoot));
+    }
+
+    #[test]
+    fn limb_3d_align_rotates_forward_glove_onto_angled_apose_arm_and_streamlines_texture() {
+        // Synthetic Left A-pose arm extending diagonally from (36, -2, 120) -> (64, 0, 92)
+        let mut bpos = Vec::new();
+        let mut bidx = Vec::new();
+        let segs = 12usize;
+        let rings = 6usize;
+        let p0 = Vec3::new(36.0, -2.0, 120.0);
+        let p1 = Vec3::new(64.0, 0.0, 92.0);
+        let dir = (p1 - p0).normalize_or_zero();
+        let u = Vec3::new(0.0, 1.0, 0.0);
+        let v = dir.cross(u).normalize_or_zero();
+        for r in 0..=rings {
+            let c = p0 + (p1 - p0) * (r as f32 / rings as f32);
+            for s in 0..segs {
+                let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                bpos.push(c + (u * a.cos() + v * a.sin()) * 4.5);
+            }
+        }
+        for r in 0..rings {
+            for s in 0..segs {
+                let sn = (s + 1) % segs;
+                let i0 = (r * segs + s) as u32;
+                let i1 = (r * segs + sn) as u32;
+                let i2 = ((r + 1) * segs + s) as u32;
+                let i3 = ((r + 1) * segs + sn) as u32;
+                bidx.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+            }
+        }
+        let bnrm = compute_smooth_normals(&bpos, &bidx, None);
+        let body = Mesh3D::new("ArmBody".into(), bpos, bnrm, vec![Vec2::ZERO; (rings + 1) * segs], bidx.clone(), vec![0; bidx.len() / 3], vec![], vec![]);
+
+        // Forward-pointing Meshy glove floating off to the side with an oversized 2048x2048 texture!
+        let mut glove = make_box_mesh("Glove_L", Vec3::new(-40.0, -14.0, 95.0), Vec3::new(-30.0, 14.0, 105.0));
+        glove.materials.push(crate::mesh::MaterialData {
+            name: "Leather".into(),
+            base_color: [1.0; 4],
+            texture: Some(std::sync::Arc::new(crate::mesh::TextureData {
+                width: 2048,
+                height: 2048,
+                rgba: vec![180; 2048 * 2048 * 4],
+            })),
+        });
+        let (resized, before_kb, after_kb) = glove.streamline_textures(1024);
+        assert_eq!(resized, 1);
+        assert_eq!(before_kb, 16384);
+        assert_eq!(after_kb, 4096);
+        assert_eq!(glove.max_texture_dim(), 1024);
+
+        let mut ws = ArmorWorkspace::from_mesh(glove, ArmorSlot::Torso, 'F', None);
+        let rep = smart_fit_to_body(&mut ws, &body, None, BodyAnchor::LeftBracer, 'F', false, &HashMap::new(), 0.6, false);
+        let live_c = ws.live_center();
+        let arm_mid = (p0 + p1) * 0.5;
+        assert!(
+            (live_c - arm_mid).len() < 8.0,
+            "Glove failed to stick onto Left A-pose arm! live_c={live_c:?}, arm_mid={arm_mid:?}"
+        );
+        assert!(rep.diagnostics.mean_clearance_cm < 6.0, "Expected tight limb clearance, got {}", rep.diagnostics.mean_clearance_cm);
     }
 }

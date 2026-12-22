@@ -37,6 +37,8 @@ pub enum StudioCommand {
     RestoreDetails,
     Snap(BodyAnchor),
     Decimate(usize),
+    OptimizeBudget { max_tex_dim: u32, decimate: bool, all: bool },
+    StickToBody { all: bool },
     SplitParts,
     Bake,
     Mirror,
@@ -63,8 +65,8 @@ pub const CMD_HELP_TEXT: &str = "\
 MASK/PIN: pin-rigid · clear-rigid · blur-mask · invert-mask · clear-mask · screenshot <front|back|side|3q_back> [path.png]
 SLICE:    slice-split <x|y|z> <cm> · slice-below <x|y|z> <cm> · slice-above <x|y|z> <cm>
 REGION:   select-band <z1> <z2> · raise-sel <cm> [feather] · shrink-sel <cm> [feather] · scale-sel <f> [feather]
-CLEANUP:  clean [all] · strip-inner · clean-clip [all] [cm] · polish [all] · decimate <tris> · bake · split
-UPDATE:   replace <path.glb|.fbx> · reload · smart-fit [balanced|rigid|cloth] [all] · arap · snap <anchor> · measure
+CLEANUP:  clean [all] · strip-inner · clean-clip [all] [cm] · polish [all] · decimate <tris> · budget [512|1024|2048] [all] · split
+UPDATE:   replace <path.glb|.fbx|.zip> · reload · smart-fit [balanced|rigid|cloth] [all] · stick [all] · arap · snap <anchor>
 SELECT:   del | delete-sel · keep-sel · detach [name] · grow-sel · invert-sel · clear-sel · restore-cut
 EDIT:     move <x> <y> <z> · rotate <z|x y z> · scale <s|x y z> · inflate <cm> · center · upright · mirror
 VIEW:     body <jbm|female|male> · morph <neutral|curvy|athletic|heavy> · skin-stop [on|off] · highlight · stretch
@@ -268,7 +270,27 @@ pub fn parse_command(raw: &str) -> Result<StudioCommand, String> {
                 .ok_or_else(|| "Usage: decimate <target_tris> (e.g. decimate 12000)".to_string())?;
             Ok(StudioCommand::Decimate(tris.clamp(500, 120_000)))
         }
-        "split" | "split-parts" => Ok(StudioCommand::SplitParts),
+        "budget" | "streamline" | "game-budget" | "tex-budget" => {
+            let mut max_tex_dim = 1024u32;
+            let mut decimate = cmd != "tex-budget";
+            let mut all = false;
+            for a in args {
+                match a.to_ascii_lowercase().as_str() {
+                    "all" | "set" => all = true,
+                    "tex" | "tex-only" | "textures" => decimate = false,
+                    "512" | "low" | "lean" => max_tex_dim = 512,
+                    "1024" | "1k" | "std" | "standard" => max_tex_dim = 1024,
+                    "2048" | "2k" | "hd" | "high" => max_tex_dim = 2048,
+                    s => if let Ok(v) = s.parse::<u32>() { max_tex_dim = v.clamp(256, 4096); }
+                }
+            }
+            Ok(StudioCommand::OptimizeBudget { max_tex_dim, decimate, all })
+        }
+        "stick" | "stick-to-body" | "snap-limb" => {
+            let all = args.iter().any(|a| a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case("set"));
+            Ok(StudioCommand::StickToBody { all })
+        }
+        "split" | "split-parts" | "split-lr" => Ok(StudioCommand::SplitParts),
         "bake" => Ok(StudioCommand::Bake),
         "mirror" => Ok(StudioCommand::Mirror),
         "center" | "center-x" => Ok(StudioCommand::CenterX),

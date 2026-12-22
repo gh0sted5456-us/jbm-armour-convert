@@ -107,6 +107,24 @@ impl BodyAnchor {
         Self::Torso
     }
 
+    /// Recommended UE5 / Dragonwilds game-ready triangle budget per anatomical piece for `max_tex_dim` (512 / 1024 / 2048).
+    pub fn game_tri_budget(self, max_tex_dim: u32) -> usize {
+        let scale = if max_tex_dim <= 512 {
+            0.60f32
+        } else if max_tex_dim >= 2048 {
+            1.45f32
+        } else {
+            1.0f32
+        };
+        let base: f32 = match self {
+            Self::Head | Self::WaistBelt => 8_000.0,
+            Self::LeftShoulder | Self::RightShoulder | Self::LeftBracer | Self::RightBracer | Self::LeftBoot | Self::RightBoot => 6_500.0,
+            Self::Torso | Self::Legs | Self::BackCape => 15_000.0,
+            Self::DressTunic | Self::FullBody => 18_000.0,
+        };
+        ((base * scale).round() as usize).clamp(2_500, 32_000)
+    }
+
     /// Dragonwilds humanoid bounding box (cm, Z-up, front = +Y, right = -X, left = +X) for 1-click snapping.
     pub fn target_box(self, male: bool) -> (Vec3, Vec3, bool) {
         let sx = if male { 1.07 } else { 1.0 };
@@ -115,13 +133,14 @@ impl BodyAnchor {
             Self::DressTunic => (Vec3::new(-23.0 * sx, -15.0, 34.0), Vec3::new(23.0 * sx, 15.5, 156.0), false),
             Self::Head => (Vec3::new(-12.5, -14.0, 156.0), Vec3::new(12.5, 13.0, 191.0), true),
             Self::Legs => (Vec3::new(-21.0 * sx, -13.0, 2.0), Vec3::new(21.0 * sx, 13.0, 102.0), false),
-            Self::LeftShoulder => (Vec3::new(12.0 * sx, -11.0, 134.0), Vec3::new(30.0 * sx, 11.0, 156.0), true),
-            Self::RightShoulder => (Vec3::new(-30.0 * sx, -11.0, 134.0), Vec3::new(-12.0 * sx, 11.0, 156.0), true),
+            Self::LeftShoulder => (Vec3::new(12.0 * sx, -11.0, 132.0), Vec3::new(30.0 * sx, 11.0, 154.0), true),
+            Self::RightShoulder => (Vec3::new(-30.0 * sx, -11.0, 132.0), Vec3::new(-12.0 * sx, 11.0, 154.0), true),
             Self::WaistBelt => (Vec3::new(-18.5 * sx, -13.0, 88.0), Vec3::new(18.5 * sx, 13.5, 107.0), true),
-            Self::LeftBracer => (Vec3::new(33.0 * sx, -7.0, 128.0), Vec3::new(54.0 * sx, 7.0, 146.0), true),
-            Self::RightBracer => (Vec3::new(-54.0 * sx, -7.0, 128.0), Vec3::new(-33.0 * sx, 7.0, 146.0), true),
-            Self::LeftBoot => (Vec3::new(2.0, -11.0, 0.0), Vec3::new(18.0, 15.0, 42.0), true),
-            Self::RightBoot => (Vec3::new(-18.0, -11.0, 0.0), Vec3::new(-2.0, 15.0, 42.0), true),
+            // Real Dragonwilds A-pose forearm + hand envelope (angled ~42° downward from elbow to fingertips!)
+            Self::LeftBracer => (Vec3::new(38.0 * sx, -8.5, 86.0), Vec3::new(66.0 * sx, 7.5, 120.0), true),
+            Self::RightBracer => (Vec3::new(-66.0 * sx, -8.5, 86.0), Vec3::new(-38.0 * sx, 7.5, 120.0), true),
+            Self::LeftBoot => (Vec3::new(2.0, -9.0, 0.0), Vec3::new(19.0, 17.0, 40.0), true),
+            Self::RightBoot => (Vec3::new(-19.0, -9.0, 0.0), Vec3::new(-2.0, 17.0, 40.0), true),
             Self::BackCape => (Vec3::new(-26.0 * sx, -26.0, 28.0), Vec3::new(26.0 * sx, -8.0, 152.0), false),
             Self::FullBody => (Vec3::new(-68.0, -16.0, 0.0), Vec3::new(68.0, 16.0, 186.0), false),
         }
