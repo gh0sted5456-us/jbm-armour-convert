@@ -388,6 +388,11 @@ static class Preview3D {
             var hits=fitted.Select(surface.Near).ToArray();
             var regions=MorphRules.Sample(sk,lod);
             foreach(var (name,field) in reference.Morphs){
+                if(MorphRules.IsM465Morph(name)){
+                    if(MorphRules.TryTransferM465(name,sex,reference.Points,field,fitted,regions,out var m465))
+                        morphs.Add((name,m465));
+                    continue;
+                }
                 var d=hits.Select(h=>h.Face.Blend(field,h.Weights)).ToArray();
                 MorphRules.Apply(name,sex,regions,d);
                 if(d.Any(v=>v.LengthSquared()>1e-6f))morphs.Add((name,d));

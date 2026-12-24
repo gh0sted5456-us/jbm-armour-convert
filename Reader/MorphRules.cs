@@ -31,7 +31,11 @@ static class MorphRules {
         "JBBB_RibcageWidth",
         "JBBB_UpperBackThickness",
         "JBM_F_ChestDay",
+        "JBM_S_FlatChestLeft",
+        "JBM_S_FlatChestRight",
         "JBM_S_Hunchback",
+        "JBM_S_MaleBreastsLeft",
+        "JBM_S_MaleBreastsRight",
         "JBM_S_UpperBackFat",
     };
     static readonly HashSet<string> ArmNoTorso = new(StringComparer.Ordinal) {
@@ -124,5 +128,156 @@ static class MorphRules {
             if (Math.Abs(scale - 1.0) > 1e-4 && movement[i].LengthSquared() > 1e-10f)
                 movement[i] *= (float)scale;
         }
+    }
+
+    // M465 cross-body chest & groin additive SculptControls morph specs (UE axis: +X=Left, -X=Right, +Y=Front, +Z=Up).
+    // Uses Gaussian KNN + bounding-box isolation + linear distance taper (5.5..maxDist cm) + 0.015 cm drop threshold,
+    // gracefully pruning all-zero garments (e.g. FallenHoplite / NecromancerRobes legs).
+    public readonly record struct M465Spec(
+        char Sex,
+        float Sigma,
+        float MaxDist,
+        int KMax,
+        float ZLo,
+        float ZHi,
+        float XHi,
+        float YLo,
+        float AncZLo,
+        float AncZHi,
+        float AncXHi,
+        float AncYLo);
+
+    const float M465TaperStart = 5.5f;
+    const float M465DropSq = 0.015f * 0.015f; // 0.000225 cm^2
+
+    static readonly Dictionary<string, M465Spec> M465Specs = new(StringComparer.Ordinal) {
+        ["JBM_S_FlatChestLeft"]    = new('F', 2.5f, 12.0f, 10, 121.0f, 153.0f, 20.5f,  0.0f, 122.0f, 152.0f, 20.0f,  0.5f),
+        ["JBM_S_FlatChestRight"]   = new('F', 2.5f, 12.0f, 10, 121.0f, 153.0f, 20.5f,  0.0f, 122.0f, 152.0f, 20.0f,  0.5f),
+        ["JBM_S_MaleBreastsLeft"]  = new('M', 2.5f, 12.0f, 10, 121.0f, 153.0f, 20.5f,  0.0f, 122.0f, 152.0f, 20.0f,  0.5f),
+        ["JBM_S_MaleBreastsRight"] = new('M', 2.5f, 12.0f, 10, 121.0f, 153.0f, 20.5f,  0.0f, 122.0f, 152.0f, 20.0f,  0.5f),
+        ["JBM_S_MaleFlatGroin"]    = new('M', 2.6f, 15.0f, 10,  74.0f, 108.0f, 16.0f, -3.0f,  78.0f, 106.0f, 14.0f, -1.5f),
+        ["JBM_S_FemaleGroin"]      = new('F', 2.6f, 15.0f, 10,  74.0f, 108.0f, 16.0f, -3.0f,  78.0f, 106.0f, 14.0f, -1.5f),
+    };
+
+    public static bool IsM465Morph(string morphName) => M465Specs.ContainsKey(morphName);
+
+    public static bool TryTransferM465(
+        string morphName,
+        char sex,
+        V[] refPoints,
+        V[] refField,
+        V[] targetPoints,
+        RegionWeights[]? regions,
+        out V[] movement) {
+        movement = [];
+        if (!M465Specs.TryGetValue(morphName, out var sp) || sp.Sex != sex) return false;
+        if (refPoints.Length != refField.Length || targetPoints.Length == 0) return false;
+
+        // Deduplicate coincident render-mesh seam vertices so k_max=10 matches unique 5,110-vert body topology 1:1.
+        var dedup = new Dictionary<(int, int, int), (V pos, V delta, int count)>();
+        for (int i = 0; i < refPoints.Length; i++) {
+            var p = refPoints[i];
+            if (p.Y <= sp.AncYLo || p.Z < sp.AncZLo || p.Z > sp.AncZHi || MathF.Abs(p.X) > sp.AncXHi) continue;
+            var key = ((int)MathF.Round(p.X * 100f), (int)MathF.Round(p.Y * 100f), (int)MathF.Round(p.Z * 100f));
+            if (dedup.TryGetValue(key, out var cur))
+                dedup[key] = (cur.pos + p, cur.delta + refField[i], cur.count + 1);
+            else
+                dedup[key] = (p, refField[i], 1);
+        }
+        if (dedup.Count == 0) return false;
+
+        var ancPos = new V[dedup.Count];
+        var ancDel = new V[dedup.Count];
+        int ai = 0;
+        bool anyActive = false;
+        foreach (var entry in dedup.Values) {
+            float inv = 1f / entry.count;
+            ancPos[ai] = entry.pos * inv;
+            ancDel[ai] = entry.delta * inv;
+            if (ancDel[ai].LengthSquared() > M465DropSq) anyActive = true;
+            ai++;
+        }
+        if (!anyActive) return false;
+
+        var result = new V[targetPoints.Length];
+        float md2 = sp.MaxDist * sp.MaxDist;
+        float inv2s2 = 1f / (2f * sp.Sigma * sp.Sigma);
+        float taperDenom = MathF.Max(1e-4f, sp.MaxDist - M465TaperStart);
+        int kMax = sp.KMax;
+        int nonZero = 0;
+
+        Parallel.For(0, targetPoints.Length, () => 0, (i, _, localNz) => {
+            var tp = targetPoints[i];
+            if (tp.Y < sp.YLo || tp.Z < sp.ZLo || tp.Z > sp.ZHi || MathF.Abs(tp.X) > sp.XHi) return localNz;
+
+            Span<float> bestD2 = stackalloc float[10];
+            Span<int> bestIdx = stackalloc int[10];
+            int found = 0;
+            float worstD2 = md2;
+            int worstSlot = 0;
+
+            for (int a = 0; a < ancPos.Length; a++) {
+                float d2 = V.DistanceSquared(tp, ancPos[a]);
+                if (d2 > md2) continue;
+                if (found < kMax) {
+                    bestD2[found] = d2;
+                    bestIdx[found] = a;
+                    found++;
+                    if (found == kMax) {
+                        worstD2 = bestD2[0];
+                        worstSlot = 0;
+                        for (int j = 1; j < kMax; j++) {
+                            if (bestD2[j] > worstD2) { worstD2 = bestD2[j]; worstSlot = j; }
+                        }
+                    }
+                } else if (d2 < worstD2) {
+                    bestD2[worstSlot] = d2;
+                    bestIdx[worstSlot] = a;
+                    worstD2 = bestD2[0];
+                    worstSlot = 0;
+                    for (int j = 1; j < kMax; j++) {
+                        if (bestD2[j] > worstD2) { worstD2 = bestD2[j]; worstSlot = j; }
+                    }
+                }
+            }
+            if (found == 0) return localNz;
+
+            float minD2 = bestD2[0];
+            for (int j = 1; j < found; j++) if (bestD2[j] < minD2) minD2 = bestD2[j];
+            float minD = MathF.Sqrt(minD2);
+            float taper = minD <= M465TaperStart ? 1f : MathF.Max(0f, 1f - (minD - M465TaperStart) / taperDenom);
+            if (taper <= 0f) return localNz;
+
+            double wsum = 0.0, vx = 0.0, vy = 0.0, vz = 0.0;
+            for (int j = 0; j < found; j++) {
+                double w = Math.Exp(-bestD2[j] * inv2s2);
+                wsum += w;
+                var d = ancDel[bestIdx[j]];
+                vx += w * d.X;
+                vy += w * d.Y;
+                vz += w * d.Z;
+            }
+            if (wsum <= 1e-8) return localNz;
+            double s = taper / wsum;
+            var outV = new V((float)(vx * s), (float)(vy * s), (float)(vz * s));
+            if (outV.LengthSquared() > M465DropSq) {
+                result[i] = outV;
+                return localNz + 1;
+            }
+            return localNz;
+        }, localNz => Interlocked.Add(ref nonZero, localNz));
+
+        if (nonZero == 0) return false;
+        if (regions != null) {
+            Apply(morphName, sex, regions, result);
+            int after = 0;
+            for (int i = 0; i < result.Length; i++) {
+                if (result[i].LengthSquared() <= M465DropSq) result[i] = V.Zero;
+                else after++;
+            }
+            if (after == 0) return false;
+        }
+        movement = result;
+        return true;
     }
 }

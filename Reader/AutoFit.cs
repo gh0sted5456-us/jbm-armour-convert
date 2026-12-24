@@ -128,6 +128,11 @@ static class AutoFit {
                 var hits=fitted.Select(basis.surface.Near).ToArray();
                 var regions=MorphRules.Sample(original,lod);
                 foreach(var (name,field) in basis.body.Morphs){
+                    if(MorphRules.IsM465Morph(name)){
+                        if(MorphRules.TryTransferM465(name,sex,basis.body.Points,field,fitted,regions,out var m465))
+                            deltas.Add(name,m465);
+                        continue;
+                    }
                     var movement=hits.Select(h=>h.Face.Blend(field,h.Weights)).ToArray();
                     MorphRules.Apply(name,sex,regions,movement);
                     if(movement.Any(x=>x.LengthSquared()>1e-6f))deltas.Add(name,movement);

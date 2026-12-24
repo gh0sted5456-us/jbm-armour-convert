@@ -1124,7 +1124,7 @@ impl ArmorWorkspace {
             })
             .collect();
 
-        // Build dense lookup per body morph, project in parallel, and apply M429/M438 bleed isolation & radial boosts!
+        // Build dense lookup per body morph, project in parallel, and apply M429/M438/M465 rules!
         let mut new_morphs: Vec<SparseMorph> = body
             .morphs
             .par_iter()
@@ -1132,6 +1132,9 @@ impl ArmorWorkspace {
                 let mut dense = vec![Vec3::ZERO; body.base_pos.len()];
                 for (&vi, &d) in bm.indices.iter().zip(bm.deltas.iter()) {
                     dense[vi as usize] = Vec3::from_array(d);
+                }
+                if is_m465_morph(&bm.name) {
+                    return transfer_m465_knn(&bm.name, sex, &body.base_pos, &dense, &neutral_pts);
                 }
                 let mut out_idx = Vec::new();
                 let mut out_del = Vec::new();
@@ -3011,6 +3014,8 @@ fn apply_m429_rules_spatial(name: &str, sex: char, p: Vec3, delta: &mut Vec3) {
     let is_torso_no_arm = matches!(
         name,
         "JBBB_ChestDay" | "JBBB_RibcageWidth" | "JBBB_RibcageDepth" | "JBBB_UpperBackThickness"
+            | "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight"
+            | "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight"
     );
     let is_arm_no_torso = matches!(
         name,
@@ -3038,6 +3043,190 @@ fn apply_m429_rules_spatial(name: &str, sex: char, p: Vec3, delta: &mut Vec3) {
         _ => 1.0,
     };
     *delta = *delta * (mask * boost);
+}
+
+struct M465Spec {
+    sex: char,
+    sigma: f32,
+    max_dist: f32,
+    k_max: usize,
+    z_lo: f32,
+    z_hi: f32,
+    x_hi: f32,
+    y_lo: f32,
+    anc_z_lo: f32,
+    anc_z_hi: f32,
+    anc_x_hi: f32,
+    anc_y_lo: f32,
+}
+
+fn m465_spec(name: &str) -> Option<M465Spec> {
+    match name {
+        "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight" => Some(M465Spec {
+            sex: 'F', sigma: 2.5, max_dist: 12.0, k_max: 10,
+            z_lo: 121.0, z_hi: 153.0, x_hi: 20.5, y_lo: 0.0,
+            anc_z_lo: 122.0, anc_z_hi: 152.0, anc_x_hi: 20.0, anc_y_lo: 0.5,
+        }),
+        "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight" => Some(M465Spec {
+            sex: 'M', sigma: 2.5, max_dist: 12.0, k_max: 10,
+            z_lo: 121.0, z_hi: 153.0, x_hi: 20.5, y_lo: 0.0,
+            anc_z_lo: 122.0, anc_z_hi: 152.0, anc_x_hi: 20.0, anc_y_lo: 0.5,
+        }),
+        "JBM_S_MaleFlatGroin" => Some(M465Spec {
+            sex: 'M', sigma: 2.6, max_dist: 15.0, k_max: 10,
+            z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
+            anc_z_lo: 78.0, anc_z_hi: 106.0, anc_x_hi: 14.0, anc_y_lo: -1.5,
+        }),
+        "JBM_S_FemaleGroin" => Some(M465Spec {
+            sex: 'F', sigma: 2.6, max_dist: 15.0, k_max: 10,
+            z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
+            anc_z_lo: 78.0, anc_z_hi: 106.0, anc_x_hi: 14.0, anc_y_lo: -1.5,
+        }),
+        _ => None,
+    }
+}
+
+fn is_m465_morph(name: &str) -> bool {
+    m465_spec(name).is_some()
+}
+
+/// Exact M465 Gaussian KNN transfer + bbox isolation + linear distance taper (5.5..max_dist cm)
+/// + 0.015 cm drop threshold + graceful all-zero pruning (matches Reader/MorphRules.cs & BakeExtrasMorphs.py).
+fn transfer_m465_knn(
+    name: &str,
+    sex: char,
+    ref_pos: &[Vec3],
+    ref_deltas: &[Vec3],
+    target_pts: &[Vec3],
+) -> Option<SparseMorph> {
+    const TAPER_START: f32 = 5.5;
+    const DROP_SQ: f32 = 0.015 * 0.015; // 0.000225 cm^2
+    let sp = m465_spec(name)?;
+    if sp.sex != sex || ref_pos.len() != ref_deltas.len() || target_pts.is_empty() {
+        return None;
+    }
+
+    // Deduplicate coincident render-mesh seam vertices so k_max=10 matches 5,110-vert body topology 1:1.
+    let mut dedup: HashMap<(i32, i32, i32), (Vec3, Vec3, u32)> = HashMap::new();
+    for (&p, &d) in ref_pos.iter().zip(ref_deltas.iter()) {
+        if p.y <= sp.anc_y_lo || p.z < sp.anc_z_lo || p.z > sp.anc_z_hi || p.x.abs() > sp.anc_x_hi {
+            continue;
+        }
+        let key = ((p.x * 100.0).round() as i32, (p.y * 100.0).round() as i32, (p.z * 100.0).round() as i32);
+        let e = dedup.entry(key).or_insert((Vec3::ZERO, Vec3::ZERO, 0));
+        e.0 += p;
+        e.1 += d;
+        e.2 += 1;
+    }
+    if dedup.is_empty() {
+        return None;
+    }
+    let mut anc_pos = Vec::with_capacity(dedup.len());
+    let mut anc_del = Vec::with_capacity(dedup.len());
+    let mut any_active = false;
+    for (p_sum, d_sum, cnt) in dedup.into_values() {
+        let inv = 1.0 / (cnt as f32);
+        let d = d_sum * inv;
+        if d.len_sq() > DROP_SQ {
+            any_active = true;
+        }
+        anc_pos.push(p_sum * inv);
+        anc_del.push(d);
+    }
+    if !any_active {
+        return None;
+    }
+
+    let md2 = sp.max_dist * sp.max_dist;
+    let inv_2s2 = 1.0 / (2.0 * sp.sigma * sp.sigma);
+    let taper_denom = (sp.max_dist - TAPER_START).max(1e-4);
+    let mut out_idx = Vec::new();
+    let mut out_del = Vec::new();
+    let mut best_d2 = [0.0f32; 10];
+    let mut best_idx = [0usize; 10];
+
+    for (vi, &tp) in target_pts.iter().enumerate() {
+        if tp.y < sp.y_lo || tp.z < sp.z_lo || tp.z > sp.z_hi || tp.x.abs() > sp.x_hi {
+            continue;
+        }
+        let mut found = 0usize;
+        let mut worst_d2 = md2;
+        let mut worst_slot = 0usize;
+        for (ai, &ap) in anc_pos.iter().enumerate() {
+            let d2 = (tp - ap).len_sq();
+            if d2 > md2 {
+                continue;
+            }
+            if found < sp.k_max {
+                best_d2[found] = d2;
+                best_idx[found] = ai;
+                found += 1;
+                if found == sp.k_max {
+                    worst_d2 = best_d2[0];
+                    worst_slot = 0;
+                    for j in 1..sp.k_max {
+                        if best_d2[j] > worst_d2 {
+                            worst_d2 = best_d2[j];
+                            worst_slot = j;
+                        }
+                    }
+                }
+            } else if d2 < worst_d2 {
+                best_d2[worst_slot] = d2;
+                best_idx[worst_slot] = ai;
+                worst_d2 = best_d2[0];
+                worst_slot = 0;
+                for j in 1..sp.k_max {
+                    if best_d2[j] > worst_d2 {
+                        worst_d2 = best_d2[j];
+                        worst_slot = j;
+                    }
+                }
+            }
+        }
+        if found == 0 {
+            continue;
+        }
+        let min_d = best_d2[..found].iter().copied().fold(f32::MAX, f32::min).sqrt();
+        let taper = if min_d <= TAPER_START {
+            1.0
+        } else {
+            (1.0 - (min_d - TAPER_START) / taper_denom).max(0.0)
+        };
+        if taper <= 0.0 {
+            continue;
+        }
+        let mut wsum = 0.0f64;
+        let (mut vx, mut vy, mut vz) = (0.0f64, 0.0f64, 0.0f64);
+        for j in 0..found {
+            let w = (-best_d2[j] * inv_2s2).exp() as f64;
+            wsum += w;
+            let d = anc_del[best_idx[j]];
+            vx += w * d.x as f64;
+            vy += w * d.y as f64;
+            vz += w * d.z as f64;
+        }
+        if wsum <= 1e-8 {
+            continue;
+        }
+        let s = (taper as f64) / wsum;
+        let mut out_v = Vec3::new((vx * s) as f32, (vy * s) as f32, (vz * s) as f32);
+        apply_m429_rules_spatial(name, sex, tp, &mut out_v);
+        if out_v.len_sq() > DROP_SQ {
+            out_idx.push(vi as u32);
+            out_del.push(out_v.to_array());
+        }
+    }
+
+    if out_idx.is_empty() {
+        None
+    } else {
+        Some(SparseMorph {
+            name: name.to_string(),
+            indices: out_idx,
+            deltas: out_del,
+        })
+    }
 }
 
 /// Parse binary `JBM3` v1 mesh packs exported by `JbmArmour.exe --preview-bodies / --preview-armor`.
@@ -4046,5 +4235,64 @@ mod tests {
         let (_, ov) = ws.export_override_entry().expect("override entry should exist");
         assert!(ov["morphs"]["JBM_F_BreastVolume"].is_object());
         assert_eq!(ov["dyes"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn m465_knn_transfer_conforms_chest_and_prunes_zero_delta_garments() {
+        // Female body with +X=Left chest anchor and groin anchor
+        let body_pos = vec![
+            Vec3::new(6.0, 10.0, 134.0),  // Left breast (+X)
+            Vec3::new(-6.0, 10.0, 134.0), // Right breast (-X)
+            Vec3::new(0.0, 8.0, 90.0),    // Front groin
+        ];
+        let body_morphs = vec![
+            SparseMorph {
+                name: "JBM_S_FlatChestLeft".into(),
+                indices: vec![0],
+                deltas: vec![[0.0, -3.5, 0.0]],
+            },
+            SparseMorph {
+                name: "JBM_S_FemaleGroin".into(),
+                indices: vec![2],
+                deltas: vec![[0.0, 3.2, 0.0]],
+            },
+        ];
+        let body = Mesh3D::new(
+            "SK_F_MED_Body_A_01".into(),
+            body_pos,
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            body_morphs,
+        );
+
+        // Chest cuirass near left breast (+X), plus a back-only vertex (-Y) that must stay 0,
+        // and NO vertices in the groin window so JBM_S_FemaleGroin must prune gracefully!
+        let armor = Mesh3D::new(
+            "TestCuirass".into(),
+            vec![
+                Vec3::new(6.0, 11.5, 134.0),  // Front left chest -> receives FlatChestLeft
+                Vec3::new(6.0, -8.0, 134.0),  // Back of cuirass (y < 0) -> MUST be 0
+                Vec3::new(28.0, 10.0, 134.0), // Sleeve (|x| > 20.5) -> MUST be 0
+            ],
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            vec![],
+        );
+        let mut ws = ArmorWorkspace::from_mesh(armor, ArmorSlot::Torso, 'F', None);
+        ws.project_jbm_morphs_from_body(&body, 'F');
+
+        let flat_l = ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_FlatChestLeft").expect("FlatChestLeft should transfer");
+        assert_eq!(flat_l.indices, vec![0], "Only front left chest vertex should move (back & sleeve must stay 0)");
+        assert!(flat_l.deltas[0][1] < -2.0, "FlatChestLeft must pull inward (-Y)");
+        assert!(
+            ws.mesh.morphs.iter().all(|m| m.name != "JBM_S_FemaleGroin"),
+            "Zero-delta groin morph on a chest piece must be pruned gracefully"
+        );
     }
 }
