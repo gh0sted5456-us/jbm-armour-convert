@@ -53,7 +53,7 @@ const HIGHLIGHT_PRESETS: &[(&str, [f32; 3])] = &[
 
 const FEATURED_MORPHS: &[&str] = &[
     "JBM_F_BreastVolume", "JBM_F_BreastProjection", "JBM_F_BreastWidth", "JBM_F_BreastLift", "JBM_F_BreastFullness",
-    "JBM_S_FlatChestLeft", "JBM_S_FlatChestRight", "JBM_S_FemaleGroin",
+    "JBM_S_FlatChestLeft", "JBM_S_FlatChestRight", "JBM_S_FemaleGroin", "GB_Bulge",
     "JBM_S_MaleBreastsLeft", "JBM_S_MaleBreastsRight", "JBM_S_MaleFlatGroin",
     "JBM_F_HipWidth", "JBM_F_GluteGains", "JBM_F_GluteRoundness", "JBM_F_QuadGains", "JBM_F_CalfGains",
     "JBM_F_ChestDay", "JBM_F_VTaper", "JBM_F_BodyFat", "JBM_F_BodyLean", "JBM_F_MuscleGain",

@@ -124,8 +124,29 @@ static class MorphRules {
         return weights;
     }
 
+    static readonly HashSet<string> MaleBreastMorphs = new(StringComparer.Ordinal) {
+        "JBM_F_BreastVolume",
+        "JBM_F_BreastWidth",
+        "JBM_F_BreastProjection",
+        "JBM_F_BreastLift",
+        "JBM_F_BreastSpacing",
+        "JBM_F_BreastFullness",
+        "JBBB_BreastFacingAngle",
+        "JBBB_BreastVolumeBalance",
+        "JBBB_BreastLiftBalance",
+    };
+
+    static readonly HashSet<string> CancelMorphs = new(StringComparer.Ordinal) {
+        "JBM_S_NoBstVol_L", "JBM_S_NoBstVol_R",
+        "JBM_S_NoBstWid_L", "JBM_S_NoBstWid_R",
+        "JBM_S_NoBstProj_L", "JBM_S_NoBstProj_R",
+        "JBM_S_NoBstLift_L", "JBM_S_NoBstLift_R",
+        "JBM_S_NoBstSpc_L", "JBM_S_NoBstSpc_R",
+        "JBM_S_NoBstFull_L", "JBM_S_NoBstFull_R",
+    };
+
     public static void Apply(string morphName, char sex, RegionWeights[] weights, V[] movement) {
-        bool chest = TorsoNoArm.Contains(morphName);
+        bool chest = TorsoNoArm.Contains(morphName) || (sex == 'M' && MaleBreastMorphs.Contains(morphName));
         bool arm = ArmNoTorso.Contains(morphName);
         bool delt = DeltMask.Contains(morphName);
         var boosts = sex == 'M' ? BoostMale : BoostFemale;
@@ -142,10 +163,11 @@ static class MorphRules {
         }
     }
 
-    // M465/M470/M478 cross-body chest, per-side breast cancel, and groin SculptControls morph specs
+    // M465/M470/M478/M480 cross-body chest, per-side breast cancel, male true-breast, and groin SculptControls morph specs
     // (UE axis: +X=Left, -X=Right, +Y=Front, +Z=Up).
-    // FlatChestLeft/Right use M478 V4b (sigma=2.0, flat_y_ceiling envelope, side-boob pull-in,
-    // hard +0.95cm post-V4 bare-body zero-bleed clearance floor, symmetric X in [-1.8,+1.8] split).
+    // - FlatChestLeft/Right (F): M478 V4b (sigma=2.0, flat_y_ceiling envelope, side-boob pull-in, hard +0.95cm zero-bleed clearance floor).
+    // - MaleBreastsLeft/Right + 9 JBM breast morphs + 12 NoBst* cancels (M): M480 (sigma=2.4, hard male breast zero-bleed clearance floor).
+    // - FemaleGroin + Female GB_Bulge (F): M480 (sigma=2.5, maxDist=14.0, hard female pelvis/bulge zero-bleed clearance floor).
     public readonly record struct M465Spec(
         char Sex,
         float Sigma,
@@ -162,7 +184,6 @@ static class MorphRules {
         float DropSq);
 
     const float M465TaperStart = 5.5f;
-    const float M465DropSq = 0.015f * 0.015f; // 0.000225 cm^2
     const float M478DropSq = 0.012f * 0.012f; // 0.000144 cm^2
 
     static readonly (float Z, float Val)[] V4bKnots = [
@@ -227,30 +248,66 @@ static class MorphRules {
         return Math.Clamp(med - 10.10f, 0.95f, 2.80f);
     }
 
-    static readonly M465Spec CancelSpec = new('F', 2.2f, 11.0f, 10, 122.0f, 152.5f, 19.0f, -0.5f, 124.0f, 151.0f, 17.5f, 0.0f, M478DropSq);
+    static float M480MeasureMaleClothMargin(V[] pts) {
+        var ys = new List<float>();
+        for (int i = 0; i < pts.Length; i++) {
+            var p = pts[i];
+            if (p.Z >= 120.5f && p.Z <= 125.0f && MathF.Abs(p.X) <= 9.0f && p.Y > 4.0f)
+                ys.Add(p.Y);
+        }
+        if (ys.Count < 4) return 1.05f;
+        ys.Sort();
+        float med = ys[(int)(ys.Count * 0.65f)];
+        return Math.Clamp(med - 11.40f, 0.95f, 2.60f);
+    }
 
-    static readonly Dictionary<string, M465Spec> M465Specs = new(StringComparer.Ordinal) {
-        ["JBM_S_FlatChestLeft"]    = new('F', 2.0f, 11.5f, 10, 120.5f, 153.5f, 19.5f, -0.5f, 121.0f, 152.5f, 17.5f, -0.5f, M478DropSq),
-        ["JBM_S_FlatChestRight"]   = new('F', 2.0f, 11.5f, 10, 120.5f, 153.5f, 19.5f, -0.5f, 121.0f, 152.5f, 17.5f, -0.5f, M478DropSq),
-        ["JBM_S_MaleBreastsLeft"]  = new('M', 2.5f, 12.0f, 10, 121.0f, 153.0f, 20.5f,  0.0f, 122.0f, 152.0f, 20.0f,  0.5f, M465DropSq),
-        ["JBM_S_MaleBreastsRight"] = new('M', 2.5f, 12.0f, 10, 121.0f, 153.0f, 20.5f,  0.0f, 122.0f, 152.0f, 20.0f,  0.5f, M465DropSq),
-        ["JBM_S_MaleFlatGroin"]    = new('M', 2.6f, 15.0f, 10,  74.0f, 108.0f, 16.0f, -3.0f,  78.0f, 106.0f, 14.0f, -1.5f, M465DropSq),
-        ["JBM_S_FemaleGroin"]      = new('F', 2.6f, 15.0f, 10,  74.0f, 108.0f, 16.0f, -3.0f,  78.0f, 106.0f, 14.0f, -1.5f, M465DropSq),
-        ["JBM_S_NoBstVol_L"]       = CancelSpec,
-        ["JBM_S_NoBstVol_R"]       = CancelSpec,
-        ["JBM_S_NoBstWid_L"]       = CancelSpec,
-        ["JBM_S_NoBstWid_R"]       = CancelSpec,
-        ["JBM_S_NoBstProj_L"]      = CancelSpec,
-        ["JBM_S_NoBstProj_R"]      = CancelSpec,
-        ["JBM_S_NoBstLift_L"]      = CancelSpec,
-        ["JBM_S_NoBstLift_R"]      = CancelSpec,
-        ["JBM_S_NoBstSpc_L"]       = CancelSpec,
-        ["JBM_S_NoBstSpc_R"]       = CancelSpec,
-        ["JBM_S_NoBstFull_L"]      = CancelSpec,
-        ["JBM_S_NoBstFull_R"]      = CancelSpec,
-    };
+    static float M480MeasureFemPelvisMargin(V[] pts) {
+        var ys = new List<float>();
+        for (int i = 0; i < pts.Length; i++) {
+            var p = pts[i];
+            if (p.Z >= 96.0f && p.Z <= 102.0f && MathF.Abs(p.X) <= 6.5f && p.Y > 2.0f)
+                ys.Add(p.Y);
+        }
+        if (ys.Count < 4) return 0.95f;
+        ys.Sort();
+        float med = ys[(int)(ys.Count * 0.65f)];
+        return Math.Clamp(med - 6.80f, 0.90f, 2.40f);
+    }
 
-    public static bool IsM465Morph(string morphName) => M465Specs.ContainsKey(morphName);
+    static float MaxSurfaceY(V[] pts, float qx, float qz, float radius) {
+        float best = -999f;
+        float r2 = radius * radius;
+        for (int i = 0; i < pts.Length; i++) {
+            float dx = qx - pts[i].X, dz = qz - pts[i].Z;
+            if (dx * dx + dz * dz <= r2 && pts[i].Y > best)
+                best = pts[i].Y;
+        }
+        return best;
+    }
+
+    static readonly M465Spec FlatChestSpec    = new('F', 2.0f, 11.5f, 10, 120.5f, 153.5f, 19.5f, -0.5f, 121.0f, 152.5f, 17.5f, -0.5f, M478DropSq);
+    static readonly M465Spec FemaleCancelSpec = new('F', 2.2f, 11.0f, 10, 122.0f, 152.5f, 19.0f, -0.5f, 124.0f, 151.0f, 17.5f,  0.0f, M478DropSq);
+    static readonly M465Spec MaleChestSpec    = new('M', 2.4f, 12.0f, 10, 119.5f, 154.5f, 19.5f, -0.5f, 120.0f, 154.0f, 18.0f,  0.0f, M478DropSq);
+    static readonly M465Spec FemaleGroinSpec  = new('F', 2.5f, 14.0f, 10,  74.0f, 108.0f, 16.0f, -3.0f,  76.0f, 106.0f, 15.0f, -2.0f, M478DropSq);
+    static readonly M465Spec MaleGroinSpec    = new('M', 2.6f, 15.0f, 10,  74.0f, 108.0f, 16.0f, -3.0f,  76.0f, 106.0f, 15.0f, -2.0f, M478DropSq);
+
+    public static bool TryGetM465Spec(string morphName, char sex, out M465Spec spec) {
+        if (sex == 'F') {
+            if (morphName is "JBM_S_FlatChestLeft" or "JBM_S_FlatChestRight") { spec = FlatChestSpec; return true; }
+            if (morphName is "JBM_S_FemaleGroin" or "GB_Bulge") { spec = FemaleGroinSpec; return true; }
+            if (CancelMorphs.Contains(morphName)) { spec = FemaleCancelSpec; return true; }
+        } else if (sex == 'M') {
+            if (morphName is "JBM_S_MaleBreastsLeft" or "JBM_S_MaleBreastsRight" || MaleBreastMorphs.Contains(morphName) || CancelMorphs.Contains(morphName)) {
+                spec = MaleChestSpec;
+                return true;
+            }
+            if (morphName == "JBM_S_MaleFlatGroin") { spec = MaleGroinSpec; return true; }
+        }
+        spec = default;
+        return false;
+    }
+
+    public static bool IsM465Morph(string morphName, char sex) => TryGetM465Spec(morphName, sex, out _);
 
     public static bool TryTransferM465(
         string morphName,
@@ -262,56 +319,83 @@ static class MorphRules {
         out V[] movement,
         IReadOnlyDictionary<string, V[]>? allMorphs = null) {
         movement = [];
-        if (!M465Specs.TryGetValue(morphName, out var sp) || sp.Sex != sex) return false;
+        if (!TryGetM465Spec(morphName, sex, out var sp)) return false;
         if (refPoints.Length != refField.Length || targetPoints.Length == 0) return false;
 
-        bool isFlatChest = morphName is "JBM_S_FlatChestLeft" or "JBM_S_FlatChestRight";
+        bool isFlatChest = sex == 'F' && morphName is "JBM_S_FlatChestLeft" or "JBM_S_FlatChestRight";
         bool isLeftSide = morphName == "JBM_S_FlatChestLeft";
+        bool isMaleBreasts = sex == 'M' && morphName is "JBM_S_MaleBreastsLeft" or "JBM_S_MaleBreastsRight";
+        bool isMaleLeft = morphName == "JBM_S_MaleBreastsLeft";
+        bool isFemGroin = sex == 'F' && morphName == "JBM_S_FemaleGroin";
+        bool isFemBulge = sex == 'F' && morphName == "GB_Bulge";
 
-        // For M478 FlatChest V4b, combine Left + Right bare-body deltas so envelope flattening & hard
-        // +0.95 cm post-V4 bare-body clearance floor match BakeFlatChestV4b.py identically, then split across X in [-1.8,+1.8].
-        V[]? otherSide = null;
-        if (isFlatChest && allMorphs != null) {
-            string otherName = isLeftSide ? "JBM_S_FlatChestRight" : "JBM_S_FlatChestLeft";
-            if (allMorphs.TryGetValue(otherName, out var ob) && ob.Length == refPoints.Length)
-                otherSide = ob;
+        // Paired morph lookup for M478 FlatChest V4b, M480 MaleBreasts clearance, and M480 Female GB_Bulge clearance
+        V[]? pairedField = null;
+        if (allMorphs != null) {
+            string? pairName = isFlatChest ? (isLeftSide ? "JBM_S_FlatChestRight" : "JBM_S_FlatChestLeft")
+                : isMaleBreasts ? (isMaleLeft ? "JBM_S_MaleBreastsRight" : "JBM_S_MaleBreastsLeft")
+                : isFemBulge ? "JBM_S_FemaleGroin"
+                : null;
+            if (pairName != null && allMorphs.TryGetValue(pairName, out var ob) && ob.Length == refPoints.Length)
+                pairedField = ob;
         }
 
         // Deduplicate coincident render-mesh seam vertices so k_max=10 matches unique 5,110-vert body topology 1:1.
-        var dedup = new Dictionary<(int, int, int), (V pos, V delta, int count)>();
+        var dedup = new Dictionary<(int, int, int), (V pos, V delta, V pair, int count)>();
         var bareV4List = isFlatChest ? new List<V>() : null;
+        var bareMaleList = isMaleBreasts ? new List<V>() : null;
+        var bareFGroinList = (isFemGroin || isFemBulge) ? new List<V>() : null;
+        var bareFBulgeList = isFemBulge ? new List<V>() : null;
         for (int i = 0; i < refPoints.Length; i++) {
             var p = refPoints[i];
-            var combinedD = otherSide != null ? (refField[i] + otherSide[i]) : refField[i];
+            var pairV = pairedField != null ? pairedField[i] : V.Zero;
+            var primaryD = isFlatChest ? (refField[i] + pairV) : refField[i];
             if (isFlatChest) {
-                var q = p + combinedD;
+                var q = p + primaryD;
                 if (q.Y > 0.0f && q.Z >= 120.0f && q.Z <= 154.0f && MathF.Abs(q.X) <= 18.0f)
                     bareV4List!.Add(q);
+            } else if (isMaleBreasts) {
+                var q = p + refField[i] + pairV;
+                if (q.Y > 1.0f && q.Z >= 121.0f && q.Z <= 154.0f && MathF.Abs(q.X) <= 18.0f)
+                    bareMaleList!.Add(q);
+            } else if (isFemGroin || isFemBulge) {
+                if (p.Y > 0.0f && p.Z >= 78.0f && p.Z <= 104.0f && MathF.Abs(p.X) <= 12.0f) {
+                    var fg = isFemGroin ? refField[i] : pairV;
+                    bareFGroinList!.Add(p + fg);
+                    if (isFemBulge) bareFBulgeList!.Add(p + fg + refField[i]);
+                }
             }
             if (p.Y <= sp.AncYLo || p.Z < sp.AncZLo || p.Z > sp.AncZHi || MathF.Abs(p.X) > sp.AncXHi) continue;
             var key = ((int)MathF.Round(p.X * 100f), (int)MathF.Round(p.Y * 100f), (int)MathF.Round(p.Z * 100f));
             if (dedup.TryGetValue(key, out var cur))
-                dedup[key] = (cur.pos + p, cur.delta + combinedD, cur.count + 1);
+                dedup[key] = (cur.pos + p, cur.delta + primaryD, cur.pair + pairV, cur.count + 1);
             else
-                dedup[key] = (p, combinedD, 1);
+                dedup[key] = (p, primaryD, pairV, 1);
         }
         if (dedup.Count == 0) return false;
 
         var ancPos = new V[dedup.Count];
         var ancDel = new V[dedup.Count];
+        var ancPair = (isMaleBreasts || isFemBulge) ? new V[dedup.Count] : null;
         int ai = 0;
         bool anyActive = false;
         foreach (var entry in dedup.Values) {
             float inv = 1f / entry.count;
             ancPos[ai] = entry.pos * inv;
             ancDel[ai] = entry.delta * inv;
+            if (ancPair != null) ancPair[ai] = entry.pair * inv;
             if (ancDel[ai].LengthSquared() > sp.DropSq) anyActive = true;
             ai++;
         }
         if (!anyActive) return false;
 
         var bareV4 = bareV4List?.ToArray();
+        var bareMale = bareMaleList?.ToArray();
+        var bareFGroin = bareFGroinList?.ToArray();
+        var bareFBulge = bareFBulgeList?.ToArray();
         float minClear = isFlatChest ? MathF.Max(0.95f, V4bMeasureClothMargin(targetPoints)) : 0f;
+        float maleMargin = isMaleBreasts ? M480MeasureMaleClothMargin(targetPoints) : 0f;
+        float femPelvisMargin = (isFemGroin || isFemBulge) ? M480MeasureFemPelvisMargin(targetPoints) : 0f;
 
         var result = new V[targetPoints.Length];
         float md2 = sp.MaxDist * sp.MaxDist;
@@ -364,13 +448,21 @@ static class MorphRules {
             if (taper <= 0f) return localNz;
 
             double wsum = 0.0, vx = 0.0, vy = 0.0, vz = 0.0;
+            double px = 0.0, py = 0.0, pz = 0.0;
             for (int j = 0; j < found; j++) {
                 double w = Math.Exp(-bestD2[j] * inv2s2);
                 wsum += w;
-                var d = ancDel[bestIdx[j]];
+                int bi = bestIdx[j];
+                var d = ancDel[bi];
                 vx += w * d.X;
                 vy += w * d.Y;
                 vz += w * d.Z;
+                if (ancPair != null) {
+                    var pd = ancPair[bi];
+                    px += w * pd.X;
+                    py += w * pd.Y;
+                    pz += w * pd.Z;
+                }
             }
             if (wsum <= 1e-8) return localNz;
             double s = taper / wsum;
@@ -389,13 +481,7 @@ static class MorphRules {
                         qy += MathF.Min(1f, aw * 1.35f) * (yCeil - qy);
                     // Hard post-V4 bare-body clearance floor (>= +0.95cm zero-bleed guarantee!)
                     if (bareV4 != null && bareV4.Length > 0) {
-                        float bareY = -999f;
-                        const float r2 = 2.6f * 2.6f;
-                        for (int b = 0; b < bareV4.Length; b++) {
-                            float dx = qx - bareV4[b].X, dz = qz - bareV4[b].Z;
-                            if (dx * dx + dz * dz <= r2 && bareV4[b].Y > bareY)
-                                bareY = bareV4[b].Y;
-                        }
+                        float bareY = MaxSurfaceY(bareV4, qx, qz, 2.6f);
                         if (bareY > 0f && tp.Y > bareY) {
                             float yFloor = bareY + minClear;
                             if (qy < yFloor) qy = yFloor;
@@ -405,6 +491,40 @@ static class MorphRules {
                 }
                 float sw = SideWeight(tp.X, isLeftSide);
                 bx *= sw; by *= sw; bz *= sw;
+            } else if (isMaleBreasts && bareMale != null && bareMale.Length > 0 &&
+                       tp.Y > 4.0f && tp.Z >= 126.0f && tp.Z <= 149.0f && MathF.Abs(tp.X) <= 15.0f) {
+                // M480 hard zero-bleed clearance floor over true sculpted male breasts
+                float ox = (float)(px * s), oy = (float)(py * s), oz = (float)(pz * s);
+                float sumY = by + oy;
+                if (sumY > 0.25f) {
+                    float bareY = MaxSurfaceY(bareMale, tp.X + bx + ox, tp.Z + bz + oz, 2.5f);
+                    if (bareY > -900f) {
+                        float floorY = bareY + maleMargin;
+                        if (tp.Y + sumY < floorY) {
+                            float boost = floorY - (tp.Y + sumY);
+                            float wl = SmoothF(-1.6f, 1.6f, tp.X);
+                            by += boost * (isMaleLeft ? wl : (1f - wl));
+                        }
+                    }
+                }
+            } else if ((isFemGroin || isFemBulge) &&
+                       tp.Y > 1.5f && tp.Z >= 80.0f && tp.Z <= 101.0f && MathF.Abs(tp.X) <= 10.0f) {
+                // M480 hard zero-bleed clearance floor over FemaleGroin & Female GB_Bulge
+                if (isFemGroin && by > 0.15f && bareFGroin != null && bareFGroin.Length > 0) {
+                    float byG = MaxSurfaceY(bareFGroin, tp.X + bx, tp.Z + bz, 2.2f);
+                    if (byG > -900f && tp.Y + by < byG + femPelvisMargin)
+                        by = (byG + femPelvisMargin) - tp.Y;
+                } else if (isFemBulge && by > 0.15f && bareFBulge != null && bareFBulge.Length > 0) {
+                    float dgx = (float)(px * s), dgy = (float)(py * s), dgz = (float)(pz * s);
+                    if (dgy > 0.15f && bareFGroin != null && bareFGroin.Length > 0) {
+                        float byG = MaxSurfaceY(bareFGroin, tp.X + dgx, tp.Z + dgz, 2.2f);
+                        if (byG > -900f && tp.Y + dgy < byG + femPelvisMargin)
+                            dgy = (byG + femPelvisMargin) - tp.Y;
+                    }
+                    float byB = MaxSurfaceY(bareFBulge, tp.X + dgx + bx, tp.Z + dgz + bz, 2.2f);
+                    if (byB > -900f && tp.Y + dgy + by < byB + femPelvisMargin)
+                        by = (byB + femPelvisMargin) - (tp.Y + dgy);
+                }
             }
 
             var outV = new V(bx, by, bz);

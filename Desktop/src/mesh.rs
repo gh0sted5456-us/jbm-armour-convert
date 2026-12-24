@@ -1124,22 +1124,23 @@ impl ArmorWorkspace {
             })
             .collect();
 
-        // Precompute combined FlatChest V4b bare-body delta field when both sides exist on body (M478).
+        // Precompute paired bare-body delta fields for M478 FlatChest V4b, M480 MaleBreasts clearance,
+        // and M480 Female GB_Bulge clearance!
+        let dense_morph = |mname: &str| -> Option<Vec<Vec3>> {
+            let m = body.morphs.iter().find(|m| m.name == mname)?;
+            let mut d = vec![Vec3::ZERO; body.base_pos.len()];
+            for (&vi, &dv) in m.indices.iter().zip(m.deltas.iter()) {
+                d[vi as usize] = Vec3::from_array(dv);
+            }
+            Some(d)
+        };
         let flat_chest_combined: Option<Vec<Vec3>> = if sex == 'F' {
-            let fl = body.morphs.iter().find(|m| m.name == "JBM_S_FlatChestLeft");
-            let fr = body.morphs.iter().find(|m| m.name == "JBM_S_FlatChestRight");
+            let fl = dense_morph("JBM_S_FlatChestLeft");
+            let fr = dense_morph("JBM_S_FlatChestRight");
             if fl.is_some() || fr.is_some() {
                 let mut comb = vec![Vec3::ZERO; body.base_pos.len()];
-                if let Some(m) = fl {
-                    for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
-                        comb[vi as usize] += Vec3::from_array(d);
-                    }
-                }
-                if let Some(m) = fr {
-                    for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
-                        comb[vi as usize] += Vec3::from_array(d);
-                    }
-                }
+                if let Some(a) = fl { for (c, v) in comb.iter_mut().zip(a) { *c += v; } }
+                if let Some(a) = fr { for (c, v) in comb.iter_mut().zip(a) { *c += v; } }
                 Some(comb)
             } else {
                 None
@@ -1147,8 +1148,11 @@ impl ArmorWorkspace {
         } else {
             None
         };
+        let fem_groin_dense: Option<Vec<Vec3>> = if sex == 'F' { dense_morph("JBM_S_FemaleGroin") } else { None };
+        let male_bl_dense: Option<Vec<Vec3>> = if sex == 'M' { dense_morph("JBM_S_MaleBreastsLeft") } else { None };
+        let male_br_dense: Option<Vec<Vec3>> = if sex == 'M' { dense_morph("JBM_S_MaleBreastsRight") } else { None };
 
-        // Build dense lookup per body morph, project in parallel, and apply M429/M438/M465/M470/M478 rules!
+        // Build dense lookup per body morph, project in parallel, and apply M429/M438/M465/M470/M478/M480 rules!
         let mut new_morphs: Vec<SparseMorph> = body
             .morphs
             .par_iter()
@@ -1157,13 +1161,20 @@ impl ArmorWorkspace {
                 for (&vi, &d) in bm.indices.iter().zip(bm.deltas.iter()) {
                     dense[vi as usize] = Vec3::from_array(d);
                 }
-                if is_m465_morph(&bm.name) {
+                if is_m465_morph(&bm.name, sex) {
+                    let paired: Option<&[Vec3]> = match (sex, bm.name.as_str()) {
+                        ('F', "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight") => flat_chest_combined.as_deref(),
+                        ('F', "GB_Bulge") => fem_groin_dense.as_deref(),
+                        ('M', "JBM_S_MaleBreastsLeft") => male_br_dense.as_deref(),
+                        ('M', "JBM_S_MaleBreastsRight") => male_bl_dense.as_deref(),
+                        _ => None,
+                    };
                     return transfer_m465_knn(
                         &bm.name,
                         sex,
                         &body.base_pos,
                         &dense,
-                        flat_chest_combined.as_deref(),
+                        paired,
                         &neutral_pts,
                     );
                 }
@@ -3042,7 +3053,8 @@ fn apply_m429_rules_spatial(name: &str, sex: char, p: Vec3, delta: &mut Vec3) {
     // Smooth torso vs arm mask in Dragonwilds A-pose (shoulders at |X|~16..22, arms extend to |X|~70)
     let arm_w = ((ax - 17.5) / 6.0).clamp(0.0, 1.0);
     let torso_w = 1.0 - arm_w;
-    let is_torso_no_arm = matches!(
+    let is_male_breast = sex == 'M' && is_male_breast_morph(name);
+    let is_torso_no_arm = is_male_breast || matches!(
         name,
         "JBBB_ChestDay" | "JBBB_RibcageWidth" | "JBBB_RibcageDepth" | "JBBB_UpperBackThickness"
             | "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight"
@@ -3098,8 +3110,28 @@ struct M465Spec {
     drop_sq: f32,
 }
 
-const M465_DROP_SQ: f32 = 0.015 * 0.015;
 const M478_DROP_SQ: f32 = 0.012 * 0.012;
+
+fn is_male_breast_morph(name: &str) -> bool {
+    matches!(
+        name,
+        "JBM_F_BreastVolume" | "JBM_F_BreastWidth" | "JBM_F_BreastProjection"
+            | "JBM_F_BreastLift" | "JBM_F_BreastSpacing" | "JBM_F_BreastFullness"
+            | "JBBB_BreastFacingAngle" | "JBBB_BreastVolumeBalance" | "JBBB_BreastLiftBalance"
+    )
+}
+
+fn is_cancel_morph(name: &str) -> bool {
+    matches!(
+        name,
+        "JBM_S_NoBstVol_L" | "JBM_S_NoBstVol_R"
+            | "JBM_S_NoBstWid_L" | "JBM_S_NoBstWid_R"
+            | "JBM_S_NoBstProj_L" | "JBM_S_NoBstProj_R"
+            | "JBM_S_NoBstLift_L" | "JBM_S_NoBstLift_R"
+            | "JBM_S_NoBstSpc_L" | "JBM_S_NoBstSpc_R"
+            | "JBM_S_NoBstFull_L" | "JBM_S_NoBstFull_R"
+    )
+}
 
 const V4B_KNOTS: &[(f32, f32)] = &[
     (122.0, 10.15), (125.0, 9.85), (128.5, 9.25), (132.5, 8.65), (136.5, 8.15),
@@ -3162,101 +3194,168 @@ fn v4b_measure_cloth_margin(pts: &[Vec3]) -> f32 {
     (med - 10.10).clamp(0.95, 2.80)
 }
 
-fn m465_spec(name: &str) -> Option<M465Spec> {
-    match name {
-        "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight" => Some(M465Spec {
+fn m480_measure_male_cloth_margin(pts: &[Vec3]) -> f32 {
+    let mut ys: Vec<f32> = pts.iter()
+        .filter(|p| p.z >= 120.5 && p.z <= 125.0 && p.x.abs() <= 9.0 && p.y > 4.0)
+        .map(|p| p.y)
+        .collect();
+    if ys.len() < 4 { return 1.05; }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    let med = ys[(ys.len() as f32 * 0.65) as usize];
+    (med - 11.40).clamp(0.95, 2.60)
+}
+
+fn m480_measure_fem_pelvis_margin(pts: &[Vec3]) -> f32 {
+    let mut ys: Vec<f32> = pts.iter()
+        .filter(|p| p.z >= 96.0 && p.z <= 102.0 && p.x.abs() <= 6.5 && p.y > 2.0)
+        .map(|p| p.y)
+        .collect();
+    if ys.len() < 4 { return 0.95; }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    let med = ys[(ys.len() as f32 * 0.65) as usize];
+    (med - 6.80).clamp(0.90, 2.40)
+}
+
+fn max_surface_y_xz(pts: &[Vec3], qx: f32, qz: f32, radius: f32) -> f32 {
+    let mut best = -999.0f32;
+    let r2 = radius * radius;
+    for &bp in pts {
+        let dx = qx - bp.x;
+        let dz = qz - bp.z;
+        if dx * dx + dz * dz <= r2 && bp.y > best {
+            best = bp.y;
+        }
+    }
+    best
+}
+
+fn m465_spec(name: &str, sex: char) -> Option<M465Spec> {
+    match (sex, name) {
+        ('F', "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight") => Some(M465Spec {
             sex: 'F', sigma: 2.0, max_dist: 11.5, k_max: 10,
             z_lo: 120.5, z_hi: 153.5, x_hi: 19.5, y_lo: -0.5,
             anc_z_lo: 121.0, anc_z_hi: 152.5, anc_x_hi: 17.5, anc_y_lo: -0.5,
             drop_sq: M478_DROP_SQ,
         }),
-        "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight" => Some(M465Spec {
-            sex: 'M', sigma: 2.5, max_dist: 12.0, k_max: 10,
-            z_lo: 121.0, z_hi: 153.0, x_hi: 20.5, y_lo: 0.0,
-            anc_z_lo: 122.0, anc_z_hi: 152.0, anc_x_hi: 20.0, anc_y_lo: 0.5,
-            drop_sq: M465_DROP_SQ,
-        }),
-        "JBM_S_MaleFlatGroin" => Some(M465Spec {
-            sex: 'M', sigma: 2.6, max_dist: 15.0, k_max: 10,
+        ('F', "JBM_S_FemaleGroin" | "GB_Bulge") => Some(M465Spec {
+            sex: 'F', sigma: 2.5, max_dist: 14.0, k_max: 10,
             z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
-            anc_z_lo: 78.0, anc_z_hi: 106.0, anc_x_hi: 14.0, anc_y_lo: -1.5,
-            drop_sq: M465_DROP_SQ,
+            anc_z_lo: 76.0, anc_z_hi: 106.0, anc_x_hi: 15.0, anc_y_lo: -2.0,
+            drop_sq: M478_DROP_SQ,
         }),
-        "JBM_S_FemaleGroin" => Some(M465Spec {
-            sex: 'F', sigma: 2.6, max_dist: 15.0, k_max: 10,
-            z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
-            anc_z_lo: 78.0, anc_z_hi: 106.0, anc_x_hi: 14.0, anc_y_lo: -1.5,
-            drop_sq: M465_DROP_SQ,
-        }),
-        "JBM_S_NoBstVol_L" | "JBM_S_NoBstVol_R"
-        | "JBM_S_NoBstWid_L" | "JBM_S_NoBstWid_R"
-        | "JBM_S_NoBstProj_L" | "JBM_S_NoBstProj_R"
-        | "JBM_S_NoBstLift_L" | "JBM_S_NoBstLift_R"
-        | "JBM_S_NoBstSpc_L" | "JBM_S_NoBstSpc_R"
-        | "JBM_S_NoBstFull_L" | "JBM_S_NoBstFull_R" => Some(M465Spec {
+        ('F', n) if is_cancel_morph(n) => Some(M465Spec {
             sex: 'F', sigma: 2.2, max_dist: 11.0, k_max: 10,
             z_lo: 122.0, z_hi: 152.5, x_hi: 19.0, y_lo: -0.5,
             anc_z_lo: 124.0, anc_z_hi: 151.0, anc_x_hi: 17.5, anc_y_lo: 0.0,
+            drop_sq: M478_DROP_SQ,
+        }),
+        ('M', "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight") => Some(M465Spec {
+            sex: 'M', sigma: 2.4, max_dist: 12.0, k_max: 10,
+            z_lo: 119.5, z_hi: 154.5, x_hi: 19.5, y_lo: -0.5,
+            anc_z_lo: 120.0, anc_z_hi: 154.0, anc_x_hi: 18.0, anc_y_lo: 0.0,
+            drop_sq: M478_DROP_SQ,
+        }),
+        ('M', n) if is_male_breast_morph(n) || is_cancel_morph(n) => Some(M465Spec {
+            sex: 'M', sigma: 2.4, max_dist: 12.0, k_max: 10,
+            z_lo: 119.5, z_hi: 154.5, x_hi: 19.5, y_lo: -0.5,
+            anc_z_lo: 120.0, anc_z_hi: 154.0, anc_x_hi: 18.0, anc_y_lo: 0.0,
+            drop_sq: M478_DROP_SQ,
+        }),
+        ('M', "JBM_S_MaleFlatGroin") => Some(M465Spec {
+            sex: 'M', sigma: 2.6, max_dist: 15.0, k_max: 10,
+            z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
+            anc_z_lo: 76.0, anc_z_hi: 106.0, anc_x_hi: 15.0, anc_y_lo: -2.0,
             drop_sq: M478_DROP_SQ,
         }),
         _ => None,
     }
 }
 
-fn is_m465_morph(name: &str) -> bool {
-    m465_spec(name).is_some()
+fn is_m465_morph(name: &str, sex: char) -> bool {
+    m465_spec(name, sex).is_some()
 }
 
-/// Exact M465/M470/M478 Gaussian KNN transfer + M478 FlatChest V4b zero-bleed clearance floor
-/// + bbox isolation + linear distance taper + graceful all-zero pruning (matches Reader/MorphRules.cs & BakeFlatChestV4b.py).
+/// Exact M465/M470/M478/M480 Gaussian KNN transfer + M478 FlatChest V4b / M480 MaleBreasts / M480 Female GB_Bulge
+/// zero-bleed clearance floors + bbox isolation + linear distance taper + graceful all-zero pruning
+/// (matches Reader/MorphRules.cs & BakeM480All.py).
 fn transfer_m465_knn(
     name: &str,
     sex: char,
     ref_pos: &[Vec3],
     ref_deltas: &[Vec3],
-    flat_chest_combined: Option<&[Vec3]>,
+    paired_deltas: Option<&[Vec3]>,
     target_pts: &[Vec3],
 ) -> Option<SparseMorph> {
     const TAPER_START: f32 = 5.5;
-    let sp = m465_spec(name)?;
+    let sp = m465_spec(name, sex)?;
     if sp.sex != sex || ref_pos.len() != ref_deltas.len() || target_pts.is_empty() {
         return None;
     }
 
-    let is_flat_chest = matches!(name, "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight");
+    let is_flat_chest = sex == 'F' && matches!(name, "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight");
     let is_left_side = name == "JBM_S_FlatChestLeft";
+    let is_male_breasts = sex == 'M' && matches!(name, "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight");
+    let is_male_left = name == "JBM_S_MaleBreastsLeft";
+    let is_fem_groin = sex == 'F' && name == "JBM_S_FemaleGroin";
+    let is_fem_bulge = sex == 'F' && name == "GB_Bulge";
+    let use_pair_anc = is_male_breasts || is_fem_bulge;
     let src_deltas: &[Vec3] = if is_flat_chest {
-        flat_chest_combined.unwrap_or(ref_deltas)
+        paired_deltas.unwrap_or(ref_deltas)
     } else {
         ref_deltas
     };
 
     // Deduplicate coincident render-mesh seam vertices so k_max=10 matches 5,110-vert body topology 1:1.
-    let mut dedup: HashMap<(i32, i32, i32), (Vec3, Vec3, u32)> = HashMap::new();
+    let mut dedup: HashMap<(i32, i32, i32), (Vec3, Vec3, Vec3, u32)> = HashMap::new();
     let mut bare_v4_chest: Vec<Vec3> = Vec::new();
-    for (&p, &d) in ref_pos.iter().zip(src_deltas.iter()) {
+    let mut bare_male_chest: Vec<Vec3> = Vec::new();
+    let mut bare_f_groin: Vec<Vec3> = Vec::new();
+    let mut bare_f_bulge: Vec<Vec3> = Vec::new();
+    for i in 0..ref_pos.len() {
+        let p = ref_pos[i];
+        let d = src_deltas[i];
+        let pair_v = if !is_flat_chest {
+            paired_deltas.and_then(|arr| arr.get(i).copied()).unwrap_or(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        };
         if is_flat_chest {
             let q = p + d;
             if q.y > 0.0 && (120.0..=154.0).contains(&q.z) && q.x.abs() <= 18.0 {
                 bare_v4_chest.push(q);
+            }
+        } else if is_male_breasts {
+            let q = p + d + pair_v;
+            if q.y > 1.0 && (121.0..=154.0).contains(&q.z) && q.x.abs() <= 18.0 {
+                bare_male_chest.push(q);
+            }
+        } else if is_fem_groin || is_fem_bulge {
+            if p.y > 0.0 && (78.0..=104.0).contains(&p.z) && p.x.abs() <= 12.0 {
+                let fg = if is_fem_groin { d } else { pair_v };
+                bare_f_groin.push(p + fg);
+                if is_fem_bulge {
+                    bare_f_bulge.push(p + fg + d);
+                }
             }
         }
         if p.y <= sp.anc_y_lo || p.z < sp.anc_z_lo || p.z > sp.anc_z_hi || p.x.abs() > sp.anc_x_hi {
             continue;
         }
         let key = ((p.x * 100.0).round() as i32, (p.y * 100.0).round() as i32, (p.z * 100.0).round() as i32);
-        let e = dedup.entry(key).or_insert((Vec3::ZERO, Vec3::ZERO, 0));
+        let e = dedup.entry(key).or_insert((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0));
         e.0 += p;
         e.1 += d;
-        e.2 += 1;
+        e.2 += pair_v;
+        e.3 += 1;
     }
     if dedup.is_empty() {
         return None;
     }
     let mut anc_pos = Vec::with_capacity(dedup.len());
     let mut anc_del = Vec::with_capacity(dedup.len());
+    let mut anc_pair = if use_pair_anc { Vec::with_capacity(dedup.len()) } else { Vec::new() };
     let mut any_active = false;
-    for (p_sum, d_sum, cnt) in dedup.into_values() {
+    for (p_sum, d_sum, pair_sum, cnt) in dedup.into_values() {
         let inv = 1.0 / (cnt as f32);
         let d = d_sum * inv;
         if d.len_sq() > sp.drop_sq {
@@ -3264,12 +3363,17 @@ fn transfer_m465_knn(
         }
         anc_pos.push(p_sum * inv);
         anc_del.push(d);
+        if use_pair_anc {
+            anc_pair.push(pair_sum * inv);
+        }
     }
     if !any_active {
         return None;
     }
 
     let min_clear = if is_flat_chest { v4b_measure_cloth_margin(target_pts).max(0.95) } else { 0.0 };
+    let male_margin = if is_male_breasts { m480_measure_male_cloth_margin(target_pts) } else { 0.0 };
+    let fem_pelvis_margin = if is_fem_groin || is_fem_bulge { m480_measure_fem_pelvis_margin(target_pts) } else { 0.0 };
     let md2 = sp.max_dist * sp.max_dist;
     let inv_2s2 = 1.0 / (2.0 * sp.sigma * sp.sigma);
     let taper_denom = (sp.max_dist - TAPER_START).max(1e-4);
@@ -3331,13 +3435,21 @@ fn transfer_m465_knn(
         }
         let mut wsum = 0.0f64;
         let (mut vx, mut vy, mut vz) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut px, mut py, mut pz) = (0.0f64, 0.0f64, 0.0f64);
         for j in 0..found {
             let w = (-best_d2[j] * inv_2s2).exp() as f64;
             wsum += w;
-            let d = anc_del[best_idx[j]];
+            let bi = best_idx[j];
+            let d = anc_del[bi];
             vx += w * d.x as f64;
             vy += w * d.y as f64;
             vz += w * d.z as f64;
+            if use_pair_anc {
+                let pd = anc_pair[bi];
+                px += w * pd.x as f64;
+                py += w * pd.y as f64;
+                pz += w * pd.z as f64;
+            }
         }
         if wsum <= 1e-8 {
             continue;
@@ -3360,15 +3472,7 @@ fn transfer_m465_knn(
                     qy += (aw * 1.35).min(1.0) * (y_ceil - qy);
                 }
                 // Hard post-V4 bare-body clearance floor (>= +0.95cm zero-bleed guarantee!)
-                let mut bare_y = -999.0f32;
-                let r2 = 2.6 * 2.6;
-                for &bp in &bare_v4_chest {
-                    let dx = qx - bp.x;
-                    let dz = qz - bp.z;
-                    if dx * dx + dz * dz <= r2 && bp.y > bare_y {
-                        bare_y = bp.y;
-                    }
-                }
+                let bare_y = max_surface_y_xz(&bare_v4_chest, qx, qz, 2.6);
                 if bare_y > 0.0 && tp.y > bare_y {
                     let y_floor = bare_y + min_clear;
                     if qy < y_floor {
@@ -3383,6 +3487,43 @@ fn transfer_m465_knn(
             bx *= sw;
             by *= sw;
             bz *= sw;
+        } else if is_male_breasts && !bare_male_chest.is_empty()
+            && tp.y > 4.0 && (126.0..=149.0).contains(&tp.z) && tp.x.abs() <= 15.0
+        {
+            let (ox, oy, oz) = ((px * s) as f32, (py * s) as f32, (pz * s) as f32);
+            let sum_y = by + oy;
+            if sum_y > 0.25 {
+                let bare_y = max_surface_y_xz(&bare_male_chest, tp.x + bx + ox, tp.z + bz + oz, 2.5);
+                if bare_y > -900.0 {
+                    let floor_y = bare_y + male_margin;
+                    if tp.y + sum_y < floor_y {
+                        let boost = floor_y - (tp.y + sum_y);
+                        let wl = smoothstep_f32(-1.6, 1.6, tp.x);
+                        by += boost * if is_male_left { wl } else { 1.0 - wl };
+                    }
+                }
+            }
+        } else if (is_fem_groin || is_fem_bulge)
+            && tp.y > 1.5 && (80.0..=101.0).contains(&tp.z) && tp.x.abs() <= 10.0
+        {
+            if is_fem_groin && by > 0.15 && !bare_f_groin.is_empty() {
+                let by_g = max_surface_y_xz(&bare_f_groin, tp.x + bx, tp.z + bz, 2.2);
+                if by_g > -900.0 && tp.y + by < by_g + fem_pelvis_margin {
+                    by = (by_g + fem_pelvis_margin) - tp.y;
+                }
+            } else if is_fem_bulge && by > 0.15 && !bare_f_bulge.is_empty() {
+                let (dgx, mut dgy, dgz) = ((px * s) as f32, (py * s) as f32, (pz * s) as f32);
+                if dgy > 0.15 && !bare_f_groin.is_empty() {
+                    let by_g = max_surface_y_xz(&bare_f_groin, tp.x + dgx, tp.z + dgz, 2.2);
+                    if by_g > -900.0 && tp.y + dgy < by_g + fem_pelvis_margin {
+                        dgy = (by_g + fem_pelvis_margin) - tp.y;
+                    }
+                }
+                let by_b = max_surface_y_xz(&bare_f_bulge, tp.x + dgx + bx, tp.z + dgz + bz, 2.2);
+                if by_b > -900.0 && tp.y + dgy + by < by_b + fem_pelvis_margin {
+                    by = (by_b + fem_pelvis_margin) - (tp.y + dgy);
+                }
+            }
         }
 
         let mut out_v = Vec3::new(bx, by, bz);
@@ -4544,5 +4685,126 @@ mod tests {
 
         let no_vol_l = ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_NoBstVol_L").expect("NoBstVol_L");
         assert!(no_vol_l.indices.contains(&0) && !no_vol_l.indices.contains(&2), "NoBstVol_L must hit chest and stay 0 on sleeve");
+    }
+
+    #[test]
+    fn m480_male_true_breasts_and_female_bulge_enforce_zero_bleed_clearance() {
+        // 1. Male body with sculpted true breasts at (+6, 11.5 -> 16.0, 136) + JBM_F_BreastVolume + JBM_S_NoBstVol_L
+        let m_body = Mesh3D::new(
+            "SK_M_MED_Body_A_01".into(),
+            vec![
+                Vec3::new(6.0, 11.5, 136.0),
+                Vec3::new(-6.0, 11.5, 136.0),
+                Vec3::new(6.0, 11.5, 144.0), // Upper chest anchor with smaller delta to pull KNN average down
+            ],
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            vec![
+                SparseMorph {
+                    name: "JBM_S_MaleBreastsLeft".into(),
+                    indices: vec![0, 2],
+                    deltas: vec![[0.0, 4.5, 0.0], [0.0, 0.4, 0.0]],
+                },
+                SparseMorph {
+                    name: "JBM_S_MaleBreastsRight".into(),
+                    indices: vec![1],
+                    deltas: vec![[0.0, 4.5, 0.0]],
+                },
+                SparseMorph {
+                    name: "JBM_F_BreastVolume".into(),
+                    indices: vec![0, 1],
+                    deltas: vec![[0.0, 3.0, 0.0], [0.0, 3.0, 0.0]],
+                },
+                SparseMorph {
+                    name: "JBM_S_NoBstVol_L".into(),
+                    indices: vec![0],
+                    deltas: vec![[0.0, -3.0, 0.0]],
+                },
+            ],
+        );
+
+        // Tight male tunic over left chest at Y=12.0 (only +0.5cm over rest chest; bare breast peak is 16.0,
+        // so hard +1.05cm default clearance floor MUST push post-morph tunic Y >= 16.0 + 1.05 = 17.05!)
+        let m_armor = Mesh3D::new(
+            "MaleTunic".into(),
+            vec![
+                Vec3::new(6.0, 12.0, 136.5),  // Front left chest
+                Vec3::new(28.0, 11.0, 136.0), // Sleeve (must stay 0)
+                Vec3::new(6.0, -8.0, 136.0),  // Back (must stay 0)
+            ],
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            vec![],
+        );
+        let mut m_ws = ArmorWorkspace::from_mesh(m_armor, ArmorSlot::Torso, 'M', None);
+        m_ws.project_jbm_morphs_from_body(&m_body, 'M');
+
+        let mb_l = m_ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_MaleBreastsLeft").expect("MaleBreastsLeft");
+        assert_eq!(mb_l.indices, vec![0], "MaleBreastsLeft must only move front chest vert");
+        let post_m_y = 12.0 + mb_l.deltas[0][1];
+        assert!(post_m_y >= 16.0 + 1.05 - 1e-3, "M480 MaleBreasts clearance violated: post_m_y={post_m_y}");
+
+        let m_bvol = m_ws.mesh.morphs.iter().find(|m| m.name == "JBM_F_BreastVolume").expect("Male JBM_F_BreastVolume");
+        assert!(m_bvol.indices.contains(&0) && !m_bvol.indices.contains(&1), "Male JBM_F_BreastVolume must isolate sleeves");
+        let m_cancel = m_ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_NoBstVol_L").expect("Male NoBstVol_L");
+        assert!(m_cancel.indices.contains(&0) && m_cancel.deltas[0][1] < -0.5, "Male NoBstVol_L must cancel left breast volume");
+
+        // 2. Female body with JBM_S_FemaleGroin (+2.0 Y) + GB_Bulge (+3.0 Y) -> bare bulge peak at Y = 7.0 + 2.0 + 3.0 = 12.0
+        let f_body = Mesh3D::new(
+            "SK_F_MED_Body_A_01".into(),
+            vec![
+                Vec3::new(0.0, 7.0, 90.0),
+                Vec3::new(0.0, 7.0, 96.0), // Nearby smaller-delta anchor to make raw KNN fall short of peak
+                Vec3::new(5.0, 7.0, 90.0),
+            ],
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            vec![
+                SparseMorph {
+                    name: "JBM_S_FemaleGroin".into(),
+                    indices: vec![0, 1],
+                    deltas: vec![[0.0, 2.0, 0.0], [0.0, 0.2, 0.0]],
+                },
+                SparseMorph {
+                    name: "GB_Bulge".into(),
+                    indices: vec![0, 1],
+                    deltas: vec![[0.0, 3.0, 0.0], [0.0, 0.2, 0.0]],
+                },
+            ],
+        );
+
+        let f_legs = Mesh3D::new(
+            "FemLeggings".into(),
+            vec![
+                Vec3::new(0.0, 7.4, 90.5),  // Tight groin cloth (+0.4cm over rest)
+                Vec3::new(0.0, -7.0, 90.0), // Back (must stay 0)
+                Vec3::new(0.0, 7.4, 140.0), // Far above pelvis (must stay 0)
+            ],
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            vec![],
+        );
+        let mut f_ws = ArmorWorkspace::from_mesh(f_legs, ArmorSlot::Legs, 'F', None);
+        f_ws.project_jbm_morphs_from_body(&f_body, 'F');
+
+        let fg = f_ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_FemaleGroin").expect("FemaleGroin");
+        let fb = f_ws.mesh.morphs.iter().find(|m| m.name == "GB_Bulge").expect("Female GB_Bulge");
+        assert_eq!(fb.indices, vec![0], "Female GB_Bulge must stay isolated to front groin");
+        let post_fg_y = 7.4 + fg.deltas[0][1];
+        let post_fb_y = post_fg_y + fb.deltas[0][1];
+        assert!(post_fg_y >= 9.0 + 0.95 - 1e-3, "M480 FemaleGroin clearance violated: post_fg_y={post_fg_y}");
+        assert!(post_fb_y >= 12.0 + 0.95 - 1e-3, "M480 Female GB_Bulge clearance violated: post_fb_y={post_fb_y}");
     }
 }
