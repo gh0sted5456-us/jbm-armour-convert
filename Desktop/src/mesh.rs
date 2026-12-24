@@ -1124,7 +1124,31 @@ impl ArmorWorkspace {
             })
             .collect();
 
-        // Build dense lookup per body morph, project in parallel, and apply M429/M438/M465 rules!
+        // Precompute combined FlatChest V4b bare-body delta field when both sides exist on body (M478).
+        let flat_chest_combined: Option<Vec<Vec3>> = if sex == 'F' {
+            let fl = body.morphs.iter().find(|m| m.name == "JBM_S_FlatChestLeft");
+            let fr = body.morphs.iter().find(|m| m.name == "JBM_S_FlatChestRight");
+            if fl.is_some() || fr.is_some() {
+                let mut comb = vec![Vec3::ZERO; body.base_pos.len()];
+                if let Some(m) = fl {
+                    for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
+                        comb[vi as usize] += Vec3::from_array(d);
+                    }
+                }
+                if let Some(m) = fr {
+                    for (&vi, &d) in m.indices.iter().zip(m.deltas.iter()) {
+                        comb[vi as usize] += Vec3::from_array(d);
+                    }
+                }
+                Some(comb)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Build dense lookup per body morph, project in parallel, and apply M429/M438/M465/M470/M478 rules!
         let mut new_morphs: Vec<SparseMorph> = body
             .morphs
             .par_iter()
@@ -1134,7 +1158,14 @@ impl ArmorWorkspace {
                     dense[vi as usize] = Vec3::from_array(d);
                 }
                 if is_m465_morph(&bm.name) {
-                    return transfer_m465_knn(&bm.name, sex, &body.base_pos, &dense, &neutral_pts);
+                    return transfer_m465_knn(
+                        &bm.name,
+                        sex,
+                        &body.base_pos,
+                        &dense,
+                        flat_chest_combined.as_deref(),
+                        &neutral_pts,
+                    );
                 }
                 let mut out_idx = Vec::new();
                 let mut out_del = Vec::new();
@@ -3016,6 +3047,12 @@ fn apply_m429_rules_spatial(name: &str, sex: char, p: Vec3, delta: &mut Vec3) {
         "JBBB_ChestDay" | "JBBB_RibcageWidth" | "JBBB_RibcageDepth" | "JBBB_UpperBackThickness"
             | "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight"
             | "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight"
+            | "JBM_S_NoBstVol_L" | "JBM_S_NoBstVol_R"
+            | "JBM_S_NoBstWid_L" | "JBM_S_NoBstWid_R"
+            | "JBM_S_NoBstProj_L" | "JBM_S_NoBstProj_R"
+            | "JBM_S_NoBstLift_L" | "JBM_S_NoBstLift_R"
+            | "JBM_S_NoBstSpc_L" | "JBM_S_NoBstSpc_R"
+            | "JBM_S_NoBstFull_L" | "JBM_S_NoBstFull_R"
     );
     let is_arm_no_torso = matches!(
         name,
@@ -3058,29 +3095,109 @@ struct M465Spec {
     anc_z_hi: f32,
     anc_x_hi: f32,
     anc_y_lo: f32,
+    drop_sq: f32,
+}
+
+const M465_DROP_SQ: f32 = 0.015 * 0.015;
+const M478_DROP_SQ: f32 = 0.012 * 0.012;
+
+const V4B_KNOTS: &[(f32, f32)] = &[
+    (122.0, 10.15), (125.0, 9.85), (128.5, 9.25), (132.5, 8.65), (136.5, 8.15),
+    (140.5,  7.60), (144.0, 6.85), (147.5, 5.70), (150.5, 4.45), (152.5, 3.10),
+];
+const V4B_WKNOTS: &[(f32, f32)] = &[
+    (122.0, 12.4), (127.0, 12.7), (132.0, 13.0), (137.5, 13.4),
+    (142.5, 13.8), (146.5, 13.7), (150.0, 13.4), (152.5, 13.0),
+];
+
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn interp_table(tbl: &[(f32, f32)], z: f32) -> f32 {
+    if z <= tbl[0].0 { return tbl[0].1; }
+    let last = tbl[tbl.len() - 1];
+    if z >= last.0 { return last.1; }
+    for w in tbl.windows(2) {
+        if w[0].0 <= z && z <= w[1].0 {
+            let t = (z - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    last.1
+}
+
+fn side_w_m478(x: f32, is_pos_x: bool) -> f32 {
+    let s = smoothstep_f32(-1.8, 1.8, x);
+    if is_pos_x { s } else { 1.0 - s }
+}
+
+fn v4b_armor_region_weight(x: f32, y: f32, z: f32) -> f32 {
+    let ax = x.abs();
+    if z < 122.0 || z > 151.5 || y < 0.0 || ax > 17.5 { return 0.0; }
+    if ax > 15.0 && z < 143.0 { return 0.0; }
+    let wz_lo = smoothstep_f32(122.0, 126.5, z);
+    let wz_hi = 1.0 - smoothstep_f32(147.0, 151.5, z);
+    let wy = smoothstep_f32(0.0, 2.2, y);
+    let wx = 1.0 - smoothstep_f32(12.2, 16.8, ax);
+    wz_lo * wz_hi * wy * wx
+}
+
+fn v4b_flat_y_ceiling(x: f32, z: f32, cloth_margin: f32) -> f32 {
+    let yc = interp_table(V4B_KNOTS, z) + cloth_margin;
+    let xr = interp_table(V4B_WKNOTS, z) + cloth_margin * 0.85;
+    let u = (x.abs() / xr.max(1.0)).min(1.0);
+    yc * (1.0 - u * u * u).max(0.0).powf(0.46)
+}
+
+fn v4b_measure_cloth_margin(pts: &[Vec3]) -> f32 {
+    let mut ys: Vec<f32> = pts.iter()
+        .filter(|p| p.z >= 120.5 && p.z <= 124.5 && p.x.abs() <= 8.5 && p.y > 4.0)
+        .map(|p| p.y)
+        .collect();
+    if ys.len() < 4 { return 1.05; }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    let med = ys[(ys.len() as f32 * 0.65) as usize];
+    (med - 10.10).clamp(0.95, 2.80)
 }
 
 fn m465_spec(name: &str) -> Option<M465Spec> {
     match name {
         "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight" => Some(M465Spec {
-            sex: 'F', sigma: 2.5, max_dist: 12.0, k_max: 10,
-            z_lo: 121.0, z_hi: 153.0, x_hi: 20.5, y_lo: 0.0,
-            anc_z_lo: 122.0, anc_z_hi: 152.0, anc_x_hi: 20.0, anc_y_lo: 0.5,
+            sex: 'F', sigma: 2.0, max_dist: 11.5, k_max: 10,
+            z_lo: 120.5, z_hi: 153.5, x_hi: 19.5, y_lo: -0.5,
+            anc_z_lo: 121.0, anc_z_hi: 152.5, anc_x_hi: 17.5, anc_y_lo: -0.5,
+            drop_sq: M478_DROP_SQ,
         }),
         "JBM_S_MaleBreastsLeft" | "JBM_S_MaleBreastsRight" => Some(M465Spec {
             sex: 'M', sigma: 2.5, max_dist: 12.0, k_max: 10,
             z_lo: 121.0, z_hi: 153.0, x_hi: 20.5, y_lo: 0.0,
             anc_z_lo: 122.0, anc_z_hi: 152.0, anc_x_hi: 20.0, anc_y_lo: 0.5,
+            drop_sq: M465_DROP_SQ,
         }),
         "JBM_S_MaleFlatGroin" => Some(M465Spec {
             sex: 'M', sigma: 2.6, max_dist: 15.0, k_max: 10,
             z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
             anc_z_lo: 78.0, anc_z_hi: 106.0, anc_x_hi: 14.0, anc_y_lo: -1.5,
+            drop_sq: M465_DROP_SQ,
         }),
         "JBM_S_FemaleGroin" => Some(M465Spec {
             sex: 'F', sigma: 2.6, max_dist: 15.0, k_max: 10,
             z_lo: 74.0, z_hi: 108.0, x_hi: 16.0, y_lo: -3.0,
             anc_z_lo: 78.0, anc_z_hi: 106.0, anc_x_hi: 14.0, anc_y_lo: -1.5,
+            drop_sq: M465_DROP_SQ,
+        }),
+        "JBM_S_NoBstVol_L" | "JBM_S_NoBstVol_R"
+        | "JBM_S_NoBstWid_L" | "JBM_S_NoBstWid_R"
+        | "JBM_S_NoBstProj_L" | "JBM_S_NoBstProj_R"
+        | "JBM_S_NoBstLift_L" | "JBM_S_NoBstLift_R"
+        | "JBM_S_NoBstSpc_L" | "JBM_S_NoBstSpc_R"
+        | "JBM_S_NoBstFull_L" | "JBM_S_NoBstFull_R" => Some(M465Spec {
+            sex: 'F', sigma: 2.2, max_dist: 11.0, k_max: 10,
+            z_lo: 122.0, z_hi: 152.5, x_hi: 19.0, y_lo: -0.5,
+            anc_z_lo: 124.0, anc_z_hi: 151.0, anc_x_hi: 17.5, anc_y_lo: 0.0,
+            drop_sq: M478_DROP_SQ,
         }),
         _ => None,
     }
@@ -3090,25 +3207,40 @@ fn is_m465_morph(name: &str) -> bool {
     m465_spec(name).is_some()
 }
 
-/// Exact M465 Gaussian KNN transfer + bbox isolation + linear distance taper (5.5..max_dist cm)
-/// + 0.015 cm drop threshold + graceful all-zero pruning (matches Reader/MorphRules.cs & BakeExtrasMorphs.py).
+/// Exact M465/M470/M478 Gaussian KNN transfer + M478 FlatChest V4b zero-bleed clearance floor
+/// + bbox isolation + linear distance taper + graceful all-zero pruning (matches Reader/MorphRules.cs & BakeFlatChestV4b.py).
 fn transfer_m465_knn(
     name: &str,
     sex: char,
     ref_pos: &[Vec3],
     ref_deltas: &[Vec3],
+    flat_chest_combined: Option<&[Vec3]>,
     target_pts: &[Vec3],
 ) -> Option<SparseMorph> {
     const TAPER_START: f32 = 5.5;
-    const DROP_SQ: f32 = 0.015 * 0.015; // 0.000225 cm^2
     let sp = m465_spec(name)?;
     if sp.sex != sex || ref_pos.len() != ref_deltas.len() || target_pts.is_empty() {
         return None;
     }
 
+    let is_flat_chest = matches!(name, "JBM_S_FlatChestLeft" | "JBM_S_FlatChestRight");
+    let is_left_side = name == "JBM_S_FlatChestLeft";
+    let src_deltas: &[Vec3] = if is_flat_chest {
+        flat_chest_combined.unwrap_or(ref_deltas)
+    } else {
+        ref_deltas
+    };
+
     // Deduplicate coincident render-mesh seam vertices so k_max=10 matches 5,110-vert body topology 1:1.
     let mut dedup: HashMap<(i32, i32, i32), (Vec3, Vec3, u32)> = HashMap::new();
-    for (&p, &d) in ref_pos.iter().zip(ref_deltas.iter()) {
+    let mut bare_v4_chest: Vec<Vec3> = Vec::new();
+    for (&p, &d) in ref_pos.iter().zip(src_deltas.iter()) {
+        if is_flat_chest {
+            let q = p + d;
+            if q.y > 0.0 && (120.0..=154.0).contains(&q.z) && q.x.abs() <= 18.0 {
+                bare_v4_chest.push(q);
+            }
+        }
         if p.y <= sp.anc_y_lo || p.z < sp.anc_z_lo || p.z > sp.anc_z_hi || p.x.abs() > sp.anc_x_hi {
             continue;
         }
@@ -3127,7 +3259,7 @@ fn transfer_m465_knn(
     for (p_sum, d_sum, cnt) in dedup.into_values() {
         let inv = 1.0 / (cnt as f32);
         let d = d_sum * inv;
-        if d.len_sq() > DROP_SQ {
+        if d.len_sq() > sp.drop_sq {
             any_active = true;
         }
         anc_pos.push(p_sum * inv);
@@ -3137,6 +3269,7 @@ fn transfer_m465_knn(
         return None;
     }
 
+    let min_clear = if is_flat_chest { v4b_measure_cloth_margin(target_pts).max(0.95) } else { 0.0 };
     let md2 = sp.max_dist * sp.max_dist;
     let inv_2s2 = 1.0 / (2.0 * sp.sigma * sp.sigma);
     let taper_denom = (sp.max_dist - TAPER_START).max(1e-4);
@@ -3210,9 +3343,51 @@ fn transfer_m465_knn(
             continue;
         }
         let s = (taper as f64) / wsum;
-        let mut out_v = Vec3::new((vx * s) as f32, (vy * s) as f32, (vz * s) as f32);
+        let (mut bx, mut by, mut bz) = ((vx * s) as f32, (vy * s) as f32, (vz * s) as f32);
+
+        if is_flat_chest {
+            let aw = v4b_armor_region_weight(tp.x, tp.y, tp.z);
+            if aw > 0.02 {
+                let (mut qx, mut qy, qz) = (tp.x + bx, tp.y + by, tp.z + bz);
+                let sb_z = smoothstep_f32(128.0, 133.5, tp.z) * (1.0 - smoothstep_f32(143.5, 147.5, tp.z));
+                let sb_x = smoothstep_f32(8.0, 11.5, tp.x.abs()) * (1.0 - smoothstep_f32(15.2, 17.2, tp.x.abs()));
+                if sb_z * sb_x > 0.01 {
+                    let sign = if tp.x >= 0.0 { 1.0 } else { -1.0 };
+                    qx = (qx.abs() - 0.85 * sb_z * sb_x * aw) * sign;
+                }
+                let y_ceil = v4b_flat_y_ceiling(qx, qz, min_clear);
+                if qy > y_ceil {
+                    qy += (aw * 1.35).min(1.0) * (y_ceil - qy);
+                }
+                // Hard post-V4 bare-body clearance floor (>= +0.95cm zero-bleed guarantee!)
+                let mut bare_y = -999.0f32;
+                let r2 = 2.6 * 2.6;
+                for &bp in &bare_v4_chest {
+                    let dx = qx - bp.x;
+                    let dz = qz - bp.z;
+                    if dx * dx + dz * dz <= r2 && bp.y > bare_y {
+                        bare_y = bp.y;
+                    }
+                }
+                if bare_y > 0.0 && tp.y > bare_y {
+                    let y_floor = bare_y + min_clear;
+                    if qy < y_floor {
+                        qy = y_floor;
+                    }
+                }
+                bx = qx - tp.x;
+                by = qy - tp.y;
+                bz = qz - tp.z;
+            }
+            let sw = side_w_m478(tp.x, is_left_side);
+            bx *= sw;
+            by *= sw;
+            bz *= sw;
+        }
+
+        let mut out_v = Vec3::new(bx, by, bz);
         apply_m429_rules_spatial(name, sex, tp, &mut out_v);
-        if out_v.len_sq() > DROP_SQ {
+        if out_v.len_sq() > sp.drop_sq {
             out_idx.push(vi as u32);
             out_del.push(out_v.to_array());
         }
@@ -4294,5 +4469,80 @@ mod tests {
             ws.mesh.morphs.iter().all(|m| m.name != "JBM_S_FemaleGroin"),
             "Zero-delta groin morph on a chest piece must be pruned gracefully"
         );
+    }
+
+    #[test]
+    fn m478_flat_chest_v4b_enforces_zero_bleed_clearance_and_transfers_breast_cancels() {
+        // Female body with post-V4 bare skin at Y = 12.0 - 3.5 = 8.5 on left breast (+6, 12, 134)
+        let body_pos = vec![
+            Vec3::new(6.0, 12.0, 134.0),
+            Vec3::new(-6.0, 12.0, 134.0),
+            Vec3::new(0.0, 10.5, 134.0),
+        ];
+        let body_morphs = vec![
+            SparseMorph {
+                name: "JBM_S_FlatChestLeft".into(),
+                indices: vec![0, 2],
+                deltas: vec![[0.0, -3.5, 0.0], [0.0, -1.0, 0.0]],
+            },
+            SparseMorph {
+                name: "JBM_S_FlatChestRight".into(),
+                indices: vec![1, 2],
+                deltas: vec![[0.0, -3.5, 0.0], [0.0, -1.0, 0.0]],
+            },
+            SparseMorph {
+                name: "JBM_S_NoBstVol_L".into(),
+                indices: vec![0],
+                deltas: vec![[0.0, -2.2, 0.0]],
+            },
+            SparseMorph {
+                name: "JBM_S_NoBstVol_R".into(),
+                indices: vec![1],
+                deltas: vec![[0.0, -2.2, 0.0]],
+            },
+        ];
+        let body = Mesh3D::new(
+            "SK_F_MED_Body_A_01".into(),
+            body_pos,
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            body_morphs,
+        );
+
+        // Thin tunic at Y=12.2 (just +0.2cm over rest body 12.0; post-V4 bare skin is 8.5,
+        // so hard +0.95cm zero-bleed clearance floor MUST keep post-V4 tunic Y >= 8.5 + 0.95 = 9.45!)
+        let armor = Mesh3D::new(
+            "ThinTunic".into(),
+            vec![
+                Vec3::new(6.0, 12.2, 134.0),   // Thin tunic over left breast
+                Vec3::new(0.0, 11.2, 134.0),   // Midline sternum (must split 50/50 L+R)
+                Vec3::new(26.0, 10.0, 134.0),  // Sleeve (must stay 0)
+            ],
+            vec![Vec3::new(0.0, 1.0, 0.0); 3],
+            vec![Vec2::ZERO; 3],
+            vec![0, 1, 2],
+            vec![0],
+            vec![],
+            vec![],
+        );
+        let mut ws = ArmorWorkspace::from_mesh(armor, ArmorSlot::Torso, 'F', None);
+        ws.project_jbm_morphs_from_body(&body, 'F');
+
+        let fl = ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_FlatChestLeft").expect("FlatChestLeft");
+        let fr = ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_FlatChestRight").expect("FlatChestRight");
+        let v0_dl = fl.indices.iter().position(|&i| i == 0).map(|k| fl.deltas[k][1]).unwrap_or(0.0);
+        let v0_dr = fr.indices.iter().position(|&i| i == 0).map(|k| fr.deltas[k][1]).unwrap_or(0.0);
+        let post_v4_y = 12.2 + v0_dl + v0_dr;
+        assert!(post_v4_y >= 8.5 + 0.95 - 1e-3, "V4b zero-bleed floor violated: post_v4_y={post_v4_y}");
+
+        let mid_l = fl.indices.iter().position(|&i| i == 1).map(|k| fl.deltas[k][1]).unwrap_or(0.0);
+        let mid_r = fr.indices.iter().position(|&i| i == 1).map(|k| fr.deltas[k][1]).unwrap_or(0.0);
+        assert!((mid_l - mid_r).abs() < 1e-4, "Midline X=0 must split 50/50 symmetrically (L={mid_l}, R={mid_r})");
+
+        let no_vol_l = ws.mesh.morphs.iter().find(|m| m.name == "JBM_S_NoBstVol_L").expect("NoBstVol_L");
+        assert!(no_vol_l.indices.contains(&0) && !no_vol_l.indices.contains(&2), "NoBstVol_L must hit chest and stay 0 on sleeve");
     }
 }

@@ -409,7 +409,7 @@ static class Fighter {
             var regions=MorphRules.Sample(source,lod);
             foreach(var (name,field) in reference.Morphs){
                 if(MorphRules.IsM465Morph(name)){
-                    if(MorphRules.TryTransferM465(name,sex,reference.Points,field,fitted,regions,out var m465))
+                    if(MorphRules.TryTransferM465(name,sex,reference.Points,field,fitted,regions,out var m465,reference.Morphs))
                         deltas.Add(name,m465);
                     continue;
                 }

@@ -2,8 +2,8 @@
 # into .work/github-morphs/ with morphs-manifest.json (SHA-256 verified) so JBM can
 # publish independent morph updates on GitHub (tag: morphs-latest).
 param(
-    [string]$Version = 'M465',
-    [string]$Notes = 'M429/M438/M465 JBM body morphs (including cross-body chest & groin SculptControls) + indexed vanilla Dragonwilds armor morph catalog.'
+    [string]$Version = 'M478',
+    [string]$Notes = 'M429/M438/M465/M470/M478 JBM body morphs (FlatChest V4b zero-bleed clearance + 12 per-side breast cancels + cross-body groin SculptControls) + indexed vanilla Dragonwilds armor morph catalog.'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot

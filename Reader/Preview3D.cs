@@ -389,7 +389,7 @@ static class Preview3D {
             var regions=MorphRules.Sample(sk,lod);
             foreach(var (name,field) in reference.Morphs){
                 if(MorphRules.IsM465Morph(name)){
-                    if(MorphRules.TryTransferM465(name,sex,reference.Points,field,fitted,regions,out var m465))
+                    if(MorphRules.TryTransferM465(name,sex,reference.Points,field,fitted,regions,out var m465,reference.Morphs))
                         morphs.Add((name,m465));
                     continue;
                 }

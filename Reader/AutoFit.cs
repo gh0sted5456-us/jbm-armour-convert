@@ -129,7 +129,7 @@ static class AutoFit {
                 var regions=MorphRules.Sample(original,lod);
                 foreach(var (name,field) in basis.body.Morphs){
                     if(MorphRules.IsM465Morph(name)){
-                        if(MorphRules.TryTransferM465(name,sex,basis.body.Points,field,fitted,regions,out var m465))
+                        if(MorphRules.TryTransferM465(name,sex,basis.body.Points,field,fitted,regions,out var m465,basis.body.Morphs))
                             deltas.Add(name,m465);
                         continue;
                     }
