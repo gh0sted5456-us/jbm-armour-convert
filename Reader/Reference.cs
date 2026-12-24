@@ -17,7 +17,7 @@ sealed class Reference {
         bool usingSynced=!string.IsNullOrWhiteSpace(synced)&&File.Exists(Path.Combine(synced,fileName));
         string path=usingSynced?Path.Combine(synced!,fileName):Path.Combine(dir,fileName);
         if(!usingSynced)
-            Require(File.Exists(path)&&Hash(path)==(male?"1A0AF295ACCC3C9D22C28950AFD61F92E78A0936EEDC5A18EFD8FB0A55161706":"5A238CAC7309A82676F5FD11156474C246748B3C8B08D6F9944094B73E524497"),"Missing or unknown JBM reference.");
+            Require(File.Exists(path)&&Hash(path)==(male?"F329DF9D3CC85CDE71FBC366F2827E0E62C33352AD8A263EC1885650FB47B9FD":"B9BE4A81F0C26C9055430AC861F1D5D59519FE0BC0480709592363095CB5801C"),"Missing or unknown JBM reference.");
         using var file=ZipFile.OpenRead(path);
         (string header,T[] data) ReadArray<T>(string key) where T:unmanaged {
             using var br=new BinaryReader(file.GetEntry(key+".npy")!.Open());
@@ -40,7 +40,7 @@ sealed class Reference {
         var (nHdr,nameBytes)=ReadArray<byte>("names");
         var shapeMatch=Regex.Match(nHdr,@"'shape'\s*:\s*\(\s*(\d+)");
         var strideMatch=Regex.Match(nHdr,@"[<|]U(\d+)");
-        int count=shapeMatch.Success?int.Parse(shapeMatch.Groups[1].Value):(male?79:85);
+        int count=shapeMatch.Success?int.Parse(shapeMatch.Groups[1].Value):(male?82:88);
         int stride=strideMatch.Success?int.Parse(strideMatch.Groups[1].Value)*4:(male?92:96);
         Require(count>0&&nameBytes.Length==count*stride,"Unexpected morph name array shape.");
         var (_,values)=ReadArray<Vector3>("D");
